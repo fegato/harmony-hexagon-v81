@@ -30,6 +30,7 @@ mkdir -p "${BUILD_DIR}"
 CORE_SRCS=(
     "${SCRIPT_DIR}/q4_reflex_math.c"
     "${SCRIPT_DIR}/q4_reflex_engine.c"
+    "${SCRIPT_DIR}/q4_reflex_fastpath.c"
 )
 
 COMMON_FLAGS=(-std=c11 -Wall -Wextra -Werror "-I${SCRIPT_DIR}")

@@ -325,12 +325,36 @@ q4rf_gemv_q8_sdot_aarch64:
 
     cbz     w3, .Lrf_q8v_epi
 
+    /* 2x K-unrolled fast loop: 32 bytes/row/iter via LDP (halves branch & prefetch overhead) */
+    cmp     w3, #2
+    b.lo    .Lrf_q8v_tail
+
     .p2align 4
-.Lrf_q8v_loop:
-    prfm    pldl1strm, [x9,  #128]
-    prfm    pldl1strm, [x10, #128]
-    prfm    pldl1strm, [x11, #128]
-    prfm    pldl1strm, [x12, #128]
+.Lrf_q8v_loop32:
+    prfm    pldl1strm, [x9,  #256]
+    prfm    pldl1strm, [x10, #256]
+    prfm    pldl1strm, [x11, #256]
+    prfm    pldl1strm, [x12, #256]
+    ldp     q0, q1, [x2],  #32
+    ldp     q2, q3, [x9],  #32
+    ldp     q4, q5, [x10], #32
+    sdot    v16.4s, v2.16b, v0.16b
+    sdot    v16.4s, v3.16b, v1.16b
+    ldp     q6, q7, [x11], #32
+    sdot    v17.4s, v4.16b, v0.16b
+    sdot    v17.4s, v5.16b, v1.16b
+    ldp     q2, q3, [x12], #32
+    sdot    v18.4s, v6.16b, v0.16b
+    sdot    v18.4s, v7.16b, v1.16b
+    sdot    v19.4s, v2.16b, v0.16b
+    sdot    v19.4s, v3.16b, v1.16b
+
+    sub     w3, w3, #2
+    cmp     w3, #2
+    b.hs    .Lrf_q8v_loop32
+    cbz     w3, .Lrf_q8v_epi
+
+.Lrf_q8v_tail:
     ldr     q1, [x2],  #16
     ldr     q2, [x9],  #16
     ldr     q3, [x10], #16
@@ -341,9 +365,6 @@ q4rf_gemv_q8_sdot_aarch64:
     sdot    v17.4s, v3.16b, v1.16b
     sdot    v18.4s, v4.16b, v1.16b
     sdot    v19.4s, v5.16b, v1.16b
-
-    subs    w3, w3, #1
-    b.ne    .Lrf_q8v_loop
 
 .Lrf_q8v_epi:
     addp    v16.4s, v16.4s, v17.4s
@@ -399,19 +420,29 @@ q4rf_gemv_w4g64_sdot_aarch64:
     prfm    pldl1strm, [x11, #136]
     prfm    pldl1strm, [x12, #136]
 
+    /* Preload scales & first two row payloads to overlap memory latency with ALU/SDOT
+     * (uses strictly caller-saved v17..v19, v24..v25, v27; v8..v15 untouched!) */
     ldp     q0, q1, [x2], #32           /* x_q8[0..31] */
     ldp     q2, q3, [x2], #32           /* x_q8[32..63] */
     ld1r    {v26.4s}, [x3], #4          /* [a_sc, a_sc, a_sc, a_sc] */
-
-    /* Row 0 */
-    ldrh    w13, [x9], #2
+    ldrh    w13, [x9],  #2
+    ldrh    w14, [x10], #2
+    ldrh    w15, [x11], #2
+    ldrh    w16, [x12], #2
+    ldp     q4,  q5,  [x9],  #32        /* Row 0 nibbles */
+    ldp     q17, q18, [x10], #32        /* Row 1 nibbles (overlapped!) */
     ins     v20.h[0], w13
-    ldp     q4, q5, [x9], #32
+    ins     v20.h[1], w14
+    ins     v20.h[2], w15
+    ins     v20.h[3], w16
+
+    /* Row 0 unpack + SDOT while Row 2 loads */
     movi    v28.4s, #0
     and     v22.16b, v4.16b, v6.16b
     and     v23.16b, v5.16b, v6.16b
     sub     v22.16b, v22.16b, v7.16b
     sub     v23.16b, v23.16b, v7.16b
+    ldp     q24, q25, [x11], #32        /* Row 2 nibbles */
     sdot    v28.4s, v22.16b, v0.16b
     sdot    v28.4s, v23.16b, v1.16b
     ushr    v22.16b, v4.16b, #4
@@ -421,46 +452,38 @@ q4rf_gemv_w4g64_sdot_aarch64:
     sdot    v28.4s, v22.16b, v2.16b
     sdot    v28.4s, v23.16b, v3.16b
 
-    /* Row 1 */
-    ldrh    w14, [x10], #2
-    ins     v20.h[1], w14
-    ldp     q4, q5, [x10], #32
+    /* Row 1 unpack + SDOT while Row 3 loads */
     movi    v29.4s, #0
-    and     v22.16b, v4.16b, v6.16b
-    and     v23.16b, v5.16b, v6.16b
+    and     v22.16b, v17.16b, v6.16b
+    and     v23.16b, v18.16b, v6.16b
     sub     v22.16b, v22.16b, v7.16b
     sub     v23.16b, v23.16b, v7.16b
+    ldp     q4,  q5,  [x12], #32        /* Row 3 nibbles */
     sdot    v29.4s, v22.16b, v0.16b
     sdot    v29.4s, v23.16b, v1.16b
-    ushr    v22.16b, v4.16b, #4
-    ushr    v23.16b, v5.16b, #4
+    ushr    v22.16b, v17.16b, #4
+    ushr    v23.16b, v18.16b, #4
     sub     v22.16b, v22.16b, v7.16b
     sub     v23.16b, v23.16b, v7.16b
     sdot    v29.4s, v22.16b, v2.16b
     sdot    v29.4s, v23.16b, v3.16b
 
-    /* Row 2 */
-    ldrh    w15, [x11], #2
-    ins     v20.h[2], w15
-    ldp     q4, q5, [x11], #32
+    /* Row 2 unpack + SDOT */
     movi    v30.4s, #0
-    and     v22.16b, v4.16b, v6.16b
-    and     v23.16b, v5.16b, v6.16b
+    and     v22.16b, v24.16b, v6.16b
+    and     v23.16b, v25.16b, v6.16b
     sub     v22.16b, v22.16b, v7.16b
     sub     v23.16b, v23.16b, v7.16b
     sdot    v30.4s, v22.16b, v0.16b
     sdot    v30.4s, v23.16b, v1.16b
-    ushr    v22.16b, v4.16b, #4
-    ushr    v23.16b, v5.16b, #4
+    ushr    v22.16b, v24.16b, #4
+    ushr    v23.16b, v25.16b, #4
     sub     v22.16b, v22.16b, v7.16b
     sub     v23.16b, v23.16b, v7.16b
     sdot    v30.4s, v22.16b, v2.16b
     sdot    v30.4s, v23.16b, v3.16b
 
-    /* Row 3 */
-    ldrh    w16, [x12], #2
-    ins     v20.h[3], w16
-    ldp     q4, q5, [x12], #32
+    /* Row 3 unpack + SDOT */
     movi    v31.4s, #0
     and     v22.16b, v4.16b, v6.16b
     and     v23.16b, v5.16b, v6.16b
@@ -531,37 +554,41 @@ q4rf_gemv_q4_0_sdot_aarch64:
     prfm    pldl1strm, [x11, #72]
     prfm    pldl1strm, [x12, #72]
 
+    /* Preload all 4 scales & 4 row payloads up-front to hide load latency (v8..v15 untouched!) */
     ldp     q0, q1, [x2], #32           /* x_q8[0..15], x_q8[16..31] */
     ld1r    {v26.4s}, [x3], #4
+    ldrh    w13, [x9],  #2
+    ldrh    w14, [x10], #2
+    ldrh    w15, [x11], #2
+    ldrh    w16, [x12], #2
+    ldr     q2,  [x9],  #16             /* Row 0 nibbles */
+    ldr     q3,  [x10], #16             /* Row 1 nibbles */
+    ldr     q4,  [x11], #16             /* Row 2 nibbles */
+    ldr     q5,  [x12], #16             /* Row 3 nibbles */
+    ins     v20.h[0], w13
+    ins     v20.h[1], w14
+    ins     v20.h[2], w15
+    ins     v20.h[3], w16
 
     /* Row 0 */
-    ldrh    w13, [x9], #2
-    ins     v20.h[0], w13
-    ldr     q4, [x9], #16
     movi    v28.4s, #0
-    and     v22.16b, v4.16b, v6.16b
-    ushr    v23.16b, v4.16b, #4
+    and     v22.16b, v2.16b, v6.16b
+    ushr    v23.16b, v2.16b, #4
     sub     v22.16b, v22.16b, v7.16b
     sub     v23.16b, v23.16b, v7.16b
     sdot    v28.4s, v22.16b, v0.16b
     sdot    v28.4s, v23.16b, v1.16b
 
     /* Row 1 */
-    ldrh    w14, [x10], #2
-    ins     v20.h[1], w14
-    ldr     q4, [x10], #16
     movi    v29.4s, #0
-    and     v22.16b, v4.16b, v6.16b
-    ushr    v23.16b, v4.16b, #4
-    sub     v22.16b, v22.16b, v7.16b
-    sub     v23.16b, v23.16b, v7.16b
-    sdot    v29.4s, v22.16b, v0.16b
-    sdot    v29.4s, v23.16b, v1.16b
+    and     v24.16b, v3.16b, v6.16b
+    ushr    v25.16b, v3.16b, #4
+    sub     v24.16b, v24.16b, v7.16b
+    sub     v25.16b, v25.16b, v7.16b
+    sdot    v29.4s, v24.16b, v0.16b
+    sdot    v29.4s, v25.16b, v1.16b
 
     /* Row 2 */
-    ldrh    w15, [x11], #2
-    ins     v20.h[2], w15
-    ldr     q4, [x11], #16
     movi    v30.4s, #0
     and     v22.16b, v4.16b, v6.16b
     ushr    v23.16b, v4.16b, #4
@@ -571,16 +598,13 @@ q4rf_gemv_q4_0_sdot_aarch64:
     sdot    v30.4s, v23.16b, v1.16b
 
     /* Row 3 */
-    ldrh    w16, [x12], #2
-    ins     v20.h[3], w16
-    ldr     q4, [x12], #16
     movi    v31.4s, #0
-    and     v22.16b, v4.16b, v6.16b
-    ushr    v23.16b, v4.16b, #4
-    sub     v22.16b, v22.16b, v7.16b
-    sub     v23.16b, v23.16b, v7.16b
-    sdot    v31.4s, v22.16b, v0.16b
-    sdot    v31.4s, v23.16b, v1.16b
+    and     v24.16b, v5.16b, v6.16b
+    ushr    v25.16b, v5.16b, #4
+    sub     v24.16b, v24.16b, v7.16b
+    sub     v25.16b, v25.16b, v7.16b
+    sdot    v31.4s, v24.16b, v0.16b
+    sdot    v31.4s, v25.16b, v1.16b
 
     addp    v28.4s, v28.4s, v29.4s
     addp    v30.4s, v30.4s, v31.4s

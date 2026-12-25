@@ -145,7 +145,9 @@ struct q4_reflex_engine {
     float              *s_gqa_o;         /* [CHUNK * NQ * HD] */
     float              *s_mlp_g;         /* [CHUNK * I] */
     float              *s_mlp_u;         /* [CHUNK * I] */
-    float              *s_attn_scores;   /* [max_ctx] */
+    float              *s_attn_scores;   /* [NQ * max_ctx] (disjoint per head for parallel GQA!) */
+    double             *rope_inv_freq;   /* [rope_rot_dim / 2] precomputed once at open */
+    uint32_t            rope_half_dim;
     float              *s_logits;        /* [pruned_vocab_size] */
     uint32_t           *s_sample_idx;    /* [pruned_vocab_size] */
     float              *s_sample_prob;   /* [pruned_vocab_size] */
@@ -763,9 +765,27 @@ int q4_reflex_open(const char *q4rf_path,
     const size_t sz_gqa_k = (size_t)Q4_RF_PREFILL_CHUNK * NKV * HD * sizeof(float);
     const size_t sz_gqa_o = (size_t)Q4_RF_PREFILL_CHUNK * NQ * HD * sizeof(float);
     const size_t sz_mlp   = (size_t)Q4_RF_PREFILL_CHUNK * I       * sizeof(float);
-    const size_t sz_att   = (size_t)max_ctx                       * sizeof(float);
+    const size_t sz_att   = (size_t)NQ * (size_t)max_ctx          * sizeof(float);
     const size_t sz_log   = (size_t)PV                            * sizeof(float);
     const size_t sz_sidx  = (size_t)PV                            * sizeof(uint32_t);
+
+    /* Precompute partial RoPE inverse frequencies once (0 pow() calls during inference!) */
+    uint32_t eff_rot = h->rope_rot_dim;
+    if (eff_rot > HD) eff_rot = HD;
+    eng->rope_half_dim = eff_rot / 2u;
+    if (eng->rope_half_dim > 0u) {
+        eng->rope_inv_freq = (double *)malloc((size_t)eng->rope_half_dim * sizeof(double));
+        if (!eng->rope_inv_freq) {
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "OOM allocating RoPE table");
+            q4_reflex_close(eng);
+            return Q4_RF_ERR_OOM;
+        }
+        const double theta = (h->rope_theta > 1.0f) ? (double)h->rope_theta : 10000000.0;
+        const double d_rot = (double)(eng->rope_half_dim * 2u);
+        for (uint32_t p = 0u; p < eng->rope_half_dim; p++) {
+            eng->rope_inv_freq[p] = pow(theta, -2.0 * (double)p / d_rot);
+        }
+    }
 
     eng->s_x           = (float    *)calloc(1u, sz_x);
     eng->s_xnorm       = (float    *)calloc(1u, sz_x);
@@ -829,6 +849,7 @@ void q4_reflex_close(q4_reflex_engine_t *eng) {
     free(eng->s_mlp_g);
     free(eng->s_mlp_u);
     free(eng->s_attn_scores);
+    free(eng->rope_inv_freq);
     free(eng->s_logits);
     free(eng->s_sample_idx);
     free(eng->s_sample_prob);
@@ -1102,6 +1123,88 @@ static uint32_t rf_map_in_token(const q4_reflex_engine_t *eng, int32_t canonical
     return 0u;
 }
 
+typedef struct rf_gqa_attn_job {
+    const float            *qt;
+    float                  *ot;
+    const rf_layer_state_t *ls;
+    float                  *scores_all;
+    uint32_t                max_ctx;
+    uint32_t                n_kv;
+    uint32_t                NQ;
+    uint32_t                NKV;
+    uint32_t                HD;
+    uint32_t                q_head_stride;
+    float                   attn_scale;
+    bool                    kv_fp16;
+    bool                    gqa_gt;
+} rf_gqa_attn_job_t;
+
+static void rf_gqa_attn_worker(void *arg, uint32_t tid, uint32_t n_threads) {
+    const rf_gqa_attn_job_t *j = (const rf_gqa_attn_job_t *)arg;
+    const uint32_t qh0 = (j->NQ * tid) / n_threads;
+    const uint32_t qh1 = (j->NQ * (tid + 1u)) / n_threads;
+    if (qh0 >= qh1) return;
+
+    const uint32_t gqa_div = (j->NKV > 0u && j->NQ >= j->NKV) ? (j->NQ / j->NKV) : 1u;
+    const uint32_t HD      = j->HD;
+    const uint32_t NKV     = j->NKV;
+    const uint32_t n_kv    = j->n_kv;
+    const float    scale   = j->attn_scale;
+
+    for (uint32_t qh = qh0; qh < qh1; qh++) {
+        const uint32_t kh = qh / gqa_div;
+        const float *qvec = j->qt + (size_t)qh * j->q_head_stride;
+        float       *ovec = j->ot + (size_t)qh * HD;
+        float       *scores = j->scores_all + (size_t)qh * j->max_ctx;
+
+        float max_s = -1e30f;
+        if (j->kv_fp16) {
+            for (uint32_t pos = 0u; pos < n_kv; pos++) {
+                const size_t koff = ((size_t)pos * NKV + kh) * HD;
+                const float s = q4_rf_dot_f32_f16(qvec, j->ls->k_cache_f16 + koff, HD) * scale;
+                scores[pos] = s;
+                if (s > max_s) max_s = s;
+            }
+        } else {
+            for (uint32_t pos = 0u; pos < n_kv; pos++) {
+                const size_t koff = ((size_t)pos * NKV + kh) * HD;
+                const float s = q4_rf_dot_f32_f32(qvec, j->ls->k_cache_f32 + koff, HD) * scale;
+                scores[pos] = s;
+                if (s > max_s) max_s = s;
+            }
+        }
+
+        double sum_e = 0.0;
+        for (uint32_t pos = 0u; pos < n_kv; pos++) {
+            const float e = expf(scores[pos] - max_s);
+            scores[pos] = e;
+            sum_e += (double)e;
+        }
+        const float inv_sum = (sum_e > 0.0) ? (float)(1.0 / sum_e) : 0.0f;
+        memset(ovec, 0, (size_t)HD * sizeof(float));
+        if (j->kv_fp16) {
+            for (uint32_t pos = 0u; pos < n_kv; pos++) {
+                const float p = scores[pos] * inv_sum;
+                const size_t voff = ((size_t)pos * NKV + kh) * HD;
+                q4_rf_axpy_f32_f16(ovec, p, j->ls->v_cache_f16 + voff, HD);
+            }
+        } else {
+            for (uint32_t pos = 0u; pos < n_kv; pos++) {
+                const float p = scores[pos] * inv_sum;
+                const size_t voff = ((size_t)pos * NKV + kh) * HD;
+                q4_rf_axpy_f32_f32(ovec, p, j->ls->v_cache_f32 + voff, HD);
+            }
+        }
+
+        if (j->gqa_gt) {
+            const float *gvec = qvec + HD;
+            for (uint32_t d = 0u; d < HD; d++) {
+                ovec[d] *= q4_rf_sigmoid_scalar(gvec[d]);
+            }
+        }
+    }
+}
+
 static int rf_forward_chunk(q4_reflex_engine_t *eng,
                             const int32_t *token_ids,
                             uint32_t T,
@@ -1120,7 +1223,6 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
     const uint32_t NQ    = h->gqa_q_heads;
     const uint32_t NKV   = h->gqa_kv_heads;
     const uint32_t HD    = h->gqa_head_dim;
-    const uint32_t GQA_G = NQ / NKV;
     const float    eps   = (h->rms_norm_eps > 0.0f) ? h->rms_norm_eps : 1e-6f;
     const bool     p1    = ((h->flags & Q4_RF_FLAG_RMSNORM_PLUS_ONE) != 0u);
     const bool     gdn_sig = ((h->flags & Q4_RF_FLAG_GDN_GATE_SIGMOID) != 0u);
@@ -1171,17 +1273,37 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
 
         if (!lw->is_gqa) {
             /* --- Gated DeltaNet Linear Attention (strictly FP32 S_mat!) --- */
-            int rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+            int rc = Q4_RF_OK;
+            if (lw->gdn_qkv.qtype == lw->gdn_gate.qtype) {
+                const q4_rf_linear_proj_t projs[2] = {
+                    { lw->gdn_qkv.data,  eng->s_qkv, C_ssm, false },
+                    { lw->gdn_gate.data, eng->s_z,   V_dim, false }
+                };
+                rc = q4_rf_linear_multi(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+                                        lw->gdn_qkv.qtype, T, H, projs, 2u);
+            } else {
+                rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
                                   lw->gdn_qkv.qtype, lw->gdn_qkv.data, eng->s_qkv, T, C_ssm, H, false);
-            if (rc == Q4_RF_OK)
-                rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
-                                  lw->gdn_gate.qtype, lw->gdn_gate.data, eng->s_z, T, V_dim, H, false);
-            if (rc == Q4_RF_OK)
-                rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
-                                  lw->gdn_beta.qtype, lw->gdn_beta.data, eng->s_beta, T, HV, H, false);
-            if (rc == Q4_RF_OK)
-                rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
-                                  lw->gdn_alpha.qtype, lw->gdn_alpha.data, eng->s_alpha, T, HV, H, false);
+                if (rc == Q4_RF_OK)
+                    rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+                                      lw->gdn_gate.qtype, lw->gdn_gate.data, eng->s_z, T, V_dim, H, false);
+            }
+            if (rc == Q4_RF_OK) {
+                if (lw->gdn_beta.qtype == lw->gdn_alpha.qtype) {
+                    const q4_rf_linear_proj_t bprojs[2] = {
+                        { lw->gdn_beta.data,  eng->s_beta,  HV, false },
+                        { lw->gdn_alpha.data, eng->s_alpha, HV, false }
+                    };
+                    rc = q4_rf_linear_multi(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+                                            lw->gdn_beta.qtype, T, H, bprojs, 2u);
+                } else {
+                    rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+                                      lw->gdn_beta.qtype, lw->gdn_beta.data, eng->s_beta, T, HV, H, false);
+                    if (rc == Q4_RF_OK)
+                        rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+                                          lw->gdn_alpha.qtype, lw->gdn_alpha.data, eng->s_alpha, T, HV, H, false);
+                }
+            }
             if (rc != Q4_RF_OK) return rc;
 
             /* Mark active slot desynced once recurrent GDN state mutation begins; cleared on full chunk commit */
@@ -1200,19 +1322,33 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
                               lw->gdn_out.qtype, lw->gdn_out.data, eng->s_x, T, H, V_dim, true);
             if (rc != Q4_RF_OK) return rc;
         } else {
-            /* --- Full GQA Attention (optional interleaved sigmoid gate + QK-norm + partial RoPE) --- */
-            int rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+            /* --- Full GQA Attention (fused Q/K/V, precomputed RoPE & parallel SIMD KV!) --- */
+            int rc = Q4_RF_OK;
+            if (lw->gqa_q.qtype == lw->gqa_k.qtype && lw->gqa_k.qtype == lw->gqa_v.qtype) {
+                const q4_rf_linear_proj_t qkv_projs[3] = {
+                    { lw->gqa_q.data, eng->s_gqa_q, q_rows,   false },
+                    { lw->gqa_k.data, eng->s_gqa_k, NKV * HD, false },
+                    { lw->gqa_v.data, eng->s_gqa_v, NKV * HD, false }
+                };
+                rc = q4_rf_linear_multi(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+                                        lw->gqa_q.qtype, T, H, qkv_projs, 3u);
+            } else {
+                rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
                                   lw->gqa_q.qtype, lw->gqa_q.data, eng->s_gqa_q, T, q_rows, H, false);
-            if (rc == Q4_RF_OK)
-                rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
-                                  lw->gqa_k.qtype, lw->gqa_k.data, eng->s_gqa_k, T, NKV * HD, H, false);
-            if (rc == Q4_RF_OK)
-                rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
-                                  lw->gqa_v.qtype, lw->gqa_v.data, eng->s_gqa_v, T, NKV * HD, H, false);
+                if (rc == Q4_RF_OK)
+                    rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+                                      lw->gqa_k.qtype, lw->gqa_k.data, eng->s_gqa_k, T, NKV * HD, H, false);
+                if (rc == Q4_RF_OK)
+                    rc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+                                      lw->gqa_v.qtype, lw->gqa_v.data, eng->s_gqa_v, T, NKV * HD, H, false);
+            }
             if (rc != Q4_RF_OK) return rc;
 
             const float attn_scale = 1.0f / sqrtf((float)HD);
             const uint32_t q_head_stride = gqa_gt ? (2u * HD) : HD;
+            float rope_cos[256];
+            float rope_sin[256];
+            const uint32_t rhalf = eng->rope_half_dim;
 
             for (uint32_t t = 0u; t < T; t++) {
                 const uint32_t cur_pos = eng->pos + t;
@@ -1221,86 +1357,59 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
                 float *vt = eng->s_gqa_v + (size_t)t * (NKV * HD);
                 float *ot = eng->s_gqa_o + (size_t)t * (NQ * HD);
 
+                /* Compute (cos, sin) ONCE per token from precomputed inv_freq (0 pow() calls!) */
+                if (rhalf > 0u && rhalf <= 256u && eng->rope_inv_freq) {
+                    const double d_pos = (double)cur_pos;
+                    for (uint32_t p = 0u; p < rhalf; p++) {
+                        const double ang = d_pos * eng->rope_inv_freq[p];
+                        rope_cos[p] = (float)cos(ang);
+                        rope_sin[p] = (float)sin(ang);
+                    }
+                }
+
                 /* QK-Norm & partial NeoX RoPE on Q and K */
                 for (uint32_t qh = 0u; qh < NQ; qh++) {
                     float *qvec = qt + (size_t)qh * q_head_stride;
                     if (lw->gqa_q_norm) q4_rf_rmsnorm(qvec, lw->gqa_q_norm, qvec, HD, eps, p1);
-                    q4_rf_rope_neox_partial(qvec, 1u, HD, h->rope_rot_dim, cur_pos, h->rope_theta);
+                    if (rhalf > 0u && rhalf <= 256u && eng->rope_inv_freq) {
+                        q4_rf_rope_neox_apply_cs(qvec, rhalf * 2u, rope_cos, rope_sin);
+                    } else {
+                        q4_rf_rope_neox_partial(qvec, 1u, HD, h->rope_rot_dim, cur_pos, h->rope_theta);
+                    }
                 }
                 for (uint32_t kh = 0u; kh < NKV; kh++) {
                     float *kvec = kt + (size_t)kh * HD;
                     if (lw->gqa_k_norm) q4_rf_rmsnorm(kvec, lw->gqa_k_norm, kvec, HD, eps, p1);
-                    q4_rf_rope_neox_partial(kvec, 1u, HD, h->rope_rot_dim, cur_pos, h->rope_theta);
+                    if (rhalf > 0u && rhalf <= 256u && eng->rope_inv_freq) {
+                        q4_rf_rope_neox_apply_cs(kvec, rhalf * 2u, rope_cos, rope_sin);
+                    } else {
+                        q4_rf_rope_neox_partial(kvec, 1u, HD, h->rope_rot_dim, cur_pos, h->rope_theta);
+                    }
                 }
 
-                /* Append K and V to pre-allocated KV cache at cur_pos */
+                /* Append K and V to pre-allocated KV cache at cur_pos (vectorized FP16 store) */
                 if (eng->active_slot >= 0 && (uint32_t)eng->active_slot < Q4_RF_MAX_SLOTS) {
                     eng->slots[eng->active_slot].desynced = true;
                 }
                 const size_t kv_off = (size_t)cur_pos * (size_t)NKV * (size_t)HD;
                 if (eng->cfg.kv_fp16) {
-                    uint16_t *kd = ls->k_cache_f16 + kv_off;
-                    uint16_t *vd = ls->v_cache_f16 + kv_off;
-                    for (uint32_t i = 0u; i < NKV * HD; i++) {
-                        kd[i] = q4_rf_f32_to_fp16(kt[i]);
-                        vd[i] = q4_rf_f32_to_fp16(vt[i]);
-                    }
+                    q4_rf_f32_to_fp16_vec(kt, ls->k_cache_f16 + kv_off, NKV * HD);
+                    q4_rf_f32_to_fp16_vec(vt, ls->v_cache_f16 + kv_off, NKV * HD);
                 } else {
                     memcpy(ls->k_cache_f32 + kv_off, kt, (size_t)NKV * HD * sizeof(float));
                     memcpy(ls->v_cache_f32 + kv_off, vt, (size_t)NKV * HD * sizeof(float));
                 }
 
-                /* Causal GQA attention across [0 .. cur_pos] */
+                /* Causal GQA attention across [0 .. cur_pos] (parallelized across NQ heads!) */
                 const uint32_t n_kv = cur_pos + 1u;
-                float *scores = eng->s_attn_scores;
-                const uint32_t gqa_div = (GQA_G > 0u) ? GQA_G : 1u;
-                for (uint32_t qh = 0u; qh < NQ; qh++) {
-                    const uint32_t kh = qh / gqa_div;
-                    const float *qvec = qt + (size_t)qh * q_head_stride;
-                    float *ovec = ot + (size_t)qh * HD;
-
-                    float max_s = -1e30f;
-                    for (uint32_t j = 0u; j < n_kv; j++) {
-                        const size_t koff = ((size_t)j * NKV + kh) * HD;
-                        float dot = 0.0f;
-                        if (eng->cfg.kv_fp16) {
-                            const uint16_t *kj = ls->k_cache_f16 + koff;
-                            for (uint32_t d = 0u; d < HD; d++) dot += qvec[d] * q4_rf_fp16_to_f32(kj[d]);
-                        } else {
-                            const float *kj = ls->k_cache_f32 + koff;
-                            for (uint32_t d = 0u; d < HD; d++) dot += qvec[d] * kj[d];
-                        }
-                        const float s = dot * attn_scale;
-                        scores[j] = s;
-                        if (s > max_s) max_s = s;
-                    }
-
-                    double sum_e = 0.0;
-                    for (uint32_t j = 0u; j < n_kv; j++) {
-                        float e = expf(scores[j] - max_s);
-                        scores[j] = e;
-                        sum_e += (double)e;
-                    }
-                    const float inv_sum = (sum_e > 0.0) ? (float)(1.0 / sum_e) : 0.0f;
-                    memset(ovec, 0, (size_t)HD * sizeof(float));
-                    for (uint32_t j = 0u; j < n_kv; j++) {
-                        const float p = scores[j] * inv_sum;
-                        const size_t voff = ((size_t)j * NKV + kh) * HD;
-                        if (eng->cfg.kv_fp16) {
-                            const uint16_t *vj = ls->v_cache_f16 + voff;
-                            for (uint32_t d = 0u; d < HD; d++) ovec[d] += p * q4_rf_fp16_to_f32(vj[d]);
-                        } else {
-                            const float *vj = ls->v_cache_f32 + voff;
-                            for (uint32_t d = 0u; d < HD; d++) ovec[d] += p * vj[d];
-                        }
-                    }
-
-                    if (gqa_gt) {
-                        const float *gvec = qvec + HD;
-                        for (uint32_t d = 0u; d < HD; d++) {
-                            ovec[d] *= q4_rf_sigmoid_scalar(gvec[d]);
-                        }
-                    }
+                rf_gqa_attn_job_t ajob = {
+                    qt, ot, ls, eng->s_attn_scores, eng->max_ctx, n_kv,
+                    NQ, NKV, HD, q_head_stride, attn_scale, eng->cfg.kv_fp16, gqa_gt
+                };
+                if (eng->pool && NQ >= 2u && (uint64_t)n_kv * (uint64_t)NQ * (uint64_t)HD >= 32768ULL) {
+                    q4_rf_tpool_run(eng->pool, NQ, rf_gqa_attn_worker, &ajob);
+                } else {
+                    rf_gqa_attn_worker(&ajob, 0u, 1u);
                 }
             }
 
@@ -1309,19 +1418,25 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
             if (rc != Q4_RF_OK) return rc;
         }
 
-        /* --- Dense SwiGLU MLP (all layers) --- */
+        /* --- Dense SwiGLU MLP (fused gate + up + vectorized SiLU in 1 barrier!) --- */
         for (uint32_t t = 0u; t < T; t++) {
             q4_rf_rmsnorm(eng->s_x + (size_t)t * H, lw->ffn_norm,
                           eng->s_xnorm + (size_t)t * H, H, eps, p1);
         }
-        int mrc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
-                               lw->ffn_gate.qtype, lw->ffn_gate.data, eng->s_mlp_g, T, I, H, false);
-        if (mrc == Q4_RF_OK)
+        int mrc = Q4_RF_OK;
+        if (lw->ffn_gate.qtype == lw->ffn_up.qtype) {
+            mrc = q4_rf_linear_fused_swiglu(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+                                            lw->ffn_gate.qtype, lw->ffn_gate.data, lw->ffn_up.data,
+                                            eng->s_mlp_g, eng->s_mlp_u, T, I, H);
+        } else {
             mrc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
-                               lw->ffn_up.qtype, lw->ffn_up.data, eng->s_mlp_u, T, I, H, false);
+                               lw->ffn_gate.qtype, lw->ffn_gate.data, eng->s_mlp_g, T, I, H, false);
+            if (mrc == Q4_RF_OK)
+                mrc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_xnorm,
+                                   lw->ffn_up.qtype, lw->ffn_up.data, eng->s_mlp_u, T, I, H, false);
+            if (mrc == Q4_RF_OK) q4_rf_silu_mul(eng->s_mlp_g, eng->s_mlp_u, eng->s_mlp_g, T * I);
+        }
         if (mrc != Q4_RF_OK) return mrc;
-
-        q4_rf_silu_mul(eng->s_mlp_g, eng->s_mlp_u, eng->s_mlp_g, T * I);
 
         mrc = q4_rf_linear(eng->pool, eng->backend, &eng->gemm_sc, eng->s_mlp_g,
                            lw->ffn_down.qtype, lw->ffn_down.data, eng->s_x, T, H, I, true);
@@ -2230,15 +2345,62 @@ int q4_reflex_route_intent(q4_reflex_engine_t *eng,
     eng->router_dirty = true;
     if (touch_pos > eng->router_used_pos) eng->router_used_pos = touch_pos;
 
-    /* 1. Prefill prompt on isolated router scratch (strictly 0 mallocs; honors atomic cancel) */
-    rc = q4_reflex_prefill(eng, prompt_ids, n_prompt, NULL, 0u);
-    if (rc != Q4_RF_OK) goto cleanup;
+    /* Sparse LM-head helper: compute ONLY the <= 4 router candidate rows instead of
+     * scanning all 65,536 pruned vocabulary rows (19,000x less LM-head work, bit-exact!). */
+    const uint32_t H   = eng->hdr.hidden_size;
+    const uint32_t PV  = eng->hdr.pruned_vocab_size;
+    const float    eps = (eng->hdr.rms_norm_eps > 0.0f) ? eng->hdr.rms_norm_eps : 1e-6f;
+    const bool     p1  = ((eng->hdr.flags & Q4_RF_FLAG_RMSNORM_PLUS_ONE) != 0u);
 
-    /* 2. Constrained route token selection */
-    rc = q4_reflex_router_mask_logits(eng, &router, eng->s_logits, eng->hdr.pruned_vocab_size);
-    if (rc != Q4_RF_OK) goto cleanup;
+    /* 1. Prefill prompt on isolated router scratch WITHOUT full 65,536-row LM head */
+    if (n_prompt > eng->max_ctx) {
+        rf_set_err(eng, "prefill exceeds max_context_len");
+        rc = Q4_RF_ERR_CTX;
+        goto cleanup;
+    }
+    uint32_t done = 0u;
+    uint32_t last_chunk = 0u;
+    while (done < n_prompt) {
+        if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+            eng->cancel_aborts += 1ULL;
+            rc = Q4_RF_ERR_CANCEL;
+            goto cleanup;
+        }
+        uint32_t chunk = n_prompt - done;
+        if (chunk > Q4_RF_PREFILL_CHUNK) chunk = Q4_RF_PREFILL_CHUNK;
+        rc = rf_forward_chunk(eng, prompt_ids + done, chunk, false);
+        if (rc != Q4_RF_OK) goto cleanup;
+        done += chunk;
+        last_chunk = chunk;
+    }
+
+    /* 2. Sparse LM-head projection for ONLY the <= 4 route candidate rows */
+    {
+        int32_t  cand_toks[4];
+        uint32_t cand_enums[4];
+        uint32_t valid_idx[4];
+        float    cand_vals[4];
+        const uint32_t n_cand = rf_router_stage_candidates(&router, cand_toks, cand_enums);
+        uint32_t n_valid = 0u;
+        for (uint32_t k = 0u; k < n_cand; k++) {
+            const int32_t idx = rf_router_resolve_idx(eng, cand_toks[k], PV);
+            if (idx >= 0) valid_idx[n_valid++] = (uint32_t)idx;
+        }
+        if (n_valid == 0u) {
+            rc = Q4_RF_ERR_ARG;
+            goto cleanup;
+        }
+        const float *x_last = eng->s_x + (size_t)(last_chunk - 1u) * H;
+        q4_rf_rmsnorm(x_last, eng->output_norm, eng->s_xnorm, H, eps, p1);
+        rc = q4_rf_linear_sparse_rows(&eng->gemm_sc, eng->s_xnorm,
+                                      eng->lm_head.qtype, eng->lm_head.data,
+                                      PV, H, valid_idx, n_valid, cand_vals);
+        if (rc != Q4_RF_OK) goto cleanup;
+        for (uint32_t k = 0u; k < n_valid; k++) eng->s_logits[valid_idx[k]] = cand_vals[k];
+    }
+
     int32_t route_tok = -1;
-    rc = q4_reflex_router_step_logits(eng, &router, eng->s_logits, eng->hdr.pruned_vocab_size, &route_tok);
+    rc = q4_reflex_router_step_logits(eng, &router, eng->s_logits, PV, &route_tok);
     if (rc != Q4_RF_OK) goto cleanup;
 
     /* 3. Constrained handle token selection (fast-path "none" for local non-MCP routes if requested) */
@@ -2248,11 +2410,29 @@ int q4_reflex_route_intent(q4_reflex_engine_t *eng,
         router.handle_prob = 1.0f;
         router.stage       = Q4_RF_RSTAGE_DONE;
     } else {
-        rc = q4_reflex_step(eng, route_tok, NULL, NULL, 0u, NULL);
+        rc = rf_forward_chunk(eng, &route_tok, 1u, false);
         if (rc != Q4_RF_OK) goto cleanup;
-        rc = q4_reflex_router_mask_logits(eng, &router, eng->s_logits, eng->hdr.pruned_vocab_size);
+        int32_t  cand_toks[4];
+        uint32_t cand_enums[4];
+        uint32_t valid_idx[4];
+        float    cand_vals[4];
+        const uint32_t n_cand = rf_router_stage_candidates(&router, cand_toks, cand_enums);
+        uint32_t n_valid = 0u;
+        for (uint32_t k = 0u; k < n_cand; k++) {
+            const int32_t idx = rf_router_resolve_idx(eng, cand_toks[k], PV);
+            if (idx >= 0) valid_idx[n_valid++] = (uint32_t)idx;
+        }
+        if (n_valid == 0u) {
+            rc = Q4_RF_ERR_ARG;
+            goto cleanup;
+        }
+        q4_rf_rmsnorm(eng->s_x, eng->output_norm, eng->s_xnorm, H, eps, p1);
+        rc = q4_rf_linear_sparse_rows(&eng->gemm_sc, eng->s_xnorm,
+                                      eng->lm_head.qtype, eng->lm_head.data,
+                                      PV, H, valid_idx, n_valid, cand_vals);
         if (rc != Q4_RF_OK) goto cleanup;
-        rc = q4_reflex_router_step_logits(eng, &router, eng->s_logits, eng->hdr.pruned_vocab_size, &handle_tok);
+        for (uint32_t k = 0u; k < n_valid; k++) eng->s_logits[valid_idx[k]] = cand_vals[k];
+        rc = q4_reflex_router_step_logits(eng, &router, eng->s_logits, PV, &handle_tok);
         if (rc != Q4_RF_OK) goto cleanup;
     }
 

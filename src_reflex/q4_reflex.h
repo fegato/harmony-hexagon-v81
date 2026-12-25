@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 #include "q4_reflex_format.h"
+#include "q4_reflex_fastpath.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -404,6 +405,63 @@ int  q4_rf_linear(q4_rf_tpool_t *pool,
                   uint32_t N,
                   uint32_t K,
                   bool accum);
+
+/* Fused SwiGLU projection in a single activation quant + single parallel barrier:
+ *   Out[m, n] = SiLU((X @ W_gate^T)[m, n]) * (X @ W_up^T)[m, n]
+ * Strictly zero-malloc when scratch is pre-allocated. */
+int  q4_rf_linear_fused_swiglu(q4_rf_tpool_t *pool,
+                               q4_reflex_backend_t backend,
+                               q4_rf_gemm_scratch_t *scratch,
+                               const float *X,          /* [M, K] */
+                               uint32_t qtype,
+                               const uint8_t *W_gate,   /* [N, K] */
+                               const uint8_t *W_up,     /* [N, K] */
+                               float *Out,              /* [M, N] */
+                               float *Tmp_up,           /* [M, N] scratch (used if M > 1) */
+                               uint32_t M,
+                               uint32_t N,
+                               uint32_t K);
+
+/* Fused multi-projection sharing identical input X [M, K] and identical qtype
+ * (up to 3 projections in ONE activation quantization + ONE parallel barrier). */
+typedef struct q4_rf_linear_proj {
+    const uint8_t *W;
+    float         *Y;
+    uint32_t       N;
+    bool           accum;
+} q4_rf_linear_proj_t;
+
+int  q4_rf_linear_multi(q4_rf_tpool_t *pool,
+                        q4_reflex_backend_t backend,
+                        q4_rf_gemm_scratch_t *scratch,
+                        const float *X,         /* [M, K] */
+                        uint32_t qtype,
+                        uint32_t M,
+                        uint32_t K,
+                        const q4_rf_linear_proj_t *projs,
+                        uint32_t n_projs);
+
+/* Exact sparse-row M=1 projection (computes ONLY row_indices[0..n_rows-1] of W[N_total, K]).
+ * Used by q4_reflex_route_intent() to avoid scanning all 65,536 LM-head rows! */
+int  q4_rf_linear_sparse_rows(q4_rf_gemm_scratch_t *scratch,
+                              const float *X,           /* [K] */
+                              uint32_t qtype,
+                              const uint8_t *W,         /* [N_total, K] */
+                              uint32_t N_total,
+                              uint32_t K,
+                              const uint32_t *row_indices,
+                              uint32_t n_rows,
+                              float *out_vals);
+
+/* Fast SIMD vector FP16/FP32 dot, AXPY & bulk conversion primitives (base ARMv8.0-A safe) */
+float q4_rf_dot_f32_f32(const float *a, const float *b, uint32_t n);
+void  q4_rf_axpy_f32_f32(float *dst, float scale, const float *src, uint32_t n);
+float q4_rf_dot_f32_f16(const float *a, const uint16_t *b, uint32_t n);
+void  q4_rf_axpy_f32_f16(float *dst, float scale, const uint16_t *src, uint32_t n);
+void  q4_rf_fp16_to_f32_vec(const uint16_t *src, float *dst, uint32_t n);
+void  q4_rf_f32_to_fp16_vec(const float *src, uint16_t *dst, uint32_t n);
+void  q4_rf_rope_neox_apply_cs(float *x, uint32_t rot_dim,
+                               const float *cos_tbl, const float *sin_tbl);
 
 /* Core neural primitives (NEON / scalar) */
 void q4_rf_rmsnorm(const float *x, const float *gamma, float *y,

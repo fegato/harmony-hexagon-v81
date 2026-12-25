@@ -39,6 +39,7 @@ static void print_usage(const char *prog) {
             "  --seed <u64>           Deterministic PRNG seed\n"
             "  --no-sha256            Skip load-time payload SHA-256 verification\n"
             "  --verify-only          Open, verify integrity & print header/stats\n"
+            "  --fastpath <query>     Evaluate fail-closed <1ms deterministic fast path & exit\n"
             "  --json                 Print telemetry JSON\n",
             prog);
 }
@@ -60,6 +61,7 @@ static uint32_t parse_csv_ids(const char *csv, int32_t *out, uint32_t max_n) {
 
 int main(int argc, char **argv) {
     const char *model_path = NULL;
+    const char *fastpath_q = NULL;
     const char *tokens_csv = "1,2,3,4";
     uint32_t    max_tokens = 32u;
     bool        verify_only = false;
@@ -107,6 +109,8 @@ int main(int argc, char **argv) {
             cfg.verify_sha256 = false;
         } else if (strcmp(argv[i], "--verify-only") == 0) {
             verify_only = true;
+        } else if (strcmp(argv[i], "--fastpath") == 0 && i + 1 < argc) {
+            fastpath_q = argv[++i];
         } else if (strcmp(argv[i], "--json") == 0) {
             json_out = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -117,6 +121,30 @@ int main(int argc, char **argv) {
             print_usage(argv[0]);
             return 2;
         }
+    }
+
+    if (fastpath_q) {
+        q4_rf_fastpath_result_t fp;
+        const q4_rf_fp_status_t st = q4_reflex_fastpath_eval_cstr(fastpath_q, &fp);
+        if (json_out) {
+            printf("{\"status\":%d,\"kind\":%d,\"lang\":%d,\"tool_hint\":%d,"
+                   "\"route\":\"%s\",\"handle\":\"%s\",\"elapsed_us\":%.3f,"
+                   "\"answer\":\"%s\",\"route_json\":%s}\n",
+                   (int)st, (int)fp.kind, (int)fp.lang, (int)fp.tool_hint,
+                   q4_reflex_route_name((q4_rf_route_t)fp.suggested_route),
+                   q4_reflex_handle_name((q4_rf_handle_t)fp.suggested_handle),
+                   (double)fp.elapsed_ns * 1e-3,
+                   fp.answer,
+                   fp.route_json[0] ? fp.route_json : "null");
+        } else if (st == Q4_RF_FP_SOLVED) {
+            printf("SOLVED (%.3f us): %s\n", (double)fp.elapsed_ns * 1e-3, fp.answer);
+        } else if (st == Q4_RF_FP_TOOL_HINT) {
+            printf("TOOL_HINT (%.3f us): %s (tool=%d)\n",
+                   (double)fp.elapsed_ns * 1e-3, fp.route_json, (int)fp.tool_hint);
+        } else {
+            printf("NO_MATCH (%.3f us) -> route to V7 35B MoE\n", (double)fp.elapsed_ns * 1e-3);
+        }
+        return 0;
     }
 
     if (!model_path) {
