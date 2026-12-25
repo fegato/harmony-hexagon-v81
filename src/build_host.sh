@@ -171,6 +171,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_effort_router.c"
     "${SCRIPT_DIR}/sam_spec.c"
     "${SCRIPT_DIR}/q4_spec_turbo.c"
+    "${SCRIPT_DIR}/q4_v8_orchestrator.c"
     "${SCRIPT_DIR}/visual_cache.c"
     "${SCRIPT_DIR}/spec_decode.c"
     "${SCRIPT_DIR}/q4_spec_wave_host.c"
