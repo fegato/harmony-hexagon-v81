@@ -39,6 +39,7 @@
 #include "thermal_guard.h"
 #include "q4_prewake.h"
 #include "q4_8gb_ace_skip.h"
+#include "q4_spec_turbo.h"
 #if defined(Q4_USE_DSP_HOST_REF)
 #include "q4_dsp_internal.h"
 #endif
@@ -35847,6 +35848,112 @@ static void test_v7_phase_d_fitq2_host_loader(void) {
     }
 }
 
+static int spec_turbo_unit_enc(void *user, const char *s, size_t len,
+                               int32_t *out, uint32_t max_out) {
+    (void)user;
+    uint32_t n = 0u;
+    for (size_t i = 0u; i < len && n < max_out; i++) {
+        out[n++] = 1000 + (int32_t)(unsigned char)s[i];
+    }
+    return (int)n;
+}
+
+static size_t spec_turbo_unit_dec(void *user, int32_t id, char *out, size_t cap) {
+    (void)user;
+    if (!out || cap == 0u || id < 1000 || id > 1255) return 0u;
+    out[0] = (char)(id - 1000);
+    return 1u;
+}
+
+static void test_v7_moonshot_spec_turbo(void) {
+    printf("[test] V7 Moonshot Zero-Loss Hybrid Spec-Turbo & SGLang Radix Prefix Engine\n");
+
+    q4_spec_turbo_cfg_t cfg;
+    q4_spec_turbo_cfg_default(&cfg);
+    cfg.grammar.encode_fn = spec_turbo_unit_enc;
+    cfg.grammar.decode_fn = spec_turbo_unit_dec;
+    cfg.radix.max_nodes   = 128u;
+    cfg.radix.max_cached_tokens = 4096u;
+
+    q4_spec_turbo_t *st = q4_spec_turbo_create(&cfg);
+    CHECK(st != NULL, "spec_turbo: create unified engine");
+    if (!st) return;
+
+    q4_spec_turbo_stats_t stats;
+    q4_spec_turbo_get_stats(st, &stats);
+    CHECK(stats.pld_mem_bytes > 0u && stats.pld_mem_bytes <= Q4_SPEC_TURBO_PLD_MAX_BYTES &&
+          q4_spec_turbo_grammar_schema_count(q4_spec_turbo_get_grammar(st)) == 34u,
+          "spec_turbo: PLD ring strictly <= 2 MiB and Harmony 34 tool schemas registered");
+
+    /* 1. Grammar Stage 1 (<tool_call> -> {"name": ", 0 neural FLOPs) */
+    int32_t tc_open = Q4_SPEC_TURBO_TOK_TOOL_OPEN;
+    (void)q4_spec_turbo_commit_tokens(st, &tc_open, 1u);
+    q4_spec_turbo_draft_t dr;
+    CHECK(q4_spec_turbo_draft(st, tc_open, NULL, 0u, 0.0f, -1.0f, &dr) == Q4_SPEC_TURBO_OK &&
+          dr.stage == Q4_SPEC_TURBO_CASCADE_GRAMMAR && dr.n_draft == 10u && dr.neural_flops == 0ULL,
+          "spec_turbo: Stage 1 Grammar auto-drafts 10 JSON tool header tokens at 0 FLOPs");
+
+    int32_t tc_close = Q4_SPEC_TURBO_TOK_TOOL_CLOSE;
+    (void)q4_spec_turbo_commit_tokens(st, &tc_close, 1u);
+
+    /* 2. PLD Stage 2 (O(1) n=2..16 Arabic/RAG exact match < 50 us, 0 neural FLOPs) */
+    int32_t corpus[32];
+    for (uint32_t i = 0u; i < 32u; i++) corpus[i] = 128000 + (int32_t)i;
+    CHECK(q4_spec_turbo_ingest_context(st, corpus, 32u, Q4_SPEC_TURBO_SRC_RAG, 1u) == Q4_SPEC_TURBO_OK,
+          "spec_turbo: ingest Arabic high-vocab RAG tokens");
+    CHECK(q4_spec_turbo_draft(st, corpus[5], corpus, 6u, 0.0f, -1.0f, &dr) == Q4_SPEC_TURBO_OK &&
+          dr.stage == Q4_SPEC_TURBO_CASCADE_PLD && dr.n_draft == 16u && dr.neural_flops == 0ULL &&
+          memcmp(dr.tokens, corpus + 6, 16u * sizeof(int32_t)) == 0,
+          "spec_turbo: Stage 2 PLD drafts 16 exact Arabic continuation tokens at 0 FLOPs");
+
+    /* 3. Exact Leviathan/Chen stochastic rejection sampling TVD check (40K draws) */
+    const float pt[8] = { 0.35f, 0.25f, 0.15f, 0.10f, 0.06f, 0.04f, 0.03f, 0.02f };
+    const float qt[8] = { 0.10f, 0.40f, 0.05f, 0.20f, 0.10f, 0.05f, 0.05f, 0.05f };
+    uint64_t cnt[8] = { 0 };
+    q4_spec_turbo_rng_t rng;
+    q4_spec_turbo_rng_seed(&rng, 0x20261225ULL);
+    for (uint32_t i = 0u; i < 40000u; i++) {
+        double u = q4_spec_turbo_rng_next_f64(&rng), c = 0.0;
+        int32_t dt = 7;
+        for (int32_t k = 0; k < 8; k++) { c += (double)qt[k]; if (u < c) { dt = k; break; } }
+        int32_t out = 0;
+        (void)q4_spec_turbo_reject_sample_exact(pt, qt, 8u, dt, &rng, &out);
+        cnt[out]++;
+    }
+    double tvd = 0.0;
+    for (int k = 0; k < 8; k++) tvd += fabs((double)cnt[k] / 40000.0 - (double)pt[k]);
+    tvd *= 0.5;
+    CHECK(tvd < 0.008, "spec_turbo: exact Leviathan/Chen rejection sampling TVD < 0.008 (40K draws)");
+
+    /* 4. Dynamic K_dyn [1..16] under 8 GB UFS spill pressure */
+    CHECK(q4_spec_turbo_compute_k_dyn(NULL, 0.95f, 0.10f, 0.0f, 0u) == 16u &&
+          q4_spec_turbo_compute_k_dyn(NULL, 0.30f, 0.80f, 0.90f, 0u) == 1u,
+          "spec_turbo: dynamic K_dyn adapts across [1..16] with 8 GB UFS spill guard");
+
+    /* 5. SGLang-style Radix Prefix Tree exact match, split & LRU eviction */
+    q4_spec_turbo_radix_t *rt = q4_spec_turbo_get_radix(st);
+    int32_t  pA[100], pB[100];
+    uint32_t kA[100], kB[100], kOut[100];
+    for (uint32_t i = 0u; i < 100u; i++) {
+        pA[i] = 500 + (int32_t)i; kA[i] = 1000u + i;
+        pB[i] = (i < 50u) ? pA[i] : (900 + (int32_t)i);
+        kB[i] = (i < 50u) ? kA[i] : (2000u + i);
+    }
+    q4_spec_turbo_radix_match_t rm;
+    CHECK(q4_spec_turbo_radix_insert(rt, pA, kA, 100u, 0xAAULL, NULL) == Q4_SPEC_TURBO_OK &&
+          q4_spec_turbo_radix_insert(rt, pB, kB, 100u, 0xBBULL, NULL) == Q4_SPEC_TURBO_OK &&
+          q4_spec_turbo_radix_match(rt, pB, 100u, kOut, 100u, &rm) == Q4_SPEC_TURBO_OK &&
+          rm.matched_tokens == 100u && rm.last_state_ckpt_id == 0xBBULL &&
+          memcmp(kOut, kB, sizeof(kB)) == 0,
+          "spec_turbo: Radix tree splits mid-edge and maps exact 100 KV slots + GDN ckpt");
+    pB[49] ^= 1;
+    CHECK(q4_spec_turbo_radix_match(rt, pB, 100u, kOut, 100u, &rm) == Q4_SPEC_TURBO_OK &&
+          rm.matched_tokens == 49u,
+          "spec_turbo: Radix tree guarantees 0 false hits on 1-token mismatch");
+
+    q4_spec_turbo_destroy(st);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -35950,6 +36057,7 @@ int main(void) {
     test_v7_8gb_cold_miss_ace_skip();
     test_v7_allotrope_mixed_kv();
     test_v7_stridekv_qsa_paging();
+    test_v7_moonshot_spec_turbo();
     test_v302_silicon_multimodal_twopass_and_adaptive_k();
     test_v302_vision_vit_hmx_perf();
     test_v7_phase_d_fitq2_host_loader();
