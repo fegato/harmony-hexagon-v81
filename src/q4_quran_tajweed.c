@@ -846,14 +846,12 @@ static int qt_tokenize_uthmani(const char *text, size_t len,
             continue;
         }
 
-        /* Newline tracking (\r\n counts as one newline) */
+        /* Visual line wrap tracking (\r\n counts as one newline).
+         * A line wrap is NOT an ayah end or stop boundary (multi-line Mushaf
+         * pages wrap continuously mid-verse across lines). */
         if (cp == 0x0Au || cp == 0x0Du) {
             if (!qt_finalize_word(a, details, &cur_w, &cur_d, &in_word, &word_in_line)) {
                 return -1;
-            }
-            if (a->word_count > 0u) {
-                a->words[a->word_count - 1u].followed_by_ayah_end = true;
-                details->items[details->count - 1u].ends_with_stop_boundary = true;
             }
             if (cp == 0x0Du && pos + 1u < len && text[pos + 1u] == '\n') {
                 pos += 2u;
@@ -1295,10 +1293,11 @@ static q4_tajweed_rule_type_t qt_classify_ra(const qt_word_detail_t *wd,
                 if ((pg->marks & GM_KASRA) != 0u) {
                     *out_ctx_cp = pg->base_cp;
                     /* Check 5-word Isti'la exception (`قِرْطَاس`, `فِرْقَة`, `مِرْصَاد`...):
-                     * followed in same word by un-kasra'd Isti'la letter -> Tafkheem */
+                     * followed in same word by un-kasra'd Isti'la letter -> Tafkheem.
+                     * Excludes `فِرْقٍ` (26:63) where Isti'la `ق` carries Kasratan. */
                     if (gi + 1u < wd->n_graphemes &&
                         qt_is_istila_letter(wd->graphemes[gi + 1u].base_cp) &&
-                        (wd->graphemes[gi + 1u].marks & GM_KASRA) == 0u) {
+                        (wd->graphemes[gi + 1u].marks & (GM_KASRA | GM_KASRATAN)) == 0u) {
                         *out_ctx_cp = wd->graphemes[gi + 1u].base_cp;
                         return Q4_TAJWEED_RA_TAFKHEEM;
                     }
@@ -1530,12 +1529,17 @@ static int qt_run_tajweed_rules(q4_quran_analysis_t *a, const qt_detail_vec_t *d
                         bool cross = false;
                         bool cross_waqf = false;
                         uint32_t tgt_wi = w->word_index;
-                        /* Skip silent rounded-zero `ا۟` after `و` (e.g., `قَالُوٓا۟ إِنَّا`) */
+                        /* Skip silent plural Alif al-Fariqah `ا۟` / bare `ا` after `و`
+                         * (e.g., `قَالُوٓا۟ إِنَّا`, `قَالُوٓا إِنَّا`, `قَالُوا إِنَّا`) */
                         size_t lookup_gi = gi;
-                        if (gi + 1u < wd->n_graphemes &&
+                        if (g->base_cp == CP_WAW &&
+                            gi + 1u < wd->n_graphemes &&
+                            gi + 2u == wd->n_graphemes &&
                             wd->graphemes[gi + 1u].base_cp == CP_ALEF &&
-                            (wd->graphemes[gi + 1u].marks & GM_ROUNDED_ZERO) != 0u &&
-                            gi + 2u == wd->n_graphemes) {
+                            ((wd->graphemes[gi + 1u].marks & GM_ROUNDED_ZERO) != 0u ||
+                             (wd->graphemes[gi + 1u].marks &
+                              (GM_ANY_VOWEL_OR_TANWEEN | GM_SHADDA | GM_SUKUN |
+                               GM_HAMZA_ABOVE | GM_HAMZA_BELOW | GM_MADDAH)) == 0u)) {
                             lookup_gi = gi + 1u;
                         }
                         const qt_grapheme_t *ng = qt_next_conditioning_grapheme(
@@ -1627,10 +1631,16 @@ static int qt_run_tajweed_rules(q4_quran_analysis_t *a, const qt_detail_vec_t *d
                     }
                 }
 
-                /* KFGQPC / Nuqta Mushaf prints Iqlab tanween as single vowel + U+06E2/U+06ED */
-                if (!is_noon_sakinah && !has_tanween && has_iqlab_mark &&
-                    (g->marks & GM_ANY_SHORT_VOWEL) != 0u) {
-                    is_single_vowel_iqlab = true;
+                /* KFGQPC / Nuqta Mushaf prints Iqlab tanween as single vowel + U+06E2/U+06ED,
+                 * or with U+06E2/U+06ED attached to trailing Fathatan Alif carrier (`سَمِيعَاۢ بَصِيرًا`) */
+                if (!is_noon_sakinah && !has_tanween && has_iqlab_mark) {
+                    if ((g->marks & GM_ANY_SHORT_VOWEL) != 0u) {
+                        is_single_vowel_iqlab = true;
+                    } else if (gi > 0u && gi + 1u == wd->n_graphemes &&
+                               (g->base_cp == CP_ALEF || g->base_cp == CP_ALEF_MAKSURA) &&
+                               (wd->graphemes[gi - 1u].marks & GM_FATHA) != 0u) {
+                        is_single_vowel_iqlab = true;
+                    }
                 }
 
                 if (is_noon_sakinah || has_tanween || is_single_vowel_iqlab) {
@@ -1649,11 +1659,12 @@ static int qt_run_tajweed_rules(q4_quran_analysis_t *a, const qt_detail_vec_t *d
                                           : g->base_cp);
                     uint32_t ctx_cp = (ng != NULL) ? ng->base_cp : 0u;
 
-                    /* Rule 1: Iqlab (`الإقلاب`) */
+                    /* Rule 1: Iqlab (`الإقلاب`)
+                     * Note: Tanween + U+06E2/U+06ED at EOF or before Waqf Lazim is NOT Iqlab
+                     * (alquran.cloud / Tanzil encodes staggered tanween with U+06ED/U+06E2). */
                     if ((is_noon_sakinah && has_iqlab_mark) ||
-                        is_single_vowel_iqlab ||
-                        (ng != NULL && ng->base_cp == CP_BEH) ||
-                        (has_tanween && has_iqlab_mark && ng == NULL)) {
+                        (is_single_vowel_iqlab && (ng == NULL || ng->base_cp == CP_BEH)) ||
+                        (ng != NULL && ng->base_cp == CP_BEH)) {
                         rtype = Q4_TAJWEED_IQLAB;
                         hmin = 2u;
                         hmax = 2u;
@@ -2196,14 +2207,15 @@ size_t q4_quran_format_context_block(const q4_quran_analysis_t *analysis,
     }
 
     /* Minimum valid framed JSON envelope reserve:
-     * k_open + hdr + ",\"truncated\":false}" + k_close (use larger tail length) */
+     * k_open + hdr + ",\"truncated\":false}" + k_close (use larger tail length;
+     * <= 181 bytes even at max caps 8192/262144/4096/32768, fitting >= 192). */
     {
         static const char k_max_tail[] = ",\"truncated\":false}";
         const size_t min_need = k_open_len + (size_t)hdr_n + (sizeof(k_max_tail) - 1u) + k_close_len;
         if (sb.limit < min_need) {
-            /* Ultra-tiny budget: gracefully emit UTF-8-safe prefix of header */
+            /* Ultra-tiny budget: gracefully emit UTF-8-safe prefix including truncated flag */
             char tiny[384];
-            int tn = snprintf(tiny, sizeof(tiny), "%s%s}%s", k_open, hdr, k_close);
+            int tn = snprintf(tiny, sizeof(tiny), "%s%s,\"truncated\":true}%s", k_open, hdr, k_close);
             size_t tlen = (tn > 0 && (size_t)tn < sizeof(tiny)) ? (size_t)tn : 0u;
             return qt_copy_utf8_prefix(out_buf, max_bytes, tiny, tlen);
         }
@@ -2220,7 +2232,8 @@ size_t q4_quran_format_context_block(const q4_quran_analysis_t *analysis,
         const size_t section_reserve = tail_reserve + 64u; /* headroom for closing arrays */
 
         /* 1. Indexed Word Table (`words`) */
-        if (sb.len + 12u + section_reserve <= sb.limit) {
+        if (sb.len + 12u + section_reserve <= sb.limit &&
+            (analysis->word_count == 0u || analysis->words != NULL)) {
             (void)qt_sb_append_cstr_atomic(&sb, ",\"words\":[");
             for (size_t i = 0u; i < analysis->word_count; i++) {
                 const q4_quran_word_t *w = &analysis->words[i];
@@ -2252,7 +2265,8 @@ size_t q4_quran_format_context_block(const q4_quran_analysis_t *analysis,
         }
 
         /* 2. Waqf Pause Table (`waqf`) */
-        if (!truncated && sb.len + 12u + section_reserve <= sb.limit) {
+        if (!truncated && sb.len + 12u + section_reserve <= sb.limit &&
+            (analysis->waqf_count == 0u || analysis->waqfs != NULL)) {
             (void)qt_sb_append_cstr_atomic(&sb, ",\"waqf\":[");
             for (size_t i = 0u; i < analysis->waqf_count; i++) {
                 const q4_quran_waqf_event_t *we = &analysis->waqfs[i];
@@ -2288,7 +2302,8 @@ size_t q4_quran_format_context_block(const q4_quran_analysis_t *analysis,
         }
 
         /* 3. Tajweed Rules Table (`rules`) */
-        if (!truncated && sb.len + 14u + tail_reserve + 8u <= sb.limit) {
+        if (!truncated && sb.len + 14u + tail_reserve + 8u <= sb.limit &&
+            (analysis->rule_count == 0u || analysis->rules != NULL)) {
             (void)qt_sb_append_cstr_atomic(&sb, ",\"rules\":[");
             for (size_t i = 0u; i < analysis->rule_count; i++) {
                 const q4_quran_tajweed_event_t *re = &analysis->rules[i];

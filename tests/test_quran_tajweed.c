@@ -498,13 +498,16 @@ static void test_surah_abasa_and_iqlab(void) {
     CHECK(has_rule_on_uthmani_token(&a, "وَحَدَآئِقَ", Q4_TAJWEED_MAD_MUTTASIL, 4u, 5u), "وَحَدَآئِقَ -> Mad Muttasil");
     CHECK(has_rule_on_uthmani_token(&a, "مَّتَـٰعًا", Q4_TAJWEED_IDGHAM_NO_GHUNNAH, 0u, 0u), "مَّتَـٰعًا لَّكُمْ -> Idgham no Ghunnah");
 
-    /* All 5 Iqlab encodings verified individually (high meem U+06E2, low meem U+06ED,
-     * single-vowel+meem, plain نْ+ب, plain tanween+ب): each MUST emit IQLAB & ZERO Ikhfa */
+    /* All 7 Iqlab encodings verified individually (high meem U+06E2, low meem U+06ED,
+     * single-vowel+meem, Fathatan Alif-attached meem, plain نْ+ب, plain tanween+ب):
+     * each MUST emit exact 1 IQLAB & ZERO Ikhfa */
     {
         static const char *iqlab_cases[] = {
             "مِنۢ بَعْدِ",
             "زَوْجٍۭ بَهِيجٍ",
             "سَمِيعُۢ بَصِيرٌ",
+            "سَمِيعَۢا بَصِيرًا",
+            "سَمِيعَاۢ بَصِيرًا",
             "مِنْ بَعْدِ",
             "عَلِيمٌ بِذَاتِ"
         };
@@ -513,6 +516,23 @@ static void test_surah_abasa_and_iqlab(void) {
             CHECK(a.rule_histogram[Q4_TAJWEED_IQLAB] == 1u &&
                   a.rule_histogram[Q4_TAJWEED_IKHFA_HAQIQI] == 0u,
                   "Iqlab variant -> exact 1 IQLAB & 0 false Ikhfa");
+        }
+    }
+
+    /* Regression: alquran.cloud / Tanzil staggered tanween (U+06ED/U+06E2) at EOF or
+     * before Waqf Lazim ۘ MUST NEVER hallucinate Iqlab */
+    {
+        static const char *tanzil_non_iqlab[] = {
+            "وَهُوَ عَلَىٰ كُلِّ شَىْءٍۢ قَدِيرٌۭ",
+            "لَا تَأْخُذُهُۥ سِنَةٌۭ وَلَا نَوْمٌۭ",
+            "عَلِيمٌۭ ۘ وَهُوَ",
+            "سَمِيعَاۢ قَدِيرًا"
+        };
+        for (size_t ci = 0u; ci < sizeof(tanzil_non_iqlab) / sizeof(tanzil_non_iqlab[0]); ci++) {
+            CHECK(q4_quran_analyze_uthmani_cstr(tanzil_non_iqlab[ci], &a) == 0,
+                  "Tanzil staggered tanween non-Iqlab rc=0");
+            CHECK(a.rule_histogram[Q4_TAJWEED_IQLAB] == 0u,
+                  "Tanzil staggered tanween at EOF / before Waqf Lazim / non-ب -> ZERO false Iqlab");
         }
     }
 
@@ -586,6 +606,50 @@ static void test_waqf_izhar_mutlaq_qalqalah_ra(void) {
     CHECK(has_rule_on_word(&a, 4u, Q4_TAJWEED_RA_TARQEEQ, 0u, 0u), "خَيْرْ -> Ra Tarqeeq (after Sakin Ya)");
     CHECK(has_rule_on_word(&a, 5u, Q4_TAJWEED_RA_TAFKHEEM, 0u, 0u), "فَٱرْجِعِ -> Ra Tafkheem (after Alif Wasla)");
     CHECK(has_rule_on_word(&a, 6u, Q4_TAJWEED_RA_TAFKHEEM, 0u, 0u), "ٱلْأَرْضِ -> Ra Tafkheem (after Fatha)");
+
+    /* 5E2. Regression: Ash-Shu'ara 26:63 `فِرْقٍ` (Isti'la with Kasratan -> Tarqeeq) &
+     *      plural Alif al-Fariqah without U+06DF (`قَالُوٓا إِنَّا` / `قَالُوا إِنَّا` -> Mad Munfasil) &
+     *      multi-line Mushaf OCR wraps (`\n`/`\r\n` must NOT create fake ayah/stop boundaries) */
+    CHECK(q4_quran_analyze_uthmani_cstr("فِرْقٍ كَٱلطَّوْدِ", &a) == 0, "فِرْقٍ 26:63 rc=0");
+    CHECK(has_rule_on_word(&a, 1u, Q4_TAJWEED_RA_TARQEEQ, 0u, 0u) &&
+          !has_rule_on_word(&a, 1u, Q4_TAJWEED_RA_TAFKHEEM, 255u, 255u),
+          "فِرْقٍ (26:63 Kasratan on Isti'la ق) -> Ra Tarqeeq");
+
+    {
+        static const char *fariqah_cases[] = {
+            "قَالُوٓا۟ إِنَّا",
+            "قَالُوٓا إِنَّا",
+            "قَالُوا إِنَّا"
+        };
+        for (size_t ci = 0u; ci < sizeof(fariqah_cases) / sizeof(fariqah_cases[0]); ci++) {
+            CHECK(q4_quran_analyze_uthmani_cstr(fariqah_cases[ci], &a) == 0, "Alif al-Fariqah case rc=0");
+            CHECK(has_rule_on_word(&a, 1u, Q4_TAJWEED_MAD_MUNFASIL, 4u, 5u),
+                  "Plural Alif al-Fariqah (with or without U+06DF) -> Mad Munfasil (4-5)");
+        }
+    }
+
+    /* Multi-line Mushaf OCR wraps MUST preserve exact cross-line Tajweed (0 fake stops) */
+    CHECK(q4_quran_analyze_uthmani_cstr("بِسْمِ\nٱللَّهِ", &a) == 0, "Wrap بِسْمِ\\nٱللَّهِ rc=0");
+    CHECK(a.word_count == 2u && a.line_count == 2u &&
+          !a.words[0].followed_by_ayah_end &&
+          has_rule_on_word(&a, 2u, Q4_TAJWEED_LAM_JALALAH_TARQEEQ, 0u, 0u) &&
+          !has_rule_on_word(&a, 2u, Q4_TAJWEED_LAM_JALALAH_TAFKHEEM, 255u, 255u),
+          "Multi-line wrap بِسْمِ\\nٱللَّهِ preserves Lam al-Jalalah Tarqeeq (no fake stop)");
+
+    CHECK(q4_quran_analyze_uthmani_cstr("صِرَٰطَ\r\nٱلَّذِينَ", &a) == 0, "Wrap صِرَٰطَ\\r\\nٱلَّذِينَ rc=0");
+    CHECK(!a.words[0].followed_by_ayah_end &&
+          a.rule_histogram[Q4_TAJWEED_QALQALAH_KUBRA] == 0u,
+          "Multi-line wrap صِرَٰطَ\\r\\nٱلَّذِينَ -> ZERO hallucinated Qalqalah Kubra");
+
+    CHECK(q4_quran_analyze_uthmani_cstr("رَبِّ\nٱلْعَـٰلَمِينَ", &a) == 0, "Wrap رَبِّ\\nٱلْعَـٰلَمِينَ rc=0");
+    CHECK(!a.words[0].followed_by_ayah_end &&
+          a.rule_histogram[Q4_TAJWEED_QALQALAH_AKBAR] == 0u,
+          "Multi-line wrap رَبِّ\\nٱلْعَـٰلَمِينَ -> ZERO hallucinated Qalqalah Akbar");
+
+    CHECK(q4_quran_analyze_uthmani_cstr("خَلَقَ\nٱلْمَوْتَ", &a) == 0, "Wrap خَلَقَ\\nٱلْمَوْتَ rc=0");
+    CHECK(!a.words[0].followed_by_ayah_end &&
+          a.rule_histogram[Q4_TAJWEED_QALQALAH_KUBRA] == 0u,
+          "Multi-line wrap خَلَقَ\\nٱلْمَوْتَ -> ZERO hallucinated Qalqalah Kubra");
 
     /* 5F. Uthmani Sukun U+06E1 (`ۡ`), Zero Circles (`۟ ۠`), Double-Proclitic Jalalah (`وَتَٱللَّهِ`),
      *     No-NFC-Collapse & Mark-Order Invariance (`Shadda+Fatha` == `Fatha+Shadda`) */
@@ -717,7 +781,7 @@ static void test_context_block_formatter(void) {
                 }
                 CHECK(canary_ok, "format never writes past max_bytes canary");
             }
-            if (max_b >= 180u) {
+            if (max_b >= 192u) {
                 const char *open_tag = "<quran_tajweed_analysis>\n";
                 const char *close_tag = "\n</quran_tajweed_analysis>";
                 size_t olen = strlen(open_tag);
@@ -771,7 +835,7 @@ static void test_context_block_formatter(void) {
                     sweep_ok = false;
                     break;
                 }
-                if (max_b >= 175u) {
+                if (max_b >= 192u) {
                     const char *open_tag = "<quran_tajweed_analysis>\n";
                     const char *close_tag = "\n</quran_tajweed_analysis>";
                     size_t olen = strlen(open_tag);
@@ -779,17 +843,79 @@ static void test_context_block_formatter(void) {
                     if (n1 <= olen + clen || memcmp(buf1, open_tag, olen) != 0 ||
                         memcmp(buf1 + n1 - clen, close_tag, clen) != 0 ||
                         !is_balanced_json_object(buf1 + olen, n1 - olen - clen) ||
+                        strstr(buf1, "\"truncated\":") == NULL ||
                         n2 <= olen + clen || memcmp(buf2, open_tag, olen) != 0 ||
                         memcmp(buf2 + n2 - clen, close_tag, clen) != 0 ||
-                        !is_balanced_json_object(buf2 + olen, n2 - olen - clen)) {
+                        !is_balanced_json_object(buf2 + olen, n2 - olen - clen) ||
+                        strstr(buf2, "\"truncated\":") == NULL) {
                         sweep_ok = false;
                         break;
                     }
                 }
             }
         }
-        CHECK(sweep_ok, "Exhaustive max_bytes=0..400 sweep: 100% valid UTF-8, balanced JSON, 0 canary overwrites");
+        CHECK(sweep_ok, "Exhaustive max_bytes=0..400 sweep: 100% valid UTF-8, balanced JSON (>=192), 0 canary overwrites");
         q4_quran_analysis_free(&empty_a);
+    }
+
+    /* Worst-case max-cap counts (8192 words, 262144 lines, 4096 waqfs, 32768 rules)
+     * MUST STILL produce valid framed JSON + "truncated":true at max_bytes == 192 */
+    {
+        q4_quran_analysis_t max_a;
+        char mbuf[208];
+        const char *open_tag = "<quran_tajweed_analysis>\n";
+        const char *close_tag = "\n</quran_tajweed_analysis>";
+        size_t olen = strlen(open_tag);
+        size_t clen = strlen(close_tag);
+        q4_quran_analysis_init(&max_a);
+        max_a.word_count = Q4_QURAN_MAX_WORDS;
+        max_a.line_count = Q4_QURAN_MAX_INPUT_BYTES;
+        max_a.waqf_count = Q4_QURAN_MAX_WAQFS;
+        max_a.rule_count = Q4_QURAN_MAX_RULES;
+        max_a.truncated_flags = Q4_QURAN_TRUNC_WORDS;
+        memset(mbuf, 0x5A, sizeof(mbuf));
+        size_t mn = q4_quran_format_context_block(&max_a, mbuf, 192u);
+        CHECK(mn < 192u && mbuf[mn] == '\0' && (unsigned char)mbuf[192u] == 0x5Au &&
+              is_valid_utf8(mbuf, mn) &&
+              mn > olen + clen &&
+              memcmp(mbuf, open_tag, olen) == 0 &&
+              memcmp(mbuf + mn - clen, close_tag, clen) == 0 &&
+              is_balanced_json_object(mbuf + olen, mn - olen - clen) &&
+              strstr(mbuf, "\"truncated\":true") != NULL,
+              "Worst-case max-cap counts fit valid JSON + truncated:true + closing tag at max_bytes=192");
+
+        /* Also verify real analyzed 8192-word document at max_bytes=192 */
+        {
+            static const char *unit = "بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ ۚ\n";
+            size_t ulen = strlen(unit);
+            size_t reps = 2100u; /* > 8192 words */
+            char *big = (char *)malloc(ulen * reps + 1u);
+            CHECK(big != NULL, "big 8192-word test malloc");
+            if (big) {
+                q4_quran_analysis_t big_a;
+                q4_quran_analysis_init(&big_a);
+                for (size_t r = 0u; r < reps; r++) {
+                    memcpy(big + r * ulen, unit, ulen);
+                }
+                big[ulen * reps] = '\0';
+                CHECK(q4_quran_analyze_uthmani(big, ulen * reps, &big_a) == 0 &&
+                      big_a.word_count == Q4_QURAN_MAX_WORDS &&
+                      (big_a.truncated_flags & Q4_QURAN_TRUNC_WORDS) != 0u,
+                      "Real 8192-word document caps cleanly at Q4_QURAN_MAX_WORDS");
+                memset(mbuf, 0x5A, sizeof(mbuf));
+                mn = q4_quran_format_context_block(&big_a, mbuf, 192u);
+                CHECK(mn < 192u && mbuf[mn] == '\0' && (unsigned char)mbuf[192u] == 0x5Au &&
+                      is_valid_utf8(mbuf, mn) &&
+                      mn > olen + clen &&
+                      memcmp(mbuf, open_tag, olen) == 0 &&
+                      memcmp(mbuf + mn - clen, close_tag, clen) == 0 &&
+                      is_balanced_json_object(mbuf + olen, mn - olen - clen) &&
+                      strstr(mbuf, "\"truncated\":true") != NULL,
+                      "Real 8192-word document emits valid JSON + truncated:true + closing tag at max_bytes=192");
+                q4_quran_analysis_free(&big_a);
+                free(big);
+            }
+        }
     }
 
     q4_quran_analysis_free(&a);

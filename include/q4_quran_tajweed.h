@@ -153,7 +153,7 @@ typedef struct q4_quran_word {
     uint16_t             harakat_count;                  /* Combining mark count */
     uint32_t             mark_flags;                     /* Q4_QURAN_MARK_* bitmask */
     q4_quran_waqf_type_t trailing_waqf;                  /* Waqf immediately following word */
-    bool                 followed_by_ayah_end;           /* True if verse medallion/newline follows */
+    bool                 followed_by_ayah_end;           /* True if verse medallion/ayah marker follows */
 } q4_quran_word_t;
 
 typedef struct q4_quran_waqf_event {
@@ -233,13 +233,15 @@ int q4_quran_analyze_uthmani_cstr(const char *utf8_cstr,
  *   - Never writes past `out_buf + max_bytes`.
  *   - Always NUL-terminates when `out_buf != NULL && max_bytes > 0`.
  *   - NEVER splits a multi-byte UTF-8 sequence.
- *   - Emits syntactically valid JSON + closing tag whenever `max_bytes >= 160`.
+ *   - Emits syntactically valid JSON (including `"truncated"`) + closing tag
+ *     whenever `max_bytes >= 192` (even at maximum word/line/waqf/rule caps).
  * Returns exact byte count written (excluding NUL terminator). */
 size_t q4_quran_format_context_block(const q4_quran_analysis_t *analysis,
                                      char *out_buf,
                                      size_t max_bytes);
 
-/* O(1) word lookup helpers (1-based indices; return NULL if out of range). */
+/* Word lookup helpers (1-based indices; return NULL if out of range).
+ * q4_quran_find_word() is O(1); q4_quran_find_line_word() is O(N). */
 const q4_quran_word_t *q4_quran_find_word(const q4_quran_analysis_t *analysis,
                                           uint32_t word_index);
 const q4_quran_word_t *q4_quran_find_line_word(const q4_quran_analysis_t *analysis,
