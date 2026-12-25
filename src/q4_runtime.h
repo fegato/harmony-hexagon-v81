@@ -381,6 +381,15 @@ int         q4_host_fitq_validate_blob(const uint8_t *blob, size_t blob_bytes,
                                        uint16_t expected_qtype,
                                        uint32_t expected_rows,
                                        uint32_t expected_cols);
+int         q4_host_fitq2_validate_hdr(const q4_fitq2_mat_hdr_t *hdr,
+                                       size_t blob_bytes,
+                                       uint16_t expected_qtype,
+                                       uint32_t expected_rows,
+                                       uint32_t expected_cols);
+int         q4_host_fitq2_validate_blob(const uint8_t *blob, size_t blob_bytes,
+                                        uint16_t expected_qtype,
+                                        uint32_t expected_rows,
+                                        uint32_t expected_cols);
 int         q4_loop_validate_header(const q4_loop_header_t *hdr, uint64_t file_bytes);
 void        q4_loop_compute_slab_layout(uint64_t q4lp_file_bytes, q4_loop_slab_layout_t *out);
 
@@ -3127,6 +3136,10 @@ typedef struct q4_hw_info {
     /* Wave-12: Native HVX_FITQ32 (FTQ1) dense tensor telemetry */
     bool     has_fitq_dense;
     uint32_t fitq_dense_tensor_count;
+    /* Harmony V7 Phase-D: Native HVX_FITQ2_32 (FTQ2) dense & routed expert telemetry */
+    bool     has_fitq2_dense;
+    uint32_t fitq2_dense_tensor_count;
+    bool     has_fitq2_experts;
     bool     has_loop;
     uint64_t loop_bytes;
     /* #1744 EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter metadata */

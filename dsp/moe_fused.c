@@ -117,7 +117,124 @@ typedef struct {
     uint8_t           *fq_signs;     /* 256 B cached in_signs_gu bitmask (in heap buf) */
     uint16_t           fq_has_signs;
     uint16_t           fq_rot_in;
+    /* Harmony V7 Phase-D: FTQ2 (Q4_LAYOUT_HVX_FITQ2_32 = 10) additive cache state */
+    int                 is_fitq2;
+    q4_fitq2_scratch_t *fq2_ws;      /* 128B-aligned FTQ2 workspace (owned by xp) */
+    uint32_t            fq2_b_a8;    /* effective A8 block size (128 or dim) */
+    uint32_t            fq2_n_blk;   /* dim / fq2_b_a8 */
+    uint32_t            fq2_max_blk; /* allocated block stride capacity */
 } moe_fnt_xcache_t;
+
+static __attribute__((noinline)) int moe_fitq2_prepare_gu_cache(
+    moe_fnt_xcache_t *fxc, const float *x_in,
+    uint32_t batch_k, uint32_t dim,
+    const uint8_t *gate_base, uint32_t gate_cap, uint16_t gate_qt,
+    const uint8_t *up_base, uint32_t up_cap, uint16_t up_qt,
+    int use_ref,
+    const int8_t **out_xq, const float **out_sc,
+    const int32_t **out_sum, uint32_t *out_b_a8,
+    const moe_group_t *grp) {
+    if (!fxc || dim != Q4_HIDDEN_SIZE || gate_cap < 128u || up_cap < 128u) return 0;
+    const uint32_t max_blk = dim >> 4; /* 128 blocks max (b_a8 >= 16) */
+    const size_t xq_b = ((size_t)batch_k * dim + 127u) & ~(size_t)127u;
+    const size_t sc_b = ((size_t)batch_k * max_blk * sizeof(float) + 127u) & ~(size_t)127u;
+    const size_t sm_b = ((size_t)batch_k * max_blk * sizeof(int32_t) + 127u) & ~(size_t)127u;
+    const size_t ws_b = (sizeof(q4_fitq2_scratch_t) + 127u) & ~(size_t)127u;
+    if (!fxc->xp) {
+        const size_t tot = ws_b + 256u + 2u * (xq_b + sc_b + sm_b);
+        uint8_t *buf = (uint8_t *)moe_alloc_aligned_128(tot);
+        if (!buf) return 0;
+        fxc->xp          = (uint32_t *)buf;
+        fxc->fq2_ws      = (q4_fitq2_scratch_t *)buf;
+        fxc->fq_signs    = buf + ws_b;
+        fxc->fq_x        = (int8_t *)(buf + ws_b + 256u);
+        fxc->fq_sc       = (float *)(buf + ws_b + 256u + xq_b);
+        fxc->fq_sum      = (int32_t *)(buf + ws_b + 256u + xq_b + sc_b);
+        fxc->fq_gather   = buf + ws_b + 256u + xq_b + sc_b + sm_b;
+        fxc->batch_k     = batch_k;
+        fxc->is_fitq2    = 1;
+        fxc->fq2_max_blk = max_blk;
+        fxc->valid       = 0;
+    }
+    if (!fxc->is_fitq2 || !fxc->fq2_ws || fxc->batch_k < batch_k) return 0;
+    q4_fitq2_scratch_t *ws = fxc->fq2_ws;
+    q4_fitq2_mat_hdr_t *hg = (q4_fitq2_mat_hdr_t *)ws->hdr0;
+    q4_fitq2_mat_hdr_t *hu = (q4_fitq2_mat_hdr_t *)ws->hdr1;
+    if (q4_fitq2_read_validate_hdr(gate_base, gate_cap, gate_qt, 0u, dim, hg) != Q4_OK) return 0;
+    if (q4_fitq2_read_validate_hdr(up_base,   up_cap,   up_qt,   0u, dim, hu) != Q4_OK) return 0;
+    const uint32_t b_a8_g = q4_fitq2_eff_a8_block(dim, hg->a8_block_size);
+    const uint32_t b_a8_u = q4_fitq2_eff_a8_block(dim, hu->a8_block_size);
+    if (b_a8_g == 0u || b_a8_g != b_a8_u || hg->rot_in != hu->rot_in) return 0;
+    const uint32_t n_blk = dim / b_a8_g;
+    if (n_blk == 0u || n_blk > fxc->fq2_max_blk) return 0;
+    const uint16_t hsg = (hg->flags & Q4_FITQ2_FLAG_IN_SIGNS) ? 1u : 0u;
+    const uint16_t hsu = (hu->flags & Q4_FITQ2_FLAG_IN_SIGNS) ? 1u : 0u;
+    if (hsg != hsu) return 0;
+    const uint32_t g_cap = (hg->total_bytes != 0u) ? hg->total_bytes : gate_cap;
+    const uint32_t u_cap = (hu->total_bytes != 0u) ? hu->total_bytes : up_cap;
+    if (hsg) {
+        if (hg->insign_off < 128u || hg->insign_off + 256u > g_cap ||
+            hu->insign_off < 128u || hu->insign_off + 256u > u_cap) return 0;
+        q4_fitq_copy_section_safe(ws->insign0, gate_base, hg->insign_off, 256u, g_cap);
+        q4_fitq_copy_section_safe(ws->insign1, up_base,   hu->insign_off, 256u, u_cap);
+        if (memcmp(ws->insign0, ws->insign1, 256u) != 0) return 0;
+    }
+    const int hit = (fxc->valid && fxc->fq_rot_in == hg->rot_in &&
+                     fxc->fq_has_signs == hsg && fxc->fq2_b_a8 == b_a8_g &&
+                     (!hsg || memcmp(fxc->fq_signs, ws->insign0, 256u) == 0));
+    if (!hit) {
+        const int use_hvx = !use_ref;
+        for (uint32_t t = 0u; t < batch_k; ++t) {
+            const float *xt = x_in + (size_t)t * dim;
+#ifdef __hexagon__
+            if (use_hvx && b_a8_g == dim && hg->rot_in == 512u && (dim & 511u) == 0u &&
+                (((uintptr_t)xt | (uintptr_t)ws->xrot | (uintptr_t)(fxc->fq_x + (size_t)t * dim)) & 127u) == 0u) {
+                q4_hvx_fwht512_quant_i8_sum_v81(xt, hsg ? ws->insign0 : NULL, dim >> 9, ws->xrot,
+                                                fxc->fq_x + (size_t)t * dim,
+                                                &fxc->fq_sc[t], &fxc->fq_sum[t]);
+                continue;
+            }
+#endif
+            memcpy(ws->xrot, xt, (size_t)dim * sizeof(float));
+            if (hg->rot_in > 1u || hsg) {
+                q4_fitq_rot_in_inplace(ws->xrot, dim, hg->rot_in, hsg ? ws->insign0 : NULL);
+            }
+            q4_fitq2_quant_a8_blocks(ws->xrot, dim, b_a8_g,
+                                     fxc->fq_x + (size_t)t * dim,
+                                     fxc->fq_sc + (size_t)t * n_blk,
+                                     fxc->fq_sum + (size_t)t * n_blk, use_hvx);
+        }
+        if (hsg) memcpy(fxc->fq_signs, ws->insign0, 256u);
+        fxc->fq_has_signs = hsg;
+        fxc->fq_rot_in    = hg->rot_in;
+        fxc->fq2_b_a8     = b_a8_g;
+        fxc->fq2_n_blk    = n_blk;
+        fxc->valid        = 1;
+    }
+    const uint32_t nt = grp->n_toks;
+    if (nt == 1u) {
+        const uint32_t t0 = grp->tok_idx[0];
+        *out_xq   = fxc->fq_x   + (size_t)t0 * dim;
+        *out_sc   = fxc->fq_sc  + (size_t)t0 * n_blk;
+        *out_sum  = fxc->fq_sum + (size_t)t0 * n_blk;
+    } else {
+        uint8_t *gb  = fxc->fq_gather;
+        int8_t  *gxq = (int8_t *)gb;
+        float   *gsc = (float *)(gb + xq_b);
+        int32_t *gsm = (int32_t *)(gb + xq_b + sc_b);
+        for (uint32_t i = 0u; i < nt; ++i) {
+            const uint32_t ti = grp->tok_idx[i];
+            memcpy(gxq + (size_t)i * dim,   fxc->fq_x   + (size_t)ti * dim, dim);
+            memcpy(gsc + (size_t)i * n_blk, fxc->fq_sc  + (size_t)ti * n_blk, (size_t)n_blk * sizeof(float));
+            memcpy(gsm + (size_t)i * n_blk, fxc->fq_sum + (size_t)ti * n_blk, (size_t)n_blk * sizeof(int32_t));
+        }
+        *out_xq  = gxq;
+        *out_sc  = gsc;
+        *out_sum = gsm;
+    }
+    *out_b_a8 = b_a8_g;
+    return 1;
+}
 
 static __attribute__((noinline)) int moe_fitq_prepare_gu_cache(moe_fnt_xcache_t *fxc, const float *x_in,
                                      uint32_t batch_k, uint32_t dim,
@@ -267,9 +384,11 @@ static void moe_eval_expert(q4_engine_ctx_t *ctx, const q4_expert_desc_t *ed,
     const uint8_t lm_d = q4_qtype_is_fnt_trellis(ed->down_qtype) ? ed->layout_mode
                        : ((ed->layout_mode == Q4_LAYOUT_HVX_TRELLIS32) ? Q4_LAYOUT_HVX_TILE32 : ed->layout_mode);
 
-    /* Arm 16: Harmony Quant v4 FITQ 1.0 (Q4_LAYOUT_HVX_FITQ32 = 7, qtype 60..63). */
-    const int is_fitq = (ed->layout_mode == Q4_LAYOUT_HVX_FITQ32);
-    const int use_ref = (step_flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
+    /* Arm 16: Harmony Quant v4 FITQ 1.0 (Q4_LAYOUT_HVX_FITQ32 = 7, qtype 60..63).
+     * V7 Phase-D: Harmony Quant v7 FITQ 2.0.0 (Q4_LAYOUT_HVX_FITQ2_32 = 10, qtype 80..95). */
+    const int is_fitq  = (ed->layout_mode == Q4_LAYOUT_HVX_FITQ32);
+    const int is_fitq2 = (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32);
+    const int use_ref  = (step_flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
     int did_fnt_gu = 0;
     if (is_fitq) {
         const uint32_t g_cap = (ed->gate_off < ed->total_bytes) ? (ed->total_bytes - ed->gate_off) : 0u;
@@ -295,9 +414,34 @@ static void moe_eval_expert(q4_engine_ctx_t *ctx, const q4_expert_desc_t *ed,
                                           inter, dim, x_sub, NULL, NULL, NULL, nt, use_ref, ws, u_buf);
         }
         did_fnt_gu = 1;
+    } else if (is_fitq2) {
+        const uint32_t g_cap = (ed->gate_off < ed->total_bytes) ? (ed->total_bytes - ed->gate_off) : 0u;
+        const uint32_t u_cap = (ed->up_off   < ed->total_bytes) ? (ed->total_bytes - ed->up_off)   : 0u;
+        const uint32_t bk = (fxc && fxc->batch_k > 0u) ? fxc->batch_k : nt;
+        const int8_t  *fxq  = NULL;
+        const float   *fsc  = NULL;
+        const int32_t *fsum = NULL;
+        uint32_t fb_a8 = 0u;
+        if (fxc && moe_fitq2_prepare_gu_cache(fxc, x_in, bk, dim,
+                                              ebase + ed->gate_off, g_cap, ed->gate_qtype,
+                                              ebase + ed->up_off,   u_cap, ed->up_qtype,
+                                              use_ref, &fxq, &fsc, &fsum, &fb_a8, grp)) {
+            (void)q4_fitq2_gate_up_forward_f32(ctx->sess,
+                                               ebase + ed->gate_off, g_cap, ed->gate_qtype,
+                                               ebase + ed->up_off,   u_cap, ed->up_qtype,
+                                               inter, dim, fxq, fsc, fsum, fb_a8, nt,
+                                               use_ref, fxc->fq2_ws, g_buf, u_buf);
+        } else {
+            q4_fitq2_scratch_t *ws2 = (fxc && fxc->is_fitq2) ? fxc->fq2_ws : NULL;
+            (void)q4_fitq2_mat_forward_f32(ctx->sess, ebase + ed->gate_off, g_cap, ed->gate_qtype,
+                                           inter, dim, x_sub, NULL, NULL, NULL, 0u, nt, use_ref, ws2, g_buf);
+            (void)q4_fitq2_mat_forward_f32(ctx->sess, ebase + ed->up_off, u_cap, ed->up_qtype,
+                                           inter, dim, x_sub, NULL, NULL, NULL, 0u, nt, use_ref, ws2, u_buf);
+        }
+        did_fnt_gu = 1;
     }
 #ifdef __hexagon__
-    if (!did_fnt_gu && !use_ref && fxc && fxc->valid && !fxc->is_fitq &&
+    if (!did_fnt_gu && !use_ref && fxc && fxc->valid && !fxc->is_fitq && !fxc->is_fitq2 &&
         !((step_flags & Q4_STEP_FLAG_USE_HMX) && nt >= 16u) &&
         nt <= ctx->max_batch_k && (dim & 511u) == 0u &&
         lm_g == Q4_LAYOUT_HVX_TRELLIS32 && lm_u == Q4_LAYOUT_HVX_TRELLIS32 &&
@@ -415,6 +559,11 @@ static void moe_eval_expert(q4_engine_ctx_t *ctx, const q4_expert_desc_t *ed,
             q4_fitq_scratch_t *ws = (fxc && fxc->is_fitq) ? fxc->fq_ws : NULL;
             (void)q4_fitq_mat_forward_f32(ctx->sess, ebase + ed->down_off, d_cap,
                                           dim, inter, g_buf, NULL, NULL, NULL, nt, use_ref, ws, y_buf);
+        } else if (is_fitq2) {
+            const uint32_t d_cap = (ed->down_off < ed->total_bytes) ? (ed->total_bytes - ed->down_off) : 0u;
+            q4_fitq2_scratch_t *ws2 = (fxc && fxc->is_fitq2) ? fxc->fq2_ws : NULL;
+            (void)q4_fitq2_mat_forward_f32(ctx->sess, ebase + ed->down_off, d_cap, ed->down_qtype,
+                                           dim, inter, g_buf, NULL, NULL, NULL, 0u, nt, use_ref, ws2, y_buf);
         } else {
             q4_linear_raw_f32(ctx, ed->down_qtype, lm_d, tflags, fwht_dn, ed->fwht_seed,
                               ed->scale_exp_bias, ebase + ed->down_off, ed->down_plane_off,
@@ -4802,6 +4951,9 @@ static __attribute__((noinline)) void moe_eval_expert_csr(
     memset(&g_sub, 0, sizeof(g_sub));
     g_sub.expert_id  = (uint16_t)expert_id;
     g_sub.cache_slot = Q4_SLOT_INVALID;
+    moe_fnt_xcache_t fxc_csr;
+    memset(&fxc_csr, 0, sizeof(fxc_csr));
+    moe_fnt_xcache_t *fxc_ptr = (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) ? &fxc_csr : NULL;
 
     for (uint32_t i0 = 0u; i0 < nt; i0 += chunk_cap) {
         const uint32_t ck = ((nt - i0) > chunk_cap) ? chunk_cap : (nt - i0);
@@ -4814,8 +4966,12 @@ static __attribute__((noinline)) void moe_eval_expert_csr(
             g_sub.tok_w[j]    = 1.0f;
         }
         memset(y_chunk, 0, (size_t)ck * dim * sizeof(float));
+        if (fxc_ptr) {
+            fxc_ptr->batch_k = ck;
+            fxc_ptr->valid   = 0; /* x_chunk holds a fresh chunk of ck tokens each iteration */
+        }
         moe_eval_expert(ctx, ed, ebase, x_chunk, &g_sub, step_flags,
-                        y_chunk, NULL, NULL, 0u, NULL);
+                        y_chunk, NULL, NULL, 0u, fxc_ptr);
         for (uint32_t j = 0u; j < ck; ++j) {
             const uint32_t tok = (uint32_t)csr_tok_idx[off0 + i0 + j];
             const float    w   = csr_w[off0 + i0 + j];
@@ -4831,6 +4987,7 @@ static __attribute__((noinline)) void moe_eval_expert_csr(
             for (uint32_t d = 0u; d < dim; ++d) dst[d] += w * src[d];
         }
     }
+    free(fxc_csr.xp);
 }
 
 static __attribute__((noinline)) uint64_t moe_post_miss_wave_csr(

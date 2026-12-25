@@ -44,6 +44,7 @@
 #endif
 #include "../hw_quant/v3/fnt_ref.h"
 #include "../hw_quant/v4/fitq_ref.h"
+#include "../hw_quant/v4/fitq2_ref.h"
 #include "../hw_quant/engram/engram_page4k_ref.h"
 
 #include <arpa/inet.h>
@@ -35502,6 +35503,350 @@ static void test_v302_vision_vit_hmx_perf(void) {
     }
 }
 
+/* ---- Harmony V7 Phase-D: FITQ 2.0.0 ("FTQ2") Host Loader, Validation & Mixed-Code Experts ---- */
+static uint8_t *v7d_make_ftq2_blob(uint16_t qt, uint32_t rows, uint32_t cols,
+                                   uint16_t rot_in, uint16_t rot_out,
+                                   uint16_t a8_blk, uint16_t extra_flags,
+                                   uint32_t seed, size_t *out_sz) {
+    const uint16_t cid = (uint16_t)(qt - Q4_QT_HVX_FITQ2_FQ0P5);
+    const uint32_t nw  = q4_fitq2_tile_words(qt);
+    const int is_p8    = (cid == FITQ2_CODE_PLAIN8) ? 1 : 0;
+    const uint32_t r_bands = (rows + 511u) >> 9;
+    const uint32_t n_kt    = cols >> 4;
+    const size_t tiles_b   = is_p8 ? ((size_t)rows * cols)
+                                   : ((size_t)r_bands * n_kt * nw * 128u);
+    const uint32_t tiles_off = 128u;
+    const uint32_t srow_off  = (uint32_t)((tiles_off + tiles_b + 127u) & ~(size_t)127u);
+    size_t cur = (size_t)srow_off + (size_t)rows * 4u;
+    uint32_t insign_off = 0u, outsign_off = 0u;
+    uint16_t flags = (uint16_t)(Q4_FITQ2_FLAG_SROW_FP32 | extra_flags);
+    if (rot_in > 1u) {
+        flags |= Q4_FITQ2_FLAG_IN_SIGNS;
+        insign_off = (uint32_t)((cur + 127u) & ~(size_t)127u);
+        cur = (size_t)insign_off + (size_t)(((cols + 31u) >> 5) * 4u);
+    }
+    if (rot_out > 1u) {
+        flags |= Q4_FITQ2_FLAG_OUT_SIGNS;
+        outsign_off = (uint32_t)((cur + 127u) & ~(size_t)127u);
+        cur = (size_t)outsign_off + (size_t)(((rows + 31u) >> 5) * 4u);
+    }
+    const size_t tot = (cur + 127u) & ~(size_t)127u;
+    uint8_t *buf = (uint8_t *)calloc(1u, tot);
+    if (!buf) return NULL;
+
+    q4_fitq2_mat_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic         = Q4_FITQ2_MAT_MAGIC;
+    h.version       = Q4_FITQ2_MAT_VERSION;
+    h.code_id       = cid;
+    h.flags         = flags;
+    h.a8_block_size = a8_blk;
+    h.rot_in        = rot_in;
+    h.rot_out       = rot_out;
+    h.n_rows        = rows;
+    h.n_cols        = cols;
+    h.unit_f32      = is_p8 ? 1.0f : fitq2_default_unit_f32(fitq2_code_by_id((int)cid));
+    h.centre_f32    = fitq2_code_centre((int)cid);
+    h.tile_words    = nw;
+    h.tiles_off     = tiles_off;
+    h.srow_off      = srow_off;
+    h.insign_off    = insign_off;
+    h.outsign_off   = outsign_off;
+    h.total_bytes   = (uint32_t)tot;
+    memcpy(buf, &h, sizeof(h));
+
+    uint32_t st = seed ? seed : 0x7F170201u;
+    for (size_t i = 0u; i < tiles_b; ++i) {
+        st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+        buf[tiles_off + i] = (uint8_t)(st & 0xFFu);
+    }
+    float *sr = (float *)(void *)(buf + srow_off);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        sr[r] = 0.02f + 0.001f * (float)(r & 31u);
+    }
+    if (insign_off) {
+        const uint32_t nw_s = (cols + 31u) >> 5;
+        uint32_t *ip = (uint32_t *)(void *)(buf + insign_off);
+        for (uint32_t i = 0u; i < nw_s; ++i) {
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            ip[i] = st;
+        }
+    }
+    if (outsign_off) {
+        const uint32_t nw_s = (rows + 31u) >> 5;
+        uint32_t *op = (uint32_t *)(void *)(buf + outsign_off);
+        for (uint32_t i = 0u; i < nw_s; ++i) {
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            op[i] = st;
+        }
+    }
+    *out_sz = tot;
+    return buf;
+}
+
+static void test_v7_phase_d_fitq2_host_loader(void) {
+    printf("[test] V7 Phase-D FITQ 2.0.0 (FTQ2) host header/blob validation, mixed-code experts & fail-closed .q4rm\n");
+
+    /* 1. ABI constants & name helpers */
+    CHECK(sizeof(q4_fitq2_mat_hdr_t) == 128u &&
+          Q4_LAYOUT_HVX_FITQ2_32 == 10u &&
+          Q4_QT_HVX_FITQ2_FQ0P5 == 80u && Q4_QT_HVX_FITQ2_FQ1P5 == 84u &&
+          Q4_QT_HVX_FITQ2_FQ2P5 == 87u && Q4_QT_HVX_FITQ2_FQ3 == 88u &&
+          Q4_QT_HVX_FITQ2_FQ4 == 90u && Q4_QT_HVX_FITQ2_FQ5 == 92u &&
+          Q4_QT_HVX_FITQ2_FQ6 == 94u && Q4_QT_HVX_FITQ2_PLAIN8 == 95u &&
+          strcmp(q4_qtype_name(Q4_QT_HVX_FITQ2_FQ1P5), "HVX_FITQ2_FQ1P5") == 0 &&
+          strcmp(q4_qtype_name(Q4_QT_HVX_FITQ2_FQ3), "HVX_FITQ2_FQ3") == 0 &&
+          strcmp(q4_qtype_name(Q4_QT_HVX_FITQ2_FQ4), "HVX_FITQ2_FQ4") == 0 &&
+          strcmp(q4_qtype_name(Q4_QT_HVX_FITQ2_PLAIN8), "HVX_FITQ2_PLAIN8") == 0 &&
+          strcmp(q4_layout_name(Q4_LAYOUT_HVX_FITQ2_32), "HVX_FITQ2_32") == 0,
+          "V7-D FTQ2 ABI constants (128B hdr, qtype 80..95, layout 10) & name helpers");
+
+    /* 2. Positive & fail-closed negative validation on q4_host_fitq2_validate_{hdr,blob} */
+    const uint16_t valid_qts[7] = {
+        Q4_QT_HVX_FITQ2_FQ1P5, Q4_QT_HVX_FITQ2_FQ2P5, Q4_QT_HVX_FITQ2_FQ3,
+        Q4_QT_HVX_FITQ2_FQ4, Q4_QT_HVX_FITQ2_FQ5, Q4_QT_HVX_FITQ2_FQ6,
+        Q4_QT_HVX_FITQ2_PLAIN8
+    };
+    bool all_valid_ok = true;
+    for (int i = 0; i < 7; ++i) {
+        const uint32_t nr = (i >= 4) ? 256u : 512u;
+        const uint32_t nc = 512u;
+        const uint16_t a8 = (i & 1) ? 0u : 128u;
+        size_t bsz = 0u;
+        uint8_t *blob = v7d_make_ftq2_blob(valid_qts[i], nr, nc, (a8 ? 512u : 1u), 1u, a8, 0u, (uint32_t)(100 + i), &bsz);
+        if (!blob || q4_host_fitq2_validate_blob(blob, bsz, valid_qts[i], nr, nc) != Q4_OK) {
+            all_valid_ok = false;
+        }
+        free(blob);
+    }
+    CHECK(all_valid_ok, "V7-D q4_host_fitq2_validate_blob accepts fq1p5/fq2p5/fq3/fq4/fq5/fq6/plain8 (blk128 & whole, non-512 rows)");
+
+    size_t bsz = 0u;
+    uint8_t *base_blob = v7d_make_ftq2_blob(Q4_QT_HVX_FITQ2_FQ4, 512u, 512u, 512u, 128u, 128u, 0u, 42u, &bsz);
+    CHECK(base_blob != NULL, "V7-D alloc base FTQ2 blob");
+    if (base_blob) {
+        q4_fitq2_mat_hdr_t h;
+        memcpy(&h, base_blob, sizeof(h));
+        bool neg_ok = true;
+
+        q4_fitq2_mat_hdr_t hb = h;
+        hb.magic = Q4_FITQ_MAT_MAGIC;
+        if (q4_host_fitq2_validate_hdr(&hb, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+
+        hb = h; hb.version = 1u;
+        if (q4_host_fitq2_validate_hdr(&hb, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+
+        hb = h; hb.flags &= (uint16_t)~Q4_FITQ2_FLAG_SROW_FP32;
+        if (q4_host_fitq2_validate_hdr(&hb, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+
+        if (q4_host_fitq2_validate_hdr(&h, bsz, Q4_QT_HVX_FITQ2_FQ3, 512u, 512u) == Q4_OK) neg_ok = false;
+
+        hb = h; hb.tile_words = 24u;
+        if (q4_host_fitq2_validate_hdr(&hb, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+
+        hb = h; hb.centre_f32 = 19.0f;
+        if (q4_host_fitq2_validate_hdr(&hb, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+        hb = h; hb.unit_f32 = 0.0f;
+        if (q4_host_fitq2_validate_hdr(&hb, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+
+        hb = h; hb.a8_block_size = 96u;
+        if (q4_host_fitq2_validate_hdr(&hb, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+        hb = h; hb.a8_block_size = 8u;
+        if (q4_host_fitq2_validate_hdr(&hb, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+
+        if (q4_host_fitq2_validate_blob(base_blob, bsz - 128u, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+
+        float *sr = (float *)(void *)(base_blob + h.srow_off);
+        const float orig0 = sr[7];
+        sr[7] = 0.0f;
+        if (q4_host_fitq2_validate_blob(base_blob, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+        uint32_t sub_u = 0x00000010u;
+        memcpy(&sr[7], &sub_u, 4u);
+        if (q4_host_fitq2_validate_blob(base_blob, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+        sr[7] = NAN;
+        if (q4_host_fitq2_validate_blob(base_blob, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+        sr[7] = INFINITY;
+        if (q4_host_fitq2_validate_blob(base_blob, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) == Q4_OK) neg_ok = false;
+        sr[7] = orig0;
+        if (q4_host_fitq2_validate_blob(base_blob, bsz, Q4_QT_HVX_FITQ2_FQ4, 512u, 512u) != Q4_OK) neg_ok = false;
+
+        size_t p8_sz = 0u;
+        uint8_t *p8_bad = v7d_make_ftq2_blob(Q4_QT_HVX_FITQ2_PLAIN8, 64u, 128u, 1u, 1u, 0u,
+                                             Q4_FITQ2_FLAG_TILE_INMAJOR, 7u, &p8_sz);
+        if (p8_bad && q4_host_fitq2_validate_blob(p8_bad, p8_sz, Q4_QT_HVX_FITQ2_PLAIN8, 64u, 128u) == Q4_OK) {
+            neg_ok = false;
+        }
+        free(p8_bad);
+
+        CHECK(neg_ok, "V7-D fail-closed rejection of bad magic/version/flags/qtype/tile_words/centre/unit/a8/trunc/subnormal/NaN/Inf/plain8-inmajor");
+        free(base_blob);
+    }
+
+    /* 3. Full q4_engine_open on synthetic V7 FTQ2 .q4rm (mixed fq4/fq5/fq6/plain8 dense + mixed fq1p5/fq3/fq4 experts) */
+    {
+        char rm_p[128];
+        snprintf(rm_p, sizeof(rm_p), "/tmp/test_v7d_fitq2_%d.q4rm", (int)getpid());
+
+        const uint16_t d_qts[4]  = { Q4_QT_HVX_FITQ2_FQ4, Q4_QT_HVX_FITQ2_FQ5, Q4_QT_HVX_FITQ2_FQ6, Q4_QT_HVX_FITQ2_PLAIN8 };
+        const uint16_t d_tids[4] = { Q4_TID_GDN_QKV, Q4_TID_SSM_OUT, Q4_TID_HC_ATTN_DOWN, Q4_TID_HC_FFN_DOWN };
+        const uint32_t d_rows[4] = { 512u, 512u, 256u, 256u };
+        const uint32_t d_cols[4] = { 512u, 512u, 512u, 512u };
+        uint8_t *d_blobs[4] = { NULL, NULL, NULL, NULL };
+        size_t   d_sz[4]    = { 0u, 0u, 0u, 0u };
+        size_t   dense_b    = 0u;
+        for (int i = 0; i < 4; ++i) {
+            d_blobs[i] = v7d_make_ftq2_blob(d_qts[i], d_rows[i], d_cols[i], 512u, 1u, 128u, 0u, (uint32_t)(500 + i), &d_sz[i]);
+            dense_b += (d_sz[i] + 127u) & ~(size_t)127u;
+        }
+
+        const uint16_t e_qts[3] = { Q4_QT_HVX_FITQ2_FQ1P5, Q4_QT_HVX_FITQ2_FQ3, Q4_QT_HVX_FITQ2_FQ4 };
+        uint8_t *e_blobs[3][3] = {{NULL}};
+        size_t   e_sz[3][3]    = {{0u}};
+        size_t   e_tot[3]      = { 0u, 0u, 0u };
+        size_t   exp_b         = 0u;
+        for (int e = 0; e < 3; ++e) {
+            e_blobs[e][0] = v7d_make_ftq2_blob(e_qts[e], 512u, 2048u, 512u, 1u, 128u, 0u, (uint32_t)(800 + e * 3 + 0), &e_sz[e][0]);
+            e_blobs[e][1] = v7d_make_ftq2_blob(e_qts[e], 512u, 2048u, 512u, 1u, 128u, 0u, (uint32_t)(800 + e * 3 + 1), &e_sz[e][1]);
+            e_blobs[e][2] = v7d_make_ftq2_blob(e_qts[e], 2048u, 512u, 512u, 128u, 128u, 0u, (uint32_t)(800 + e * 3 + 2), &e_sz[e][2]);
+            size_t tot = ((e_sz[e][0] + 127u) & ~(size_t)127u)
+                       + ((e_sz[e][1] + 127u) & ~(size_t)127u)
+                       + ((e_sz[e][2] + 127u) & ~(size_t)127u);
+            e_tot[e] = (tot + 4095u) & ~(size_t)4095u;
+            exp_b += e_tot[e];
+        }
+
+        const uint64_t tdir_off  = 4096ULL;
+        const uint64_t edir_off  = 8192ULL;
+        const uint64_t dense_off = 12288ULL;
+        const uint64_t dense_pad = (dense_b + 4095u) & ~(size_t)4095u;
+        const uint64_t exp_off   = dense_off + dense_pad;
+        const uint64_t tot_b     = exp_off + exp_b;
+
+        uint8_t *rm_buf = (uint8_t *)calloc(1u, (size_t)tot_b);
+        if (rm_buf) {
+            q4_rm_header_t rh;
+            memset(&rh, 0, sizeof(rh));
+            rh.magic               = Q4_MAGIC_RM;
+            rh.version             = Q4_FORMAT_VERSION;
+            rh.header_bytes        = sizeof(rh);
+            rh.total_file_bytes    = tot_b;
+            rh.n_layers            = 1u;
+            rh.hidden_size         = 2048u;
+            rh.vocab_size          = 1024u;
+            rh.n_experts           = 3u;
+            rh.n_experts_used      = 2u;
+            rh.expert_inter_size   = 512u;
+            rh.default_layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+            rh.tensor_dir_off      = tdir_off;
+            rh.tensor_count        = 4u;
+            rh.expert_dir_off      = edir_off;
+            rh.expert_count        = 3u;
+            rh.dense_data_off      = dense_off;
+            rh.dense_data_bytes    = dense_pad;
+            rh.expert_data_off     = exp_off;
+            rh.expert_data_bytes   = exp_b;
+            snprintf(rh.quant_profile, sizeof(rh.quant_profile), "V7-FTQ2-UNIT");
+            memcpy(rm_buf, &rh, sizeof(rh));
+
+            q4_tensor_desc_t tds[4];
+            memset(tds, 0, sizeof(tds));
+            uint64_t cur_d = dense_off;
+            for (int i = 0; i < 4; ++i) {
+                tds[i].file_offset     = cur_d;
+                tds[i].byte_size       = (uint64_t)d_sz[i];
+                tds[i].dims[0]         = d_cols[i];
+                tds[i].dims[1]         = d_rows[i];
+                tds[i].tensor_id       = d_tids[i];
+                tds[i].layer_id        = 0u;
+                tds[i].qtype           = d_qts[i];
+                tds[i].fwht_block_size = 512u;
+                tds[i].layout_mode     = Q4_LAYOUT_HVX_FITQ2_32;
+                tds[i].n_dims          = 2u;
+                tds[i].n_planes        = 1u;
+                tds[i].group_size      = 1u;
+                memcpy(rm_buf + cur_d, d_blobs[i], d_sz[i]);
+                cur_d += (uint64_t)((d_sz[i] + 127u) & ~(size_t)127u);
+            }
+            memcpy(rm_buf + tdir_off, tds, sizeof(tds));
+
+            q4_expert_desc_t eds[3];
+            memset(eds, 0, sizeof(eds));
+            uint64_t cur_e = exp_off;
+            for (int e = 0; e < 3; ++e) {
+                const uint32_t g_off = 0u;
+                const uint32_t u_off = (uint32_t)((e_sz[e][0] + 127u) & ~(size_t)127u);
+                const uint32_t d_off = u_off + (uint32_t)((e_sz[e][1] + 127u) & ~(size_t)127u);
+                eds[e].file_offset   = cur_e;
+                eds[e].total_bytes   = (uint32_t)e_tot[e];
+                eds[e].payload_bytes = d_off + (uint32_t)e_sz[e][2];
+                eds[e].gate_off      = g_off;
+                eds[e].gate_bytes    = (uint32_t)e_sz[e][0];
+                eds[e].up_off        = u_off;
+                eds[e].up_bytes      = (uint32_t)e_sz[e][1];
+                eds[e].down_off      = d_off;
+                eds[e].down_bytes    = (uint32_t)e_sz[e][2];
+                eds[e].gate_qtype    = e_qts[e];
+                eds[e].up_qtype      = e_qts[e];
+                eds[e].down_qtype    = e_qts[e];
+                eds[e].layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                eds[e].fwht_block_size = 512u;
+                memcpy(rm_buf + cur_e + g_off, e_blobs[e][0], e_sz[e][0]);
+                memcpy(rm_buf + cur_e + u_off, e_blobs[e][1], e_sz[e][1]);
+                memcpy(rm_buf + cur_e + d_off, e_blobs[e][2], e_sz[e][2]);
+                cur_e += (uint64_t)e_tot[e];
+            }
+            memcpy(rm_buf + edir_off, eds, sizeof(eds));
+
+            FILE *f = fopen(rm_p, "wb");
+            if (f) { fwrite(rm_buf, 1u, (size_t)tot_b, f); fclose(f); }
+
+            q4_engine_config_t cfg;
+            q4_engine_config_default(&cfg);
+            cfg.model_path   = rm_p;
+            cfg.cpu_ref_mode = true;
+            q4_engine_t *eng = q4_engine_open(&cfg);
+            const q4_hw_info_t *hw = eng ? q4_engine_hw_info(eng) : NULL;
+            CHECK(eng != NULL && hw != NULL && hw->has_rm_file &&
+                  hw->has_fitq2_dense && hw->fitq2_dense_tensor_count == 4u &&
+                  hw->has_fitq2_experts && !hw->has_fitq_dense,
+                  "V7-D q4_engine_open loads FTQ2 .q4rm (4 mixed dense + 3 mixed fq1p5/fq3/fq4 experts; has_fitq_dense stays false)");
+            if (eng) q4_engine_close(eng);
+
+            q4_fitq2_mat_hdr_t dh0;
+            memcpy(&dh0, rm_buf + dense_off, sizeof(dh0));
+            float zero_f = 0.0f;
+            float saved_f = 0.0f;
+            memcpy(&saved_f, rm_buf + dense_off + dh0.srow_off, 4u);
+            memcpy(rm_buf + dense_off + dh0.srow_off, &zero_f, 4u);
+            f = fopen(rm_p, "wb");
+            if (f) { fwrite(rm_buf, 1u, (size_t)tot_b, f); fclose(f); }
+            q4_engine_t *eng_bad1 = q4_engine_open(&cfg);
+            const q4_hw_info_t *hw_bad1 = eng_bad1 ? q4_engine_hw_info(eng_bad1) : NULL;
+            CHECK(eng_bad1 == NULL || hw_bad1 == NULL || !hw_bad1->has_rm_file,
+                  "V7-D q4_engine_open rejects zero FP32 s_row in FTQ2 dense .q4rm fail-closed");
+            if (eng_bad1) q4_engine_close(eng_bad1);
+            memcpy(rm_buf + dense_off + dh0.srow_off, &saved_f, 4u);
+
+            eds[1].gate_qtype = Q4_QT_HVX_FITQ_T4;
+            memcpy(rm_buf + edir_off, eds, sizeof(eds));
+            f = fopen(rm_p, "wb");
+            if (f) { fwrite(rm_buf, 1u, (size_t)tot_b, f); fclose(f); }
+            q4_engine_t *eng_bad2 = q4_engine_open(&cfg);
+            const q4_hw_info_t *hw_bad2 = eng_bad2 ? q4_engine_hw_info(eng_bad2) : NULL;
+            CHECK(eng_bad2 == NULL || hw_bad2 == NULL || !hw_bad2->has_rm_file,
+                  "V7-D q4_engine_open rejects FTQ1 qtype under FTQ2 layout expert descriptor fail-closed");
+            if (eng_bad2) q4_engine_close(eng_bad2);
+
+            free(rm_buf);
+            (void)unlink(rm_p);
+        }
+        for (int i = 0; i < 4; ++i) free(d_blobs[i]);
+        for (int e = 0; e < 3; ++e) {
+            for (int p = 0; p < 3; ++p) free(e_blobs[e][p]);
+        }
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -35607,6 +35952,7 @@ int main(void) {
     test_v7_stridekv_qsa_paging();
     test_v302_silicon_multimodal_twopass_and_adaptive_k();
     test_v302_vision_vit_hmx_perf();
+    test_v7_phase_d_fitq2_host_loader();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

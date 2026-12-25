@@ -23,6 +23,7 @@
 #include "q4_smmu_quarantine.h"
 #include "q4_vtcm_layout.h"
 #include "../../hw_quant/v4/fitq_ref.h"
+#include "../../hw_quant/v4/fitq2_ref.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22181,6 +22182,570 @@ static int run_v302_cdsp_sleep_gdn_unit(void) {
     return fails;
 }
 
+/* =========================================================================
+ * Harmony V7 Phase-D: FITQ 2.0.0 ("FTQ2") Production Wiring Unit Suite
+ *   - Dense FTQ2: fq1p5, fq3, fq4 (blk128 & whole-token), fq5, fq6, fq2p5
+ *     (verified ref fallback), plain8, non-512 n_rows (256, 80), TILE_INMAJOR,
+ *     row-slice, pair/multi shared-X, col-slice, and WS cached bypass.
+ *   - Fail-closed q4_engine_init FTQ2 validation (bad magic/flags/qtype/srow).
+ *   - Mixed-code MoE Layer 0 (fq1p5 + fq3 + fq4 coexisting in same layer,
+ *     M=1,3,4,6,8 + Two-Pass Pass-B CSR s_tok=10) vs independent FP64 ref!
+ * ========================================================================= */
+static uint32_t v7d_xs32(uint32_t *st) {
+    uint32_t x = *st;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *st = x;
+    return x;
+}
+
+static void v7d_fwht_f64(double *x, uint32_t n, uint32_t blk) {
+    if (blk <= 1u) return;
+    const double inv = 1.0 / sqrt((double)blk);
+    for (uint32_t b = 0u; b < n / blk; ++b) {
+        double *p = x + (size_t)b * blk;
+        for (uint32_t h = 1u; h < blk; h <<= 1) {
+            for (uint32_t i = 0u; i < blk; i += (h << 1)) {
+                for (uint32_t j = 0u; j < h; ++j) {
+                    const double u = p[i + j], v = p[i + j + h];
+                    p[i + j] = u + v; p[i + j + h] = u - v;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < blk; ++i) p[i] *= inv;
+    }
+}
+
+static void v7d_apply_signs_f64(double *x, const uint8_t *bits, uint32_t n) {
+    if (!bits) return;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if ((bits[i >> 3] >> (i & 7u)) & 1u) x[i] = -x[i];
+    }
+}
+
+static uint8_t *v7d_pack_ftq2_mat(uint16_t qt, uint32_t rows, uint32_t cols,
+                                  uint16_t rot_in, uint16_t rot_out,
+                                  uint16_t a8_blk, int tile_inmajor,
+                                  uint32_t *rng, uint32_t *out_bytes) {
+    const uint16_t cid = (uint16_t)(qt - Q4_QT_HVX_FITQ2_FQ0P5);
+    const uint32_t nw  = q4_fitq2_tile_words(qt);
+    const int is_p8    = (cid == FITQ2_CODE_PLAIN8) ? 1 : 0;
+    const uint32_t r_bands = (rows + 511u) >> 9;
+    const uint32_t n_kt    = cols >> 4;
+    const size_t tiles_b   = is_p8 ? ((size_t)rows * cols)
+                                   : ((size_t)r_bands * n_kt * nw * 128u);
+    const uint32_t tiles_off = 128u;
+    const uint32_t srow_off  = (uint32_t)((tiles_off + tiles_b + 127u) & ~(size_t)127u);
+    size_t cur = (size_t)srow_off + (size_t)rows * 4u;
+    uint32_t insign_off = 0u, outsign_off = 0u;
+    uint16_t flags = Q4_FITQ2_FLAG_SROW_FP32;
+    if (tile_inmajor && !is_p8) flags |= Q4_FITQ2_FLAG_TILE_INMAJOR;
+    if (rot_in > 1u) {
+        flags |= Q4_FITQ2_FLAG_IN_SIGNS;
+        insign_off = (uint32_t)((cur + 127u) & ~(size_t)127u);
+        cur = (size_t)insign_off + (size_t)(((cols + 31u) >> 5) * 4u);
+    }
+    if (rot_out > 1u) {
+        flags |= Q4_FITQ2_FLAG_OUT_SIGNS;
+        outsign_off = (uint32_t)((cur + 127u) & ~(size_t)127u);
+        cur = (size_t)outsign_off + (size_t)(((rows + 31u) >> 5) * 4u);
+    }
+    const size_t tot = (cur + 127u) & ~(size_t)127u;
+    uint8_t *buf = NULL;
+    if (posix_memalign((void **)&buf, 128u, tot) != 0 || !buf) return NULL;
+    memset(buf, 0, tot);
+
+    q4_fitq2_mat_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic         = Q4_FITQ2_MAT_MAGIC;
+    h.version       = Q4_FITQ2_MAT_VERSION;
+    h.code_id       = cid;
+    h.flags         = flags;
+    h.a8_block_size = a8_blk;
+    h.rot_in        = rot_in;
+    h.rot_out       = rot_out;
+    h.n_rows        = rows;
+    h.n_cols        = cols;
+    h.unit_f32      = is_p8 ? 1.0f : fitq2_default_unit_f32(fitq2_code_by_id((int)cid));
+    h.centre_f32    = fitq2_code_centre((int)cid);
+    h.tile_words    = nw;
+    h.tiles_off     = tiles_off;
+    h.srow_off      = srow_off;
+    h.insign_off    = insign_off;
+    h.outsign_off   = outsign_off;
+    h.total_bytes   = (uint32_t)tot;
+    memcpy(buf, &h, sizeof(h));
+
+    if (is_p8) {
+        uint8_t *wp = buf + tiles_off;
+        for (size_t i = 0u; i < tiles_b; ++i) wp[i] = (uint8_t)(v7d_xs32(rng) & 0xFFu);
+    } else {
+        uint32_t *wp = (uint32_t *)(void *)(buf + tiles_off);
+        const uint32_t n_nt = rows >> 4;
+        for (uint32_t b = 0u; b < r_bands; ++b) {
+            for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+                const size_t st_idx = tile_inmajor ? ((size_t)kt * r_bands + b)
+                                                   : ((size_t)b * n_kt + kt);
+                uint32_t *dst = wp + st_idx * nw * 32u;
+                for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                    const uint32_t gr_t = b * 32u + lane;
+                    if (gr_t >= n_nt) continue;
+                    for (uint32_t w = 0u; w < nw; ++w) {
+                        dst[(size_t)w * 32u + lane] = v7d_xs32(rng);
+                    }
+                }
+            }
+        }
+    }
+    float *sr = (float *)(void *)(buf + srow_off);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        sr[r] = 0.015f + 0.002f * (float)(v7d_xs32(rng) & 15u);
+    }
+    if (insign_off) {
+        const uint32_t nw_s = (cols + 31u) >> 5;
+        uint32_t *ip = (uint32_t *)(void *)(buf + insign_off);
+        for (uint32_t i = 0u; i < nw_s; ++i) ip[i] = v7d_xs32(rng);
+    }
+    if (outsign_off) {
+        const uint32_t nw_s = (rows + 31u) >> 5;
+        uint32_t *op = (uint32_t *)(void *)(buf + outsign_off);
+        for (uint32_t i = 0u; i < nw_s; ++i) op[i] = v7d_xs32(rng);
+    }
+    *out_bytes = (uint32_t)tot;
+    return buf;
+}
+
+static void v7d_ftq2_mat_f64_ref(const uint8_t *blob, uint16_t qt,
+                                 const float *x_in, uint32_t nt, float *y_out) {
+    q4_fitq2_mat_hdr_t h;
+    memcpy(&h, blob, sizeof(h));
+    const uint32_t N = h.n_rows, K = h.n_cols;
+    const uint32_t b_a8 = fitq2_a8_effective_block_size(K, (uint32_t)h.a8_block_size);
+    const uint32_t nb   = K / b_a8;
+    float  *w_row  = (float  *)malloc((size_t)K * sizeof(float));
+    double *xr     = (double *)malloc((size_t)K * sizeof(double));
+    float  *xr_f   = (float  *)malloc((size_t)K * sizeof(float));
+    int8_t *xq     = (int8_t *)malloc((size_t)K);
+    float  *xsc    = (float  *)malloc((size_t)nb * sizeof(float));
+    double *y_row  = (double *)malloc((size_t)N * sizeof(double));
+    const uint8_t *ins  = (h.flags & Q4_FITQ2_FLAG_IN_SIGNS)  ? (blob + h.insign_off)  : NULL;
+    const uint8_t *outs = (h.flags & Q4_FITQ2_FLAG_OUT_SIGNS) ? (blob + h.outsign_off) : NULL;
+
+    for (uint32_t t = 0u; t < nt; ++t) {
+        for (uint32_t c = 0u; c < K; ++c) xr[c] = (double)x_in[(size_t)t * K + c];
+        if (ins) v7d_apply_signs_f64(xr, ins, K);
+        if (h.rot_in > 1u) v7d_fwht_f64(xr, K, h.rot_in);
+        for (uint32_t c = 0u; c < K; ++c) xr_f[c] = (float)xr[c];
+        (void)fitq2_quantize_a8_blocks(xr_f, K, b_a8, xq, xsc, NULL);
+        for (uint32_t r = 0u; r < N; ++r) {
+            (void)q4_dequant_row_ref(qt, Q4_LAYOUT_HVX_FITQ2_32, 0u, 0, blob, NULL, r, K, w_row);
+            double acc = 0.0;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                double bacc = 0.0;
+                for (uint32_t i = 0u; i < b_a8; ++i) {
+                    const uint32_t idx = b * b_a8 + i;
+                    bacc += (double)w_row[idx] * (double)xq[idx];
+                }
+                acc += bacc * (double)xsc[b];
+            }
+            y_row[r] = acc;
+        }
+        if (h.rot_out > 1u) v7d_fwht_f64(y_row, N, h.rot_out);
+        if (outs) v7d_apply_signs_f64(y_row, outs, N);
+        for (uint32_t r = 0u; r < N; ++r) y_out[(size_t)t * N + r] = (float)y_row[r];
+    }
+    free(w_row); free(xr); free(xr_f); free(xq); free(xsc); free(y_row);
+}
+
+static void v7d_err_stats(const float *a, const float *b, uint32_t n,
+                          double *rel_out, double *cos_out) {
+    double d2 = 0.0, b2 = 0.0, a2 = 0.0, dot = 0.0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const double va = (double)a[i], vb = (double)b[i];
+        if (!isfinite(va) || !isfinite(vb)) { *rel_out = 1e30; *cos_out = -1.0; return; }
+        const double d = va - vb;
+        d2 += d * d; b2 += vb * vb; a2 += va * va; dot += va * vb;
+    }
+    *rel_out = (b2 > 0.0) ? sqrt(d2 / b2) : sqrt(d2);
+    *cos_out = (a2 > 0.0 && b2 > 0.0) ? (dot / sqrt(a2 * b2)) : 1.0;
+}
+
+static int run_v7_phase_d_fitq2_unit(void) {
+    printf("\n=== [UNIT-58] Harmony V7 Phase-D FTQ2 Production Wiring (Dense + Mixed MoE + Fail-Closed) ===\n");
+    int fails = 0;
+    uint32_t rng = 0x56374401u;
+
+    q4_rm_header_t rh;
+    memset(&rh, 0, sizeof(rh));
+    rh.magic = Q4_MAGIC_RM; rh.version = Q4_FORMAT_VERSION; rh.header_bytes = sizeof(rh);
+    rh.n_layers = 1u; rh.hidden_size = 2048u; rh.vocab_size = 1024u;
+    rh.n_experts = 4u; rh.n_experts_used = 4u;
+    rh.expert_inter_size = 512u; rh.shared_inter_size = 512u;
+    rh.rms_norm_eps = 1e-6f; rh.rope_theta = 10000000.0;
+    q4_state_desc_t st;
+    memset(&st, 0, sizeof(st));
+    st.rm_header_vaddr = (uint64_t)(uintptr_t)&rh;
+
+    q4_engine_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    if (q4_engine_init(&ctx, NULL, NULL, &st, NULL, 16u) != Q4_OK) {
+        printf("  [FAIL] 58A q4_engine_init failed\n");
+        return 1;
+    }
+
+    /* 58A: Dense FTQ2 across fq1p5/fq3/fq4/fq5/fq6/fq2p5/plain8, blk128 & whole, non-512 rows, TILE_INMAJOR */
+    struct {
+        const char *tag;
+        uint16_t qt;
+        uint32_t N, K;
+        uint16_t rin, rout, a8;
+        int inmajor;
+    } cases[] = {
+        { "fq1p5_blk128",  Q4_QT_HVX_FITQ2_FQ1P5,  512u, 512u, 512u,   1u, 128u, 0 },
+        { "fq3_whole",     Q4_QT_HVX_FITQ2_FQ3,    512u, 512u, 512u, 128u,   0u, 0 },
+        { "fq4_blk128",    Q4_QT_HVX_FITQ2_FQ4,   1024u, 512u, 512u, 128u, 128u, 0 },
+        { "fq4_inmajor",   Q4_QT_HVX_FITQ2_FQ4,    512u, 256u, 128u,   1u, 128u, 1 },
+        { "fq5_non512",    Q4_QT_HVX_FITQ2_FQ5,    256u, 512u, 512u, 128u, 128u, 0 },
+        { "fq6_non512",    Q4_QT_HVX_FITQ2_FQ6,     80u, 256u, 128u,   1u, 128u, 0 },
+        { "fq2p5_ref_fb",  Q4_QT_HVX_FITQ2_FQ2P5,  512u, 256u, 256u,   1u, 128u, 0 },
+        { "plain8_blk128", Q4_QT_HVX_FITQ2_PLAIN8, 256u, 512u, 512u, 128u, 128u, 0 },
+        { "plain8_whole",  Q4_QT_HVX_FITQ2_PLAIN8,  64u, 128u,   1u,   1u,   0u, 0 },
+    };
+    const uint32_t m_list[5] = { 1u, 3u, 4u, 6u, 8u };
+    double worst_rel = 0.0, worst_cos = 1.0;
+    int sub_fails = 0;
+    for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        uint32_t bsz = 0u;
+        uint8_t *blob = v7d_pack_ftq2_mat(cases[ci].qt, cases[ci].N, cases[ci].K,
+                                          cases[ci].rin, cases[ci].rout, cases[ci].a8,
+                                          cases[ci].inmajor, &rng, &bsz);
+        q4_tensor_desc_t td;
+        memset(&td, 0, sizeof(td));
+        td.byte_size = bsz; td.dims[0] = cases[ci].K; td.dims[1] = cases[ci].N;
+        td.qtype = cases[ci].qt; td.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+        td.fwht_block_size = (cases[ci].rin > 1u) ? cases[ci].rin : 0u;
+        q4_tensor_view_t tv;
+        memset(&tv, 0, sizeof(tv));
+        tv.data = blob; tv.desc = &td; tv.k_cols = cases[ci].K; tv.n_rows = cases[ci].N;
+        tv.qtype = cases[ci].qt; tv.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+        tv.fwht_block_size = td.fwht_block_size;
+
+        const uint32_t max_m = 8u;
+        float *x = (float *)malloc((size_t)max_m * cases[ci].K * sizeof(float));
+        float *y_got = (float *)malloc((size_t)max_m * cases[ci].N * sizeof(float));
+        float *y_ref = (float *)malloc((size_t)max_m * cases[ci].N * sizeof(float));
+        for (uint32_t i = 0u; i < max_m * cases[ci].K; ++i) {
+            x[i] = ((float)(int32_t)(v7d_xs32(&rng) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+        }
+        v7d_ftq2_mat_f64_ref(blob, cases[ci].qt, x, max_m, y_ref);
+        for (uint32_t mi = 0u; mi < 5u; ++mi) {
+            const uint32_t m = m_list[mi];
+            memset(y_got, 0, (size_t)m * cases[ci].N * sizeof(float));
+            q4_linear_f32(&ctx, &tv, x, m, 0u, cases[ci].N, 0u, y_got, cases[ci].N);
+            double rl = 0.0, cs = 0.0;
+            v7d_err_stats(y_got, y_ref, m * cases[ci].N, &rl, &cs);
+            if (rl > worst_rel) worst_rel = rl;
+            if (cs < worst_cos) worst_cos = cs;
+            if (rl > 1e-5 || cs < 0.999999) {
+                printf("  [FAIL] 58A %s M=%u rel=%.2e cos=%.7f\n", cases[ci].tag, m, rl, cs);
+                sub_fails++;
+            }
+        }
+        /* Also test row slice (row_start=128, row_count=128) on fq4_blk128 (rot_out=128 divides 128) */
+        if (ci == 2u) {
+            float *ys = (float *)calloc(4u * 128u, sizeof(float));
+            q4_linear_f32(&ctx, &tv, x, 4u, 128u, 128u, 0u, ys, 128u);
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                double rl = 0.0, cs = 0.0;
+                v7d_err_stats(ys + (size_t)t * 128u, y_ref + (size_t)t * cases[ci].N + 128u, 128u, &rl, &cs);
+                if (rl > 1e-5 || cs < 0.999999) { sub_fails++; printf("  [FAIL] 58A row-slice rel=%.2e\n", rl); }
+            }
+            free(ys);
+        }
+        free(x); free(y_got); free(y_ref); free(blob);
+    }
+    /* Shared-X pair (fq4 + fq3), multi-shared-X (3-way), col-slice (2 halves), and WS cached s_tok=24 > max_batch_k */
+    {
+        uint32_t b0 = 0u, b1 = 0u, b2 = 0u;
+        uint8_t *m0 = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, 512u, 512u, 512u, 1u, 128u, 0, &rng, &b0);
+        uint8_t *m1 = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ3, 512u, 512u, 512u, 1u, 128u, 0, &rng, &b1);
+        uint8_t *m2 = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ1P5, 512u, 512u, 512u, 1u, 128u, 0, &rng, &b2);
+        /* Force identical in_signs across m0, m1, m2 to test the 1x shared A8 quant cache! */
+        q4_fitq2_mat_hdr_t h0, h1, h2;
+        memcpy(&h0, m0, sizeof(h0)); memcpy(&h1, m1, sizeof(h1)); memcpy(&h2, m2, sizeof(h2));
+        memcpy(m1 + h1.insign_off, m0 + h0.insign_off, 64u);
+        memcpy(m2 + h2.insign_off, m0 + h0.insign_off, 64u);
+        q4_tensor_desc_t td[3]; memset(td, 0, sizeof(td));
+        q4_tensor_view_t tv[3]; memset(tv, 0, sizeof(tv));
+        uint8_t *ms[3] = { m0, m1, m2 };
+        uint32_t bs[3] = { b0, b1, b2 };
+        uint16_t qts[3] = { Q4_QT_HVX_FITQ2_FQ4, Q4_QT_HVX_FITQ2_FQ3, Q4_QT_HVX_FITQ2_FQ1P5 };
+        for (int i = 0; i < 3; ++i) {
+            td[i].byte_size = bs[i]; td[i].dims[0] = 512u; td[i].dims[1] = 512u;
+            td[i].qtype = qts[i]; td[i].layout_mode = Q4_LAYOUT_HVX_FITQ2_32; td[i].fwht_block_size = 512u;
+            tv[i].data = ms[i]; tv[i].desc = &td[i]; tv[i].k_cols = 512u; tv[i].n_rows = 512u;
+            tv[i].qtype = qts[i]; tv[i].layout_mode = Q4_LAYOUT_HVX_FITQ2_32; tv[i].fwht_block_size = 512u;
+        }
+        const uint32_t st_ws = 24u;
+        float *x = (float *)malloc((size_t)st_ws * 512u * sizeof(float));
+        float *y0 = (float *)calloc((size_t)st_ws * 512u, sizeof(float));
+        float *y1 = (float *)calloc((size_t)st_ws * 512u, sizeof(float));
+        float *y2 = (float *)calloc((size_t)st_ws * 512u, sizeof(float));
+        float *r0 = (float *)calloc((size_t)st_ws * 512u, sizeof(float));
+        float *r1 = (float *)calloc((size_t)st_ws * 512u, sizeof(float));
+        float *r2 = (float *)calloc((size_t)st_ws * 512u, sizeof(float));
+        for (uint32_t i = 0u; i < st_ws * 512u; ++i) x[i] = ((float)(int32_t)(v7d_xs32(&rng) & 0xFFFFu) / 32768.0f - 1.0f) * 0.4f;
+        v7d_ftq2_mat_f64_ref(m0, qts[0], x, st_ws, r0);
+        v7d_ftq2_mat_f64_ref(m1, qts[1], x, st_ws, r1);
+        v7d_ftq2_mat_f64_ref(m2, qts[2], x, st_ws, r2);
+
+        q4_linear_pair_shared_x(&ctx, &tv[0], 512u, y0, 512u, &tv[1], 512u, y1, 512u, x, 4u, 0u);
+        double rl0 = 0.0, cs0 = 0.0, rl1 = 0.0, cs1 = 0.0, rl2 = 0.0, cs2 = 0.0;
+        v7d_err_stats(y0, r0, 4u * 512u, &rl0, &cs0);
+        v7d_err_stats(y1, r1, 4u * 512u, &rl1, &cs1);
+        if (rl0 > 1e-5 || cs0 < 0.999999 || rl1 > 1e-5 || cs1 < 0.999999) sub_fails++;
+
+        const q4_tensor_view_t *warr[3] = { &tv[0], &tv[1], &tv[2] };
+        const uint32_t rows3[3] = { 512u, 512u, 512u };
+        float *yarr[3] = { y0, y1, y2 };
+        q4_linear_multi_shared_x(&ctx, 3u, warr, rows3, yarr, rows3, x, 4u, 0u);
+        v7d_err_stats(y2, r2, 4u * 512u, &rl2, &cs2);
+        if (rl2 > 1e-5 || cs2 < 0.999999) sub_fails++;
+
+        /* WS cached with s_tok=24 > max_batch_k=16 and USE_HMX flag set */
+        memset(y0, 0, (size_t)st_ws * 512u * sizeof(float));
+        q4_linear_ws_f32_cached(&ctx, &tv[0], x, st_ws, 0u, 512u, Q4_STEP_FLAG_USE_HMX, y0, 512u, NULL, NULL);
+        v7d_err_stats(y0, r0, st_ws * 512u, &rl0, &cs0);
+        if (rl0 > 1e-5 || cs0 < 0.999999) sub_fails++;
+
+        /* Col-slice split [0:256] + [256:512] on a rot_in=256 FTQ2 matrix */
+        uint32_t bcs = 0u;
+        uint8_t *mcs = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, 512u, 512u, 256u, 128u, 128u, 0, &rng, &bcs);
+        q4_tensor_desc_t tdcs; memset(&tdcs, 0, sizeof(tdcs));
+        tdcs.byte_size = bcs; tdcs.dims[0] = 512u; tdcs.dims[1] = 512u;
+        tdcs.qtype = Q4_QT_HVX_FITQ2_FQ4; tdcs.layout_mode = Q4_LAYOUT_HVX_FITQ2_32; tdcs.fwht_block_size = 256u;
+        q4_tensor_view_t tvcs; memset(&tvcs, 0, sizeof(tvcs));
+        tvcs.data = mcs; tvcs.desc = &tdcs; tvcs.k_cols = 512u; tvcs.n_rows = 512u;
+        tvcs.qtype = Q4_QT_HVX_FITQ2_FQ4; tvcs.layout_mode = Q4_LAYOUT_HVX_FITQ2_32; tvcs.fwht_block_size = 256u;
+        v7d_ftq2_mat_f64_ref(mcs, Q4_QT_HVX_FITQ2_FQ4, x, 2u, r0);
+        float xh0[2u * 256u], xh1[2u * 256u];
+        for (uint32_t t = 0u; t < 2u; ++t) {
+            memcpy(xh0 + t * 256u, x + t * 512u, 256u * sizeof(float));
+            memcpy(xh1 + t * 256u, x + t * 512u + 256u, 256u * sizeof(float));
+        }
+        q4_linear_col_slice_f32(&ctx, &tvcs, xh0, 2u, 0u, 256u, 0u, y0, 0);
+        q4_linear_col_slice_f32(&ctx, &tvcs, xh1, 2u, 256u, 256u, 0u, y0, 1);
+        v7d_err_stats(y0, r0, 2u * 512u, &rl0, &cs0);
+        if (rl0 > 1e-5 || cs0 < 0.999999) sub_fails++;
+
+        free(mcs); free(m0); free(m1); free(m2);
+        free(x); free(y0); free(y1); free(y2); free(r0); free(r1); free(r2);
+    }
+    printf("  [%s] 58A Dense FTQ2 (9 codes/layouts + row-slice + pair/multi + WS + col-slice): worst_rel=%.2e worst_cos=%.7f fails=%d\n",
+           sub_fails == 0 ? "PASS" : "FAIL", worst_rel, worst_cos, sub_fails);
+    fails += sub_fails;
+
+    /* 58B: Fail-closed q4_engine_init FTQ2 dense validation */
+    {
+        uint32_t bsz = 0u;
+        uint8_t *ok_blob = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, 256u, 512u, 128u, 1u, 128u, 0, &rng, &bsz);
+        q4_rm_header_t rh2 = rh;
+        rh2.tensor_count = 1u; rh2.dense_data_off = 4096u; rh2.dense_data_bytes = bsz;
+        q4_tensor_desc_t td2; memset(&td2, 0, sizeof(td2));
+        td2.file_offset = 4096u; td2.byte_size = bsz; td2.dims[0] = 512u; td2.dims[1] = 256u;
+        td2.n_dims = 2u; td2.tensor_id = Q4_TID_HC_ATTN_DOWN; td2.layer_id = 0u;
+        td2.qtype = Q4_QT_HVX_FITQ2_FQ4; td2.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+        q4_mem_region_t rgns[Q4_MAX_MEM_REGIONS]; memset(rgns, 0, sizeof(rgns));
+        rgns[0].kind = Q4_RGN_DENSE_TRUNK; rgns[0].flags = Q4_RGN_FLAG_VALID;
+        rgns[0].dsp_vaddr = (uint64_t)(uintptr_t)ok_blob; rgns[0].size_bytes = bsz; rgns[0].file_base_off = 4096u;
+        q4_state_desc_t st2; memset(&st2, 0, sizeof(st2));
+        st2.rm_header_vaddr = (uint64_t)(uintptr_t)&rh2; st2.tensor_dir_vaddr = (uint64_t)(uintptr_t)&td2;
+        q4_engine_ctx_t c2; memset(&c2, 0, sizeof(c2));
+        int ok1 = (q4_engine_init(&c2, NULL, rgns, &st2, NULL, 8u) == Q4_OK);
+        q4_engine_destroy(&c2);
+
+        /* Corrupt s_row[3] to FP32 subnormal -> MUST fail closed! */
+        q4_fitq2_mat_hdr_t h2; memcpy(&h2, ok_blob, sizeof(h2));
+        float *sr = (float *)(void *)(ok_blob + h2.srow_off);
+        const float sv = sr[3];
+        uint32_t sub_u = 0x00000008u;
+        memcpy(&sr[3], &sub_u, 4u);
+        memset(&c2, 0, sizeof(c2));
+        int rej_sub = (q4_engine_init(&c2, NULL, rgns, &st2, NULL, 8u) != Q4_OK);
+        sr[3] = sv;
+
+        /* Corrupt magic -> MUST fail closed! */
+        ok_blob[0] ^= 0xFFu;
+        memset(&c2, 0, sizeof(c2));
+        int rej_mag = (q4_engine_init(&c2, NULL, rgns, &st2, NULL, 8u) != Q4_OK);
+        const int b_ok = (ok1 && rej_sub && rej_mag);
+        printf("  [%s] 58B q4_engine_init FTQ2 fail-closed (valid=%d rej_subnormal=%d rej_magic=%d)\n",
+               b_ok ? "PASS" : "FAIL", ok1, rej_sub, rej_mag);
+        if (!b_ok) fails++;
+        free(ok_blob);
+    }
+
+    /* 58C: Mixed-code routed MoE Layer 0 (fq1p5 + fq3 + fq4 coexisting in same layer!) + CSR Pass-B */
+    {
+        const uint16_t e_qts[4] = {
+            Q4_QT_HVX_FITQ2_FQ1P5, Q4_QT_HVX_FITQ2_FQ3,
+            Q4_QT_HVX_FITQ2_FQ4,   Q4_QT_HVX_FITQ2_FQ1P5
+        };
+        uint8_t *e_g[4], *e_u[4], *e_d[4];
+        uint32_t g_sz[4], u_sz[4], d_sz[4], e_tot[4];
+        size_t total_exp_bytes = 0u;
+        /* Share identical gate/up in_signs across ALL 4 mixed-code experts to exercise layer A8 cache! */
+        uint8_t shared_gu_signs[256];
+        for (uint32_t i = 0u; i < 256u; ++i) shared_gu_signs[i] = (uint8_t)(v7d_xs32(&rng) & 0xFFu);
+
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            e_g[e] = v7d_pack_ftq2_mat(e_qts[e], 512u, 2048u, 512u, 1u, 128u, 0, &rng, &g_sz[e]);
+            e_u[e] = v7d_pack_ftq2_mat(e_qts[e], 512u, 2048u, 512u, 1u, 128u, 0, &rng, &u_sz[e]);
+            e_d[e] = v7d_pack_ftq2_mat(e_qts[e], 2048u, 512u, 512u, 128u, 128u, 0, &rng, &d_sz[e]);
+            q4_fitq2_mat_hdr_t hg, hu;
+            memcpy(&hg, e_g[e], sizeof(hg)); memcpy(&hu, e_u[e], sizeof(hu));
+            memcpy(e_g[e] + hg.insign_off, shared_gu_signs, 256u);
+            memcpy(e_u[e] + hu.insign_off, shared_gu_signs, 256u);
+            e_tot[e] = (g_sz[e] + u_sz[e] + d_sz[e] + 4095u) & ~4095u;
+            total_exp_bytes += e_tot[e];
+        }
+        uint8_t *exp_pool = NULL;
+        if (posix_memalign((void **)&exp_pool, 128u, total_exp_bytes) != 0 || !exp_pool) {
+            q4_engine_destroy(&ctx);
+            return fails + 1;
+        }
+        memset(exp_pool, 0, total_exp_bytes);
+        q4_expert_desc_t edir[4];
+        memset(edir, 0, sizeof(edir));
+        uint64_t cur_off = 4096ULL;
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            edir[e].file_offset     = cur_off;
+            edir[e].total_bytes     = e_tot[e];
+            edir[e].payload_bytes   = g_sz[e] + u_sz[e] + d_sz[e];
+            edir[e].gate_off        = 0u;
+            edir[e].gate_bytes      = g_sz[e];
+            edir[e].up_off          = g_sz[e];
+            edir[e].up_bytes        = u_sz[e];
+            edir[e].down_off        = g_sz[e] + u_sz[e];
+            edir[e].down_bytes      = d_sz[e];
+            edir[e].gate_qtype      = e_qts[e];
+            edir[e].up_qtype        = e_qts[e];
+            edir[e].down_qtype      = e_qts[e];
+            edir[e].layout_mode     = Q4_LAYOUT_HVX_FITQ2_32;
+            edir[e].fwht_block_size = 512u;
+            uint8_t *dst = exp_pool + (cur_off - 4096ULL);
+            memcpy(dst + edir[e].gate_off, e_g[e], g_sz[e]);
+            memcpy(dst + edir[e].up_off,   e_u[e], u_sz[e]);
+            memcpy(dst + edir[e].down_off, e_d[e], d_sz[e]);
+            cur_off += e_tot[e];
+        }
+
+        float *rtr_w = (float *)malloc(4u * 2048u * sizeof(float));
+        for (uint32_t i = 0u; i < 4u * 2048u; ++i) {
+            rtr_w[i] = ((float)(int32_t)(v7d_xs32(&rng) & 0xFFFFu) / 32768.0f - 1.0f) * 0.05f;
+        }
+        q4_mem_region_t mrgns[Q4_MAX_MEM_REGIONS]; memset(mrgns, 0, sizeof(mrgns));
+        mrgns[0].kind = Q4_RGN_EXPERT_CACHE; mrgns[0].flags = Q4_RGN_FLAG_VALID;
+        mrgns[0].dsp_vaddr = (uint64_t)(uintptr_t)exp_pool;
+        mrgns[0].size_bytes = total_exp_bytes; mrgns[0].file_base_off = 4096ULL;
+        q4_state_desc_t mst = st;
+        mst.expert_dir_vaddr = (uint64_t)(uintptr_t)edir;
+        q4_engine_ctx_t mctx; memset(&mctx, 0, sizeof(mctx));
+        int m_fails = (q4_engine_init(&mctx, NULL, mrgns, &mst, NULL, 16u) != Q4_OK) ? 1 : 0;
+        q4_tensor_desc_t rtd; memset(&rtd, 0, sizeof(rtd));
+        rtd.dims[0] = 2048u; rtd.dims[1] = 4u; rtd.qtype = Q4_QT_F32; rtd.layout_mode = Q4_LAYOUT_ROW_MAJOR;
+        mctx.layer_t[0][Q4_TID_FFN_GATE_INP] = (q4_tensor_view_t){
+            (const uint8_t *)rtr_w, &rtd, {0}, 2048u, 4u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0
+        };
+
+        const uint32_t max_m = 10u;
+        float *x_moe = (float *)malloc((size_t)max_m * 2048u * sizeof(float));
+        float *y_f   = (float *)calloc((size_t)max_m * 2048u, sizeof(float));
+        float *y_r   = (float *)calloc((size_t)max_m * 2048u, sizeof(float));
+        float *y_g   = (float *)calloc((size_t)max_m * 2048u, sizeof(float));
+        for (uint32_t i = 0u; i < max_m * 2048u; ++i) {
+            x_moe[i] = ((float)(int32_t)(v7d_xs32(&rng) & 0xFFFFu) / 32768.0f - 1.0f) * 0.35f;
+        }
+
+        /* Compute exact FP64 reference across all 4 mixed-code experts */
+        float *eg_r = (float *)malloc((size_t)max_m * 512u * sizeof(float));
+        float *eu_r = (float *)malloc((size_t)max_m * 512u * sizeof(float));
+        float *ed_r = (float *)malloc((size_t)max_m * 2048u * sizeof(float));
+        double probs[10][4];
+        for (uint32_t t = 0u; t < max_m; ++t) {
+            double lg[4], mx = -1e30, sm = 0.0;
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                double d = 0.0;
+                for (uint32_t c = 0u; c < 2048u; ++c) d += (double)x_moe[(size_t)t * 2048u + c] * (double)rtr_w[(size_t)e * 2048u + c];
+                lg[e] = d;
+                if (d > mx) mx = d;
+            }
+            for (uint32_t e = 0u; e < 4u; ++e) { probs[t][e] = exp(lg[e] - mx); sm += probs[t][e]; }
+            for (uint32_t e = 0u; e < 4u; ++e) probs[t][e] /= sm;
+        }
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            v7d_ftq2_mat_f64_ref(e_g[e], e_qts[e], x_moe, max_m, eg_r);
+            v7d_ftq2_mat_f64_ref(e_u[e], e_qts[e], x_moe, max_m, eu_r);
+            for (uint32_t i = 0u; i < max_m * 512u; ++i) {
+                const double g = (double)eg_r[i];
+                eg_r[i] = (float)((g / (1.0 + exp(-g))) * (double)eu_r[i]);
+            }
+            v7d_ftq2_mat_f64_ref(e_d[e], e_qts[e], eg_r, max_m, ed_r);
+            for (uint32_t t = 0u; t < max_m; ++t) {
+                for (uint32_t c = 0u; c < 2048u; ++c) {
+                    y_g[(size_t)t * 2048u + c] += (float)(probs[t][e] * (double)ed_r[(size_t)t * 2048u + c]);
+                }
+            }
+        }
+
+        double m_wrel = 0.0, m_wcos = 1.0;
+        for (uint32_t mi = 0u; mi < 5u; ++mi) {
+            const uint32_t m = m_list[mi];
+            memset(y_f, 0, (size_t)m * 2048u * sizeof(float));
+            memset(y_r, 0, (size_t)m * 2048u * sizeof(float));
+            if (q4_moe_layer_forward(&mctx, 0u, x_moe, m, 0u, y_f, NULL) != Q4_OK) m_fails++;
+            if (q4_moe_layer_forward(&mctx, 0u, x_moe, m, Q4_STEP_FLAG_REF_C_KERNELS, y_r, NULL) != Q4_OK) m_fails++;
+            double rl_g = 0.0, cs_g = 0.0, rl_r = 0.0, cs_r = 0.0;
+            v7d_err_stats(y_f, y_g, m * 2048u, &rl_g, &cs_g);
+            v7d_err_stats(y_f, y_r, m * 2048u, &rl_r, &cs_r);
+            if (rl_g > m_wrel) m_wrel = rl_g;
+            if (cs_g < m_wcos) m_wcos = cs_g;
+            if (rl_g > 1e-5 || cs_g < 0.999999 || rl_r > 1e-5 || cs_r < 0.999999) m_fails++;
+        }
+
+        /* Two-Pass Pass-B CSR (s_tok = 10, all 4 mixed-code experts active on every token) */
+        uint32_t csr_off[5] = { 0u, 10u, 20u, 30u, 40u };
+        uint16_t csr_tok[40];
+        float    csr_w[40];
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            for (uint32_t t = 0u; t < 10u; ++t) {
+                csr_tok[e * 10u + t] = (uint16_t)t;
+                csr_w[e * 10u + t]   = (float)probs[t][e];
+            }
+        }
+        memset(y_f, 0, (size_t)max_m * 2048u * sizeof(float));
+        if (q4_moe_layer_pass_b_csr(&mctx, 0u, x_moe, max_m,
+                                    csr_off, csr_tok, csr_w, 0u, y_f, NULL) != Q4_OK) {
+            m_fails++;
+        }
+        double rl_csr = 0.0, cs_csr = 0.0;
+        v7d_err_stats(y_f, y_g, max_m * 2048u, &rl_csr, &cs_csr);
+        if (rl_csr > 1e-5 || cs_csr < 0.999999) m_fails++;
+
+        printf("  [%s] 58C Mixed-Code MoE (fq1p5+fq3+fq4 in L0, M=1,3,4,6,8 + Pass-B CSR s_tok=10): rel=%.2e cos=%.7f csr_rel=%.2e fails=%d\n",
+               m_fails == 0 ? "PASS" : "FAIL", m_wrel, m_wcos, rl_csr, m_fails);
+        fails += m_fails;
+
+        q4_engine_destroy(&mctx);
+        free(eg_r); free(eu_r); free(ed_r);
+        free(x_moe); free(y_f); free(y_r); free(y_g);
+        free(rtr_w); free(exp_pool);
+        for (uint32_t e = 0u; e < 4u; ++e) { free(e_g[e]); free(e_u[e]); free(e_d[e]); }
+    }
+
+    q4_engine_destroy(&ctx);
+    return fails;
+}
+
 int main(int argc, char **argv) {
     const char *models_dir = "/work/models";
     int use_df_q4 = 0;
@@ -22222,7 +22787,8 @@ int main(int argc, char **argv) {
                     + run_wave_2b_unit()
                     + run_eg_b5_dfly2_unit()
                     + run_v7_dsp_multimodal_opt_unit()
-                    + run_v302_cdsp_sleep_gdn_unit();
+                    + run_v302_cdsp_sleep_gdn_unit()
+                    + run_v7_phase_d_fitq2_unit();
     if (unit_only) {
         printf("UNIT SUMMARY: total_fails=%d\n", total_fails);
         return (total_fails == 0) ? 0 : 1;
