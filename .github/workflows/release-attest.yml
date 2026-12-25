@@ -139,6 +139,11 @@ jobs:
             cp -f "${rel}" "dist/bin/$(basename "${rel}")"
           done
 
+          # Verify stripped .so <-> .so.dbg Build-ID & DWARF line-table parity and emit
+          # deterministic Play Console arm64-v8a native debug symbols archive.
+          python3 -B scripts/package_native_debug_symbols.py \
+            --out "dist/bin/harmony-native-debug-symbols-arm64-v8a.zip"
+
           # Generate canonical SHA256SUMS.txt OUTSIDE dist/bin/ so SHA256SUMS.txt is
           # never passed as an attestation subject.
           (cd dist/bin && sha256sum -- * | LC_ALL=C sort -k2) > dist/SHA256SUMS.txt

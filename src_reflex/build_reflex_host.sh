@@ -9,6 +9,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build"
 MODE="cpu"
 CLEAN="${Q4_CLEAN:-0}"
@@ -87,13 +88,19 @@ case "${MODE}" in
 
     android-jni)
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
-        CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
+        LLVM_BIN="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        CC="${LLVM_BIN}/aarch64-linux-android${ANDROID_API}-clang"
+        LLVM_OBJCOPY="${LLVM_BIN}/llvm-objcopy"
+        LLVM_STRIP="${LLVM_BIN}/llvm-strip"
         OBJ_DIR="${BUILD_DIR}/obj_android_jni"
         [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
         mkdir -p "${OBJ_DIR}"
         VERSION_MAP="${SCRIPT_DIR}/harmony_reflex_jni.map"
-        CFLAGS=("${COMMON_FLAGS[@]}" -O3 -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
-        ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
+        DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
+        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
+        SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
+        DBG_OUT="${SYM_DIR}/libharmony_reflex_engine.so.dbg"
         echo "[build_reflex] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_reflex_engine.so, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/harmony_reflex_jni.c"; do
@@ -103,16 +110,22 @@ case "${MODE}" in
         done
         "${CC}" "${ASM_FLAGS[@]}" -c "${SCRIPT_DIR}/asm/reflex_gemm_aarch64.S" -o "${OBJ_DIR}/reflex_gemm_aarch64.S.o"
         OBJS+=("${OBJ_DIR}/reflex_gemm_aarch64.S.o")
-        "${CC}" -shared -fPIC -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
+        mkdir -p "${SYM_DIR}"
+        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
             -Wl,-z,max-page-size=16384 \
+            -Wl,--build-id=sha1 \
             -Wl,--soname,libharmony_reflex_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \
             -Wl,--exclude-libs,ALL \
             "${OBJS[@]}" -lc -lm -llog \
             -o "${BUILD_DIR}/libharmony_reflex_engine.so.tmp.$$"
-        "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
-            "${BUILD_DIR}/libharmony_reflex_engine.so.tmp.$$" || true
+        "${LLVM_OBJCOPY}" --only-keep-debug \
+            "${BUILD_DIR}/libharmony_reflex_engine.so.tmp.$$" \
+            "${DBG_OUT}.tmp.$$"
+        mv -f "${DBG_OUT}.tmp.$$" "${DBG_OUT}"
+        "${LLVM_STRIP}" --strip-unneeded \
+            "${BUILD_DIR}/libharmony_reflex_engine.so.tmp.$$"
         mv -f "${BUILD_DIR}/libharmony_reflex_engine.so.tmp.$$" "${BUILD_DIR}/libharmony_reflex_engine.so"
-        ls -lh "${BUILD_DIR}/libharmony_reflex_engine.so"
+        ls -lh "${BUILD_DIR}/libharmony_reflex_engine.so" "${DBG_OUT}"
         ;;
 esac
