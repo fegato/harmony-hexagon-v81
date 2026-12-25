@@ -147,6 +147,14 @@ typedef struct q4_audio_file_s {
 void     q4_aud_sha256(const uint8_t *data, size_t len, uint8_t out32[32]);
 uint64_t q4_aud_now_ns(void);
 
+int      q4_aud_validate_header(const q4_audio_header_t *hdr,
+                                uint64_t file_size,
+                                char *err_buf,
+                                size_t err_cap);
+int      q4_aud_validate_tensor_entry(const q4_audio_tensor_entry_t *te,
+                                      uint64_t file_size,
+                                      char *err_buf,
+                                      size_t err_cap);
 int      q4_aud_file_open(const char *path,
                           bool verify_sha256,
                           q4_audio_file_t **out_file,

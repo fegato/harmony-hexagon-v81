@@ -363,6 +363,90 @@ bool q4_img_license_is_commercial(const q4_img_header_t *hdr) {
     return (strcmp(spdx, "Apache-2.0") == 0 || strcmp(spdx, "MIT") == 0);
 }
 
+int q4_img_validate_header(const q4_img_header_t *hdr,
+                           uint64_t file_size,
+                           bool allow_byom,
+                           char *err_buf,
+                           size_t err_cap) {
+    if (!hdr) {
+        set_err(err_buf, err_cap, "q4_img_validate_header: invalid argument");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (file_size < (uint64_t)sizeof(q4_img_header_t)) {
+        set_err(err_buf, err_cap, "q4_img_file_open: file too small for 4096B Q4IM header");
+        return Q4_IMG_ERR_FORMAT;
+    }
+    if (hdr->magic != Q4_MAGIC_IMG ||
+        hdr->version != Q4_IMG_FMT_VERSION ||
+        hdr->header_bytes != (uint32_t)sizeof(q4_img_header_t)) {
+        set_err(err_buf, err_cap, "q4_img_file_open: bad Q4IM magic, version, or header_bytes");
+        return Q4_IMG_ERR_FORMAT;
+    }
+    if (hdr->tensor_table_off < (uint64_t)sizeof(q4_img_header_t) ||
+        (hdr->tensor_table_off & 4095ULL) != 0ULL ||
+        hdr->data_off < (uint64_t)sizeof(q4_img_header_t) ||
+        (hdr->data_off & 4095ULL) != 0ULL ||
+        hdr->tensor_table_off > hdr->data_off ||
+        hdr->total_file_bytes < hdr->data_off ||
+        hdr->total_file_bytes > file_size ||
+        hdr->tensor_count > 65536u) {
+        set_err(err_buf, err_cap, "q4_img_file_open: invalid Q4IM offsets or tensor_count");
+        return Q4_IMG_ERR_FORMAT;
+    }
+    const uint64_t tbl_bytes = (uint64_t)hdr->tensor_count * (uint64_t)sizeof(q4_img_tensor_desc_t);
+    if (tbl_bytes > (hdr->data_off - hdr->tensor_table_off)) {
+        set_err(err_buf, err_cap, "q4_img_file_open: tensor table overlaps data section");
+        return Q4_IMG_ERR_FORMAT;
+    }
+    if (!q4_img_license_is_commercial(hdr) && !allow_byom) {
+        set_err(err_buf, err_cap,
+                "q4_img_file_open: blocked by Play Store Commercial License Guard "
+                "(requires Apache-2.0 or MIT with COMMERCIAL_OK=1, or explicit allow_byom)");
+        return Q4_IMG_ERR_LICENSE;
+    }
+    if ((hdr->flags & Q4_IMG_FLAG_HAS_PREVIEW_PROJ) != 0u) {
+        if (hdr->preview_proj_bytes < 12u ||
+            (hdr->preview_proj_bytes % sizeof(float)) != 0u ||
+            hdr->preview_proj_bytes > 65536u ||
+            hdr->preview_proj_off < hdr->data_off ||
+            hdr->preview_proj_off < (uint64_t)sizeof(q4_img_header_t) ||
+            hdr->preview_proj_off > hdr->total_file_bytes ||
+            (uint64_t)hdr->preview_proj_bytes > (hdr->total_file_bytes - hdr->preview_proj_off)) {
+            set_err(err_buf, err_cap, "q4_img_file_open: invalid preview_proj offset or size");
+            return Q4_IMG_ERR_FORMAT;
+        }
+    }
+    if ((hdr->flags & Q4_IMG_FLAG_HAS_VAE_BN) != 0u) {
+        if (hdr->vae_bn_channels == 0u ||
+            hdr->vae_bn_channels > 1024u ||
+            hdr->vae_bn_off < hdr->data_off ||
+            hdr->vae_bn_off < (uint64_t)sizeof(q4_img_header_t) ||
+            hdr->vae_bn_off > hdr->total_file_bytes) {
+            set_err(err_buf, err_cap, "q4_img_file_open: invalid vae_bn offset or channel count");
+            return Q4_IMG_ERR_FORMAT;
+        }
+        const uint64_t vec_bytes = (uint64_t)hdr->vae_bn_channels * (uint64_t)sizeof(float);
+        if ((2ULL * vec_bytes) > (hdr->total_file_bytes - hdr->vae_bn_off)) {
+            set_err(err_buf, err_cap, "q4_img_file_open: vae_bn exceeds total_file_bytes");
+            return Q4_IMG_ERR_FORMAT;
+        }
+    }
+    return Q4_IMG_OK;
+}
+
+int q4_img_validate_tensor_desc(const q4_img_header_t *hdr,
+                                const q4_img_tensor_desc_t *td) {
+    if (!hdr || !td) return Q4_IMG_ERR_ARG;
+    if (hdr->total_file_bytes < hdr->data_off) return Q4_IMG_ERR_FORMAT;
+    if ((td->file_offset & 4095ULL) != 0ULL ||
+        td->file_offset < hdr->data_off ||
+        td->file_offset > hdr->total_file_bytes ||
+        td->byte_size > (hdr->total_file_bytes - td->file_offset)) {
+        return Q4_IMG_ERR_FORMAT;
+    }
+    return Q4_IMG_OK;
+}
+
 static int pread_all(int fd, uint64_t off, void *dst, size_t len) {
     if (off > (uint64_t)INT64_MAX || (uint64_t)len > ((uint64_t)INT64_MAX - off)) {
         return Q4_IMG_ERR_FORMAT;
@@ -600,43 +684,13 @@ int q4_img_file_open(const char *path,
         return Q4_IMG_ERR_IO;
     }
 
-    if (f->hdr.magic != Q4_MAGIC_IMG ||
-        f->hdr.version != Q4_IMG_FMT_VERSION ||
-        f->hdr.header_bytes != (uint32_t)sizeof(q4_img_header_t)) {
-        set_err(err_buf, err_cap, "q4_img_file_open: bad Q4IM magic, version, or header_bytes");
+    int hrc = q4_img_validate_header(&f->hdr, f->file_size, allow_byom, err_buf, err_cap);
+    if (hrc != Q4_IMG_OK) {
         q4_img_file_close(f);
-        return Q4_IMG_ERR_FORMAT;
+        return hrc;
     }
-
-    if (f->hdr.tensor_table_off < (uint64_t)sizeof(q4_img_header_t) ||
-        (f->hdr.tensor_table_off & 4095ULL) != 0ULL ||
-        f->hdr.data_off < (uint64_t)sizeof(q4_img_header_t) ||
-        (f->hdr.data_off & 4095ULL) != 0ULL ||
-        f->hdr.tensor_table_off > f->hdr.data_off ||
-        f->hdr.total_file_bytes < f->hdr.data_off ||
-        f->hdr.total_file_bytes > f->file_size ||
-        f->hdr.tensor_count > 65536u) {
-        set_err(err_buf, err_cap, "q4_img_file_open: invalid Q4IM offsets or tensor_count");
-        q4_img_file_close(f);
-        return Q4_IMG_ERR_FORMAT;
-    }
-
-    const uint64_t tbl_bytes = (uint64_t)f->hdr.tensor_count * (uint64_t)sizeof(q4_img_tensor_desc_t);
-    if (f->hdr.tensor_table_off > f->hdr.data_off ||
-        tbl_bytes > (f->hdr.data_off - f->hdr.tensor_table_off)) {
-        set_err(err_buf, err_cap, "q4_img_file_open: tensor table overlaps data section");
-        q4_img_file_close(f);
-        return Q4_IMG_ERR_FORMAT;
-    }
-
     f->commercial_ok = q4_img_license_is_commercial(&f->hdr);
-    if (!f->commercial_ok && !allow_byom) {
-        set_err(err_buf, err_cap,
-                "q4_img_file_open: blocked by Play Store Commercial License Guard "
-                "(requires Apache-2.0 or MIT with COMMERCIAL_OK=1, or explicit allow_byom)");
-        q4_img_file_close(f);
-        return Q4_IMG_ERR_LICENSE;
-    }
+    const uint64_t tbl_bytes = (uint64_t)f->hdr.tensor_count * (uint64_t)sizeof(q4_img_tensor_desc_t);
 
     if (f->hdr.tensor_count > 0u) {
         void *t_mem = NULL;
@@ -656,11 +710,7 @@ int q4_img_file_open(const char *path,
 
         /* Validate every descriptor fits inside [data_off, total_file_bytes] and is 4096B aligned */
         for (uint32_t i = 0u; i < f->tensor_count; i++) {
-            const q4_img_tensor_desc_t *td = &f->tensors[i];
-            if ((td->file_offset & 4095ULL) != 0ULL ||
-                td->file_offset < f->hdr.data_off ||
-                td->file_offset > f->hdr.total_file_bytes ||
-                td->byte_size > (f->hdr.total_file_bytes - td->file_offset)) {
+            if (q4_img_validate_tensor_desc(&f->hdr, &f->tensors[i]) != Q4_IMG_OK) {
                 set_err(err_buf, err_cap, "q4_img_file_open: tensor descriptor offset/size out of bounds");
                 q4_img_file_close(f);
                 return Q4_IMG_ERR_FORMAT;
@@ -678,19 +728,8 @@ int q4_img_file_open(const char *path,
         f->sha256_verified = true;
     }
 
-    /* Optional calibrated HexAnima x0->RGB preview projection matrix */
+    /* Optional calibrated HexAnima x0->RGB preview projection matrix (validated by q4_img_validate_header) */
     if ((f->hdr.flags & Q4_IMG_FLAG_HAS_PREVIEW_PROJ) != 0u) {
-        if (f->hdr.preview_proj_bytes < 12u ||
-            (f->hdr.preview_proj_bytes % sizeof(float)) != 0u ||
-            f->hdr.preview_proj_bytes > 65536u ||
-            f->hdr.preview_proj_off < f->hdr.data_off ||
-            f->hdr.preview_proj_off < (uint64_t)sizeof(q4_img_header_t) ||
-            f->hdr.preview_proj_off > f->hdr.total_file_bytes ||
-            (uint64_t)f->hdr.preview_proj_bytes > (f->hdr.total_file_bytes - f->hdr.preview_proj_off)) {
-            set_err(err_buf, err_cap, "q4_img_file_open: invalid preview_proj offset or size");
-            q4_img_file_close(f);
-            return Q4_IMG_ERR_FORMAT;
-        }
         f->preview_proj = (float *)malloc(f->hdr.preview_proj_bytes);
         if (!f->preview_proj) {
             set_err(err_buf, err_cap, "q4_img_file_open: OOM allocating preview_proj");
@@ -705,23 +744,9 @@ int q4_img_file_open(const char *path,
         f->preview_proj_floats = f->hdr.preview_proj_bytes / (uint32_t)sizeof(float);
     }
 
-    /* Optional VAE FP32 running_mean / running_var (AutoencoderKLFlux2) */
+    /* Optional VAE FP32 running_mean / running_var (AutoencoderKLFlux2; validated by q4_img_validate_header) */
     if ((f->hdr.flags & Q4_IMG_FLAG_HAS_VAE_BN) != 0u) {
-        if (f->hdr.vae_bn_channels == 0u ||
-            f->hdr.vae_bn_channels > 1024u ||
-            f->hdr.vae_bn_off < f->hdr.data_off ||
-            f->hdr.vae_bn_off < (uint64_t)sizeof(q4_img_header_t) ||
-            f->hdr.vae_bn_off > f->hdr.total_file_bytes) {
-            set_err(err_buf, err_cap, "q4_img_file_open: invalid vae_bn offset or channel count");
-            q4_img_file_close(f);
-            return Q4_IMG_ERR_FORMAT;
-        }
         const size_t vec_bytes = (size_t)f->hdr.vae_bn_channels * sizeof(float);
-        if ((uint64_t)(2u * vec_bytes) > (f->hdr.total_file_bytes - f->hdr.vae_bn_off)) {
-            set_err(err_buf, err_cap, "q4_img_file_open: vae_bn exceeds total_file_bytes");
-            q4_img_file_close(f);
-            return Q4_IMG_ERR_FORMAT;
-        }
         f->vae_bn_mean = (float *)malloc(vec_bytes);
         f->vae_bn_var  = (float *)malloc(vec_bytes);
         if (!f->vae_bn_mean || !f->vae_bn_var) {

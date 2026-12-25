@@ -6,10 +6,13 @@
 #
 # Runs a 3-stage bounded formal verification & static analysis gate across Harmony's
 # C11 engine (strictly out-of-tree under /tmp; ZERO edits to repo files):
-#   Stage 1: Compiled contract proof of tests/formal/cbmc_contracts.c under
+#   Stage 1: Compiled contract proof of tests/formal/cbmc_contracts.c linked directly
+#            with real C11 container parsers (src_img/q4_img_loader.c,
+#            src_audio/q4_audio_loader.c, src_ocr/q4_ocr_*.c, src/prefix_cache.c) under
 #            clang -fsanitize=address,undefined,signed-integer-overflow,bounds
-#   Stage 2: CBMC bounded model checking across all 5 formal contract domains
-#            (Q4RM/Q4SC/Q4D/Q4PC, Q4IM, Q4AU, uDMA ring/scatter-gather, VTCM 4/8/12 MiB)
+#   Stage 2: CBMC bounded model checking across all 6 formal contract domains (16 harnesses:
+#            Q4RM/Q4SC/Q4D/Q4PC, Q4IM, Q4AU, uDMA ring/scatter-gather, VTCM 4/8/12 MiB,
+#            plus direct symbolic proofs on real .q4img/.q4aud/.q4ocr/.q4pc/.q4state parsers)
 #            with explicit availability reporting (never fakes CBMC if absent)
 #   Stage 3: Clang Static Analyzer (`clang --analyze -Xanalyzer -analyzer-output=text`)
 #            plus optional `clang-tidy` across all host-compilable C11 engine modules
@@ -31,7 +34,7 @@ RUN_CBMC=1
 RUN_ANALYZER=1
 USE_DOCKER=1
 STRICT_HIGH_BUGS=1
-CBMC_TIMEOUT=45
+CBMC_TIMEOUT=60
 DOCKER_IMAGE="${HARMONY_TOOLCHAIN_IMAGE:-ghcr.io/snapdragon-toolchain/arm64-android:v0.8}"
 CBMC_DOCKER_IMAGE="${HARMONY_CBMC_IMAGE:-ubuntu:24.04}"
 CBMC_CACHE_VOL="${HARMONY_CBMC_VOL:-}"
@@ -166,19 +169,36 @@ if [[ "${RUN_SANITIZER}" == "1" ]]; then
         TOTAL_FAILS=$((TOTAL_FAILS + 1))
     else
         SAN_BIN="${TMP_DIR}/cbmc_contracts_san"
+        SAN_OBJ_DIR="${TMP_DIR}/san_objs"
+        mkdir -p "${SAN_OBJ_DIR}"
         SAN_EXTRA="-fsanitize=address,undefined,signed-integer-overflow,bounds"
         if [[ "${SAN_CC}" == *gcc* ]]; then
             SAN_EXTRA="-fsanitize=address,undefined,signed-integer-overflow,bounds-strict"
         fi
+        SAN_COMMON="-std=c11 -O1 -g -Wall -Wextra -Werror ${SAN_EXTRA}"
         set +e
-        "${SAN_CC}" -std=c11 -O1 -g -Wall -Wextra -Werror \
-            ${SAN_EXTRA} \
-            -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/src_audio" \
-            -I"${ROOT_DIR}/src_reflex" -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
-            "${ROOT_DIR}/tests/formal/cbmc_contracts.c" \
-            "${ROOT_DIR}/src_audio/q4_audio_loader.c" \
-            -pthread -lm -o "${SAN_BIN}" \
-            > "${TMP_DIR}/san_build.log" 2>&1
+        (
+            # shellcheck disable=SC2086
+            "${SAN_CC}" ${SAN_COMMON} -Wno-unused-function -DQ4_CPU_REF -DQ4_NO_ASM \
+                -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/dsp_img" \
+                -I"${ROOT_DIR}/src" -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/src_ocr" \
+                -I"${ROOT_DIR}/src_audio" -I"${ROOT_DIR}/src_reflex" \
+                -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
+                -c "${ROOT_DIR}/tests/formal/cbmc_contracts.c" -o "${SAN_OBJ_DIR}/cbmc_contracts.o" && \
+            "${SAN_CC}" ${SAN_COMMON} -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
+                -c "${ROOT_DIR}/src_img/q4_img_loader.c" -o "${SAN_OBJ_DIR}/q4_img_loader.o" && \
+            "${SAN_CC}" ${SAN_COMMON} -I"${ROOT_DIR}/src_audio" \
+                -c "${ROOT_DIR}/src_audio/q4_audio_loader.c" -o "${SAN_OBJ_DIR}/q4_audio_loader.o" && \
+            "${SAN_CC}" ${SAN_COMMON} -Wno-unused-function -DQ4_CPU_REF -DQ4_NO_ASM \
+                -I"${ROOT_DIR}/src" -I"${ROOT_DIR}/include" \
+                -c "${ROOT_DIR}/src/prefix_cache.c" -o "${SAN_OBJ_DIR}/prefix_cache.o" && \
+            for _ocr_s in q4_ocr_math.c q4_ocr_bidi.c q4_ocr_order.c q4_ocr_img.c q4_ocr_dbnet.c q4_ocr_dsp.c q4_ocr_charlm.c q4_ocr_engine.c q4_ocr_pdf.c; do
+                # shellcheck disable=SC2086
+                "${SAN_CC}" ${SAN_COMMON} -I"${ROOT_DIR}/src_ocr" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
+                    -c "${ROOT_DIR}/src_ocr/${_ocr_s}" -o "${SAN_OBJ_DIR}/${_ocr_s}.o" || exit 1
+            done && \
+            "${SAN_CC}" -O1 -g ${SAN_EXTRA} "${SAN_OBJ_DIR}"/*.o -pthread -lm -ldl -o "${SAN_BIN}"
+        ) > "${TMP_DIR}/san_build.log" 2>&1
         BRC=$?
         set -e
         if [[ "${BRC}" -ne 0 ]]; then
@@ -204,14 +224,14 @@ if [[ "${RUN_SANITIZER}" == "1" ]]; then
 fi
 
 # -------------------------------------------------------------------------
-# Stage 2: CBMC Bounded Model Checking (5 domains / 10 entry harnesses)
+# Stage 2: CBMC Bounded Model Checking (6 domains / 16 entry harnesses)
 # -------------------------------------------------------------------------
 CBMC_PROOFS_PASSED=0
 CBMC_PROOFS_TOTAL=0
 CBMC_TOTAL_PROPS=0
 if [[ "${RUN_CBMC}" == "1" ]]; then
     echo ""
-    echo "--- [Stage 2/3] CBMC Bounded Formal Proofs (5 Domains / 10 Harnesses) ---"
+    echo "--- [Stage 2/3] CBMC Bounded Formal Proofs (6 Domains / 16 Harnesses, incl. Real Parsers) ---"
     if [[ -z "${CBMC_BIN}" && "${USE_DOCKER}" == "1" && -z "${HARMONY_IN_STATIC_DOCKER:-}" ]] && command -v docker >/dev/null 2>&1; then
         echo "[static-gate] Local cbmc not found; running Stage 2 inside standard ${CBMC_DOCKER_IMAGE} container..."
         set +e
@@ -225,30 +245,53 @@ if [[ "${RUN_CBMC}" == "1" ]]; then
     elif [[ -z "${CBMC_BIN}" ]]; then
         echo "[INFO] cbmc=unavailable in this environment — Stage 1 sanitizer contract proof executed instead."
     else
-        CBMC_HARNESSES=(
-            proof_contract_a_q4_format
-            proof_contract_b1_q4im_header_fp8_rgba
-            proof_contract_b2_q4im_ming_layers
-            proof_contract_c1_q4au_header_stride
-            proof_contract_c2_q4au_istft_overlap
-            proof_contract_c3_q4au_pcm_hann_xfade
-            proof_contract_d1_udma_ring_1d_dcache
-            proof_contract_d2_udma_2d_scatter
-            proof_contract_d3_dma_pace
-            proof_contract_e_vtcm_layout
+        # Format: "<harness_fn>|<extra_parser_c_rel_or_empty>|<overflow_mode:strict|modular>"
+        CBMC_SPECS=(
+            "proof_contract_a_q4_format||strict"
+            "proof_contract_a2_fitq_modular||modular"
+            "proof_contract_b1_q4im_header_fp8_rgba||strict"
+            "proof_contract_b2_q4im_ming_layers||strict"
+            "proof_contract_c1_q4au_header_stride|src_audio/q4_audio_loader.c|strict"
+            "proof_contract_c2_q4au_istft_overlap||strict"
+            "proof_contract_c3_q4au_pcm_hann_xfade||strict"
+            "proof_contract_d1_udma_ring_1d_dcache||strict"
+            "proof_contract_d2_udma_2d_scatter||strict"
+            "proof_contract_d3_dma_pace||strict"
+            "proof_contract_e_vtcm_layout||strict"
+            "proof_real_q4img_parser|src_img/q4_img_loader.c|strict"
+            "proof_real_q4aud_parser|src_audio/q4_audio_loader.c|strict"
+            "proof_real_q4ocr_parser|src_ocr/q4_ocr_engine.c|strict"
+            "proof_real_prefix_cache_parser|src/prefix_cache.c|strict"
+            "proof_real_prefix_anchors|src/prefix_cache.c|strict"
         )
-        CBMC_PROOFS_TOTAL="${#CBMC_HARNESSES[@]}"
-        for fn in "${CBMC_HARNESSES[@]}"; do
+        CBMC_DROP_UNUSED=()
+        if "${CBMC_BIN}" --help 2>&1 | grep -q -- "--drop-unused-functions"; then
+            CBMC_DROP_UNUSED=(--drop-unused-functions)
+        fi
+        CBMC_PROOFS_TOTAL="${#CBMC_SPECS[@]}"
+        for spec in "${CBMC_SPECS[@]}"; do
+            IFS='|' read -r fn extra_src ovf_mode <<< "${spec}"
+            CBMC_SRCS=("${ROOT_DIR}/tests/formal/cbmc_contracts.c")
+            if [[ -n "${extra_src}" ]]; then
+                CBMC_SRCS+=("${ROOT_DIR}/${extra_src}")
+            fi
+            CBMC_OVF_FLAGS=(--signed-overflow-check --unsigned-overflow-check)
+            if [[ "${ovf_mode}" == "modular" ]]; then
+                # Explicit mod-2^32 trellis arithmetic (FITQ SyAv): verify signed-overflow/bounds/pointers
+                CBMC_OVF_FLAGS=(--signed-overflow-check)
+            fi
             t0="${SECONDS}"
             set +e
             timeout "${CBMC_TIMEOUT}" "${CBMC_BIN}" \
-                "${ROOT_DIR}/tests/formal/cbmc_contracts.c" \
-                "${ROOT_DIR}/src_audio/q4_audio_loader.c" \
-                -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/src_audio" \
-                -I"${ROOT_DIR}/src_reflex" -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
-                --function "${fn}" \
+                "${CBMC_SRCS[@]}" \
+                -DQ4_CPU_REF -DQ4_NO_ASM \
+                -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/dsp_img" \
+                -I"${ROOT_DIR}/src" -I"${ROOT_DIR}/src_img" -I"${ROOT_DIR}/src_ocr" \
+                -I"${ROOT_DIR}/src_audio" -I"${ROOT_DIR}/src_reflex" \
+                -I"${ROOT_DIR}/hw_quant/v4" -I"${ROOT_DIR}/hw_quant/engram" \
+                --function "${fn}" "${CBMC_DROP_UNUSED[@]}" \
                 --bounds-check --pointer-check --div-by-zero-check \
-                --signed-overflow-check --unsigned-overflow-check \
+                "${CBMC_OVF_FLAGS[@]}" \
                 --slice-formula --unwind 20 --unwinding-assertions \
                 > "${TMP_DIR}/cbmc_${fn}.log" 2>&1
             rc=$?

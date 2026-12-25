@@ -16,7 +16,9 @@
  *     check, and bounded LRU eviction on disk.
  */
 #define _GNU_SOURCE
+#if !defined(__CPROVER__) && !defined(_FILE_OFFSET_BITS)
 #define _FILE_OFFSET_BITS 64
+#endif
 #include "q4_runtime.h"
 
 #include <dirent.h>
@@ -41,44 +43,6 @@
 #endif
 
 #define PC_V2_IO_CHUNK (1024u * 1024u) /* 1 MiB 4 KiB-aligned O_DIRECT streaming scratch */
-
-typedef struct q4_pc_hdr {
-    uint32_t magic;                 /* Q4_MAGIC_PREFIX_CACHE ("Q4PC") */
-    uint32_t version;               /* Q4_PREFIX_CACHE_VER */
-    uint32_t header_bytes;          /* 4096 */
-    uint32_t anchor_kind;           /* q4_pc_anchor_kind_t */
-    uint32_t n_tokens;
-    uint32_t kv_format;
-    uint32_t gdn_state_dtype;
-    uint32_t seq_len;
-    uint32_t mtp_seq_len;
-    uint32_t df_ctx_len;
-    uint32_t df_epoch;
-    uint32_t reserved0;
-    int32_t  ngram_window[3];       /* [t_{n-3}, t_{n-2}, t_{n-1}], -1 if OOB */
-    int32_t  reserved1;
-    uint64_t kv_bytes;
-    uint64_t gdn_s_bytes;
-    uint64_t gdn_conv_bytes;
-    uint64_t ple_conv_bytes;
-    uint64_t aux_bytes;
-    uint64_t created_ns;
-    uint8_t  model_fp_sha256[32];
-    uint8_t  prefix_sha256[32];
-    uint8_t  payload_sha256[32];    /* SHA-256 over 6 x 32B section SHA-256 digests */
-    uint32_t has_rng;               /* B11 (#134): 1 if rng_state[0..3] valid */
-    uint32_t rng_pad;
-    uint64_t rng_state[4];          /* B11 (#134): xoshiro256** sampler PRNG snapshot */
-    uint8_t  moe_top_k;             /* @248 (#379): 0 => legacy 8, else 1..16 */
-    uint8_t  moe_k_train;           /* @249 (#379): 0 => legacy 8, else 1..16 */
-    uint8_t  moe_norm_cal;          /* @250 (#379): Q4_MOE_CAL_OFF (0) | TOKEN_ALPHA (1) */
-    uint8_t  reserved[4096 - 251];
-} q4_pc_hdr_t;
-
-_Static_assert(sizeof(q4_pc_hdr_t) == 4096, "q4_pc_hdr_t must be 4096 bytes");
-_Static_assert(offsetof(q4_pc_hdr_t, moe_top_k) == 248, "q4_pc_hdr_t moe_top_k offset must be 248");
-_Static_assert(offsetof(q4_pc_hdr_t, moe_k_train) == 249, "q4_pc_hdr_t moe_k_train offset must be 249");
-_Static_assert(offsetof(q4_pc_hdr_t, moe_norm_cal) == 250, "q4_pc_hdr_t moe_norm_cal offset must be 250");
 
 typedef struct pc_index_entry {
     char     path[640];
@@ -196,6 +160,18 @@ static inline bool pc_hdr_magic_ok(const q4_pc_hdr_t *h, bool *out_is_v2) {
     return false;
 }
 
+bool q4_pc_validate_header(const q4_pc_hdr_t *h,
+                           uint64_t fsize,
+                           bool exact_match,
+                           bool *out_is_v2) {
+    if (out_is_v2) *out_is_v2 = false;
+    bool is_v2 = false;
+    if (!pc_hdr_magic_ok(h, &is_v2)) return false;
+    if (!pc_hdr_sizes_fit_file(h, fsize, exact_match, is_v2)) return false;
+    if (out_is_v2) *out_is_v2 = is_v2;
+    return true;
+}
+
 const char *q4_pc_anchor_kind_to_str(uint8_t kind) {
     if (kind == (uint8_t)Q4_PC_ANCHOR_PRE_THINK)  return "prethink";
     if (kind == (uint8_t)Q4_PC_ANCHOR_SYSTEM)     return "system";
@@ -269,11 +245,15 @@ bool q4_gdn_state_q8_should_compact(q4_gdn_state_q8_mode_t mode, uint32_t multi_
 
 size_t q4_gdn_state_q8_0_packed_bytes(size_t n_floats) {
     if (n_floats == 0u) return 0u;
-    const size_t n_blocks = (n_floats - 1u) / (size_t)Q4_GDN_Q8_BLOCK_ELEMS + 1u;
+    const size_t n_blocks = ((n_floats - 1u) >> 6) + 1u; /* Q4_GDN_Q8_BLOCK_ELEMS == 64 */
     if (n_blocks > (SIZE_MAX - (size_t)Q4_GDN_Q8_HDR_BYTES) / (size_t)Q4_GDN_Q8_BLOCK_BYTES) {
         return 0u;
     }
-    return (size_t)Q4_GDN_Q8_HDR_BYTES + n_blocks * (size_t)Q4_GDN_Q8_BLOCK_BYTES;
+    /* Q4_GDN_Q8_BLOCK_BYTES == 68 == 64 + 4 (shift-add avoids 64b mul & verifies linearly in CBMC) */
+    _Static_assert(Q4_GDN_Q8_BLOCK_ELEMS == 64u, "Q4_GDN_Q8_BLOCK_ELEMS must be 64");
+    _Static_assert(Q4_GDN_Q8_BLOCK_BYTES == 68u, "Q4_GDN_Q8_BLOCK_BYTES must be 68");
+    const size_t body_bytes = (n_blocks << 6) + (n_blocks << 2);
+    return (size_t)Q4_GDN_Q8_HDR_BYTES + body_bytes;
 }
 
 int q4_gdn_state_q8_0_peek_n_floats(const uint8_t *src, size_t src_bytes, size_t *out_n_floats) {
@@ -1609,15 +1589,13 @@ static q4_prefix_cache_t *pc_open_common(const char *dir_path,
             q4_pc_hdr_t h;
             bool hdr_v2 = false;
             bool ok = (read_all_fd(fd, &h, sizeof(h)) == 0) &&
-                      pc_hdr_magic_ok(&h, &hdr_v2) &&
+                      q4_pc_validate_header(&h, (uint64_t)st.st_size, true, &hdr_v2) &&
                       (hdr_v2 == state_v2_mode) &&
                       h.n_tokens > 0 &&
                       memcmp(h.model_fp_sha256, pc->model_fp, 32) == 0 &&
                       pc_hdr_matches_moe(&h, pc);
             close(fd);
             if (!ok) continue;
-
-            if (!pc_hdr_sizes_fit_file(&h, (uint64_t)st.st_size, true, hdr_v2)) continue;
 
             pc_index_entry_t ie;
             memset(&ie, 0, sizeof(ie));
@@ -2393,9 +2371,9 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                 if (retry_buf && attempt == 0) continue;
                 break;
             }
-            bool hdr_ok = pc_hdr_magic_ok(&h, &hdr_v2) && hdr_v2 &&
+            bool hdr_ok = q4_pc_validate_header(&h, (uint64_t)vst.st_size, false, &hdr_v2) &&
+                          hdr_v2 &&
                           h.n_tokens == match_len &&
-                          pc_hdr_sizes_fit_file(&h, (uint64_t)vst.st_size, false, true) &&
                           memcmp(h.model_fp_sha256, snap_model_fp, 32) == 0 &&
                           memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
                           pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal);
@@ -2465,9 +2443,9 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                     memcpy(&h, base, sizeof(h));
                     bool hdr_v2 = false;
                     uint64_t tok_bytes = (uint64_t)h.n_tokens * sizeof(int32_t);
-                    bool hdr_ok = pc_hdr_magic_ok(&h, &hdr_v2) && !hdr_v2 &&
+                    bool hdr_ok = q4_pc_validate_header(&h, (uint64_t)map_sz, true, &hdr_v2) &&
+                                  !hdr_v2 &&
                                   h.n_tokens == match_len &&
-                                  pc_hdr_sizes_fit_file(&h, (uint64_t)map_sz, true, false) &&
                                   memcmp(h.model_fp_sha256, snap_model_fp, 32) == 0 &&
                                   memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
                                   pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal);
@@ -2533,9 +2511,9 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
         }
         bool hdr_v2 = false;
         bool hdr_ok = (read_all_fd(fd, &h, sizeof(h)) == 0) &&
-                      pc_hdr_magic_ok(&h, &hdr_v2) && !hdr_v2 &&
+                      q4_pc_validate_header(&h, (uint64_t)bst.st_size, false, &hdr_v2) &&
+                      !hdr_v2 &&
                       h.n_tokens == match_len &&
-                      pc_hdr_sizes_fit_file(&h, (uint64_t)bst.st_size, false, false) &&
                       memcmp(h.model_fp_sha256, snap_model_fp, 32) == 0 &&
                       memcmp(h.prefix_sha256, match_hash, 32) == 0 &&
                       pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal);
@@ -2888,24 +2866,9 @@ int q4_state_file_read_verified(const char *path,
         }
 
         bool is_v2 = false;
-        bool hdr_ok = pc_hdr_magic_ok(&h, &is_v2) && is_v2;
+        bool hdr_ok = q4_pc_validate_header(&h, fsize, false, &is_v2) && is_v2;
         if (hdr_ok && model_fp_sha256) {
             if (memcmp(h.model_fp_sha256, model_fp_sha256, 32u) != 0) hdr_ok = false;
-        }
-        if (hdr_ok && h.n_tokens > 2097152u) hdr_ok = false;
-
-        /* Overflow-safe bounds check against actual file size BEFORE allocating! */
-        if (hdr_ok) {
-            const uint64_t tok_b = (uint64_t)h.n_tokens * sizeof(int32_t);
-            const uint64_t s[6]  = {
-                tok_b, h.kv_bytes, h.gdn_s_bytes,
-                h.gdn_conv_bytes, h.ple_conv_bytes, h.aux_bytes
-            };
-            uint64_t need = (uint64_t)sizeof(q4_pc_hdr_t);
-            for (int i = 0; i < 6; i++) {
-                if (s[i] > fsize || need > fsize - s[i]) { hdr_ok = false; break; }
-                need += s[i];
-            }
         }
         if (!hdr_ok) {
             close(r.fd);

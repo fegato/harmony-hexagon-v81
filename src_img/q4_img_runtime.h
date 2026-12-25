@@ -125,6 +125,13 @@ typedef struct q4_img_file {
 } q4_img_file_t;
 
 bool q4_img_license_is_commercial(const q4_img_header_t *hdr);
+int  q4_img_validate_header(const q4_img_header_t *hdr,
+                            uint64_t file_size,
+                            bool allow_byom,
+                            char *err_buf,
+                            size_t err_cap);
+int  q4_img_validate_tensor_desc(const q4_img_header_t *hdr,
+                                 const q4_img_tensor_desc_t *td);
 int  q4_img_file_open(const char *path,
                       bool verify_sha256,
                       bool allow_byom,
