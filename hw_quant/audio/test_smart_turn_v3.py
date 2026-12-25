@@ -21,6 +21,7 @@ Harmony `Q4ST` v1 Smart Turn v3 binary container:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import struct
@@ -385,6 +386,23 @@ class TestSmartTurnV3Converter(unittest.TestCase):
             b = bytearray(base); b[-5] ^= 0x80; expect_fail(bytes(b), "bitflip_sha")
             # Truncated payload
             expect_fail(base[:-64], "trunc_payload")
+
+            # Overlapping tensor payload spans with re-signed valid SHA-256
+            hdr_good, _, specs_good = stv3.read_and_verify_q4st(good, verify_sha256=True)
+            b_ov = bytearray(base)
+            c1b_off = specs_good["enc.conv1.b"].data_off
+            # Locate enc.conv2.b entry in tensor table and alias its data_off to enc.conv1.b
+            aliased = False
+            for i in range(hdr_good.n_tensors):
+                ent_pos = hdr_good.tensor_table_off + i * stv3.Q4ST_TENSOR_ENTRY_BYTES
+                ent_name = b_ov[ent_pos : ent_pos + 64].split(b"\x00", 1)[0].decode("utf-8")
+                if ent_name == "enc.conv2.b":
+                    struct.pack_into("<Q", b_ov, ent_pos + 88, c1b_off)
+                    aliased = True
+                    break
+            self.assertTrue(aliased)
+            b_ov[80:112] = hashlib.sha256(bytes(b_ov[stv3.Q4ST_HEADER_BYTES:])).digest()
+            expect_fail(bytes(b_ov), "overlapping_tensor_spans")
 
             # NaN weight refusal on pack
             with self.assertRaises(ValueError):

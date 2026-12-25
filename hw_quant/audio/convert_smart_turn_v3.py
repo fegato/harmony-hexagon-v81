@@ -594,6 +594,20 @@ def read_and_verify_q4st(
         if byte_size != exp_b or data_off + byte_size > len(raw):
             raise ValueError(f"Tensor {name!r} byte_size/bounds mismatch ({byte_size} vs {exp_b})")
         specs[name] = Q4StTensorSpec(name=name, qtype=qt, shape=dims, data_off=data_off, byte_size=byte_size)
+
+    # Reject any overlapping tensor payload byte ranges [data_off, data_off + byte_size)
+    spans = sorted(
+        ((sp.data_off, sp.data_off + sp.byte_size, sp.name) for sp in specs.values()),
+        key=lambda item: (item[0], item[1]),
+    )
+    for idx in range(1, len(spans)):
+        prev_start, prev_end, prev_name = spans[idx - 1]
+        cur_start, cur_end, cur_name = spans[idx]
+        if prev_end > cur_start:
+            raise ValueError(
+                f"Overlapping tensor payload spans: {prev_name!r} [{prev_start}, {prev_end}) "
+                f"vs {cur_name!r} [{cur_start}, {cur_end})"
+            )
     return hdr, meta, specs
 
 

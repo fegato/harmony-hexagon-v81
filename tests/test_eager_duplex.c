@@ -312,28 +312,28 @@ static void syn_add_weight(syn_tensor_t *arr, uint32_t *cnt, const char *name,
     free(w);
 }
 
-/* Build a complete valid Q4ST v1 binary buffer in memory (1L mini Smart Turn v3) */
-static uint8_t *build_synthetic_q4st_buf(uint32_t weight_qtype,
-                                         float final_bias,
-                                         uint64_t seed_init,
-                                         size_t *out_len) {
-    const uint32_t n_layers    = 1u;
-    const uint32_t d_model     = 32u;
-    const uint32_t n_heads     = 4u;
-    const uint32_t ffn_dim     = 64u;
-    const uint32_t n_mels      = 80u;
-    const uint32_t max_sec     = 1u;
-    const uint32_t max_pos     = 50u;
-    const uint32_t pool_hidden = 16u;
-    const uint32_t cls_h1      = 16u;
-    const uint32_t cls_h2      = 8u;
+/* Build a complete valid Q4ST v1 binary buffer in memory with configurable geometry */
+static uint8_t *build_synthetic_q4st_buf_ex(uint32_t weight_qtype,
+                                            float final_bias,
+                                            uint64_t seed_init,
+                                            uint32_t d_model,
+                                            uint32_t n_heads,
+                                            uint32_t ffn_dim,
+                                            uint32_t n_mels,
+                                            uint32_t pool_hidden,
+                                            uint32_t cls_h1,
+                                            uint32_t cls_h2,
+                                            size_t *out_len) {
+    const uint32_t n_layers = 1u;
+    const uint32_t max_sec  = 1u;
+    const uint32_t max_pos  = 50u;
 
     uint64_t seed = seed_init;
     syn_tensor_t tensors[64];
     uint32_t nt = 0u;
 
-    float ones[64], zeros[64];
-    for (int i = 0; i < 64; i++) { ones[i] = 1.0f; zeros[i] = 0.0f; }
+    float ones[512], zeros[512];
+    for (int i = 0; i < 512; i++) { ones[i] = 1.0f; zeros[i] = 0.0f; }
 
     syn_add_weight(tensors, &nt, "enc.conv1.w", weight_qtype, 3u, d_model, n_mels, 3u, &seed, 0.04f);
     syn_add_f32(tensors, &nt, "enc.conv1.b", 1u, d_model, 0u, zeros);
@@ -437,6 +437,14 @@ static uint8_t *build_synthetic_q4st_buf(uint32_t weight_qtype,
 
     *out_len = total;
     return buf;
+}
+
+static uint8_t *build_synthetic_q4st_buf(uint32_t weight_qtype,
+                                         float final_bias,
+                                         uint64_t seed_init,
+                                         size_t *out_len) {
+    return build_synthetic_q4st_buf_ex(weight_qtype, final_bias, seed_init,
+                                       32u, 4u, 64u, 80u, 16u, 16u, 8u, out_len);
 }
 
 /* =========================================================================
@@ -1050,6 +1058,34 @@ static void test_06_malformed_binary_and_fuzz_rejection(void) {
     CHECK(q4_smart_turn_open_buffer(mut, good_len, true, 1, &ctx, err, sizeof(err)) == Q4_DUPLEX_ERR_FORMAT,
           "reject NaN FP32 weight even with valid SHA-256");
 
+    /* Overlapping tensor payload spans (alias enc.conv2.b onto enc.conv1.b + re-sign SHA-256) */
+    memcpy(mut, good, good_len);
+    mhdr = (q4_st_header_t *)mut;
+    mtbl = (q4_st_tensor_entry_t *)(mut + mhdr->tensor_table_off);
+    mtbl[3].data_off = mtbl[1].data_off; /* enc.conv2.b aliases enc.conv1.b */
+    test_sha256(mut + Q4_ST_HEADER_BYTES, good_len - Q4_ST_HEADER_BYTES, mhdr->sha256);
+    CHECK(q4_smart_turn_open_buffer(mut, good_len, true, 1, &ctx, err, sizeof(err)) == Q4_DUPLEX_ERR_FORMAT,
+          "reject overlapping tensor payload spans even with valid SHA-256");
+
+    /* Large head dims (pool_hidden=512, cls_h1=256, cls_h2=128 > max(d_model*3, n_mels*3, ffn_dim)):
+     * verifies act_q/act_s scratch sizing with zero heap-buffer-overflow under ASan! */
+    size_t wide_len = 0u;
+    uint8_t *wide_buf = build_synthetic_q4st_buf_ex(Q4_ST_QT_I8_PER_ROW, 1.2f, 31415ULL,
+                                                    8u, 2u, 8u, 16u, 512u, 256u, 128u, &wide_len);
+    q4_smart_turn_ctx_t *wide_ctx = NULL;
+    CHECK(q4_smart_turn_open_buffer(wide_buf, wide_len, true, 2, &wide_ctx, err, sizeof(err)) == Q4_DUPLEX_OK,
+          "open Q4ST with pool_hidden=512 > d_model*3/n_mels*3/ffn_dim");
+    if (wide_ctx) {
+        int16_t wide_pcm[16000];
+        gen_speech_frame(wide_pcm, 16000u, 16000u, 0u, 0.30f);
+        q4_smart_turn_result_t wr;
+        CHECK(q4_smart_turn_score_pcm16(wide_ctx, wide_pcm, 16000u, 0.5f, &wr) == Q4_DUPLEX_OK &&
+              isfinite(wr.eot_prob) && wr.eot_prob >= 0.0f && wr.eot_prob <= 1.0f,
+              "score Q4ST with pool_hidden=512/cls_h1=256/cls_h2=128 cleanly (0 ASan overflow)");
+        q4_smart_turn_close(wide_ctx);
+    }
+    free(wide_buf);
+
     /* 6c. 512 randomized deterministic fuzz mutations (with & without SHA check) */
     uint64_t seed = 0xCAFEBABE12345678ULL;
     uint32_t fuzz_rejected = 0u;
@@ -1241,6 +1277,313 @@ static void test_07_multithreaded_tsan_stress(void) {
     free(sbuf);
 }
 
+/* =========================================================================
+ * Test 8: PR #184 Audit Regression Tests (4a Abort Visibility, 4b Scorer
+ *         Throttle, 4c Stale EOT Guard, 4d Strict FIFO Playback Serialization,
+ *         4e Sample-Rate Mismatch Rejection)
+ * ========================================================================= */
+
+typedef struct reg_barge_ctx_s {
+    q4_duplex_engine_t *eng;
+    bool                aborted_inside_event_cb;
+    uint32_t            barge_events;
+} reg_barge_ctx_t;
+
+static void reg_barge_event_cb(const q4_duplex_event_t *evt, void *user) {
+    reg_barge_ctx_t *rc = (reg_barge_ctx_t *)user;
+    if (evt->kind == Q4_DUPLEX_EVT_INSTANT_BARGE_IN_ABORT) {
+        rc->barge_events++;
+        rc->aborted_inside_event_cb = q4_duplex_is_aborted(rc->eng);
+    }
+}
+
+typedef struct reg_throttle_ctx_s {
+    uint32_t score_calls;
+    float    ret_prob;
+} reg_throttle_ctx_t;
+
+static int reg_throttle_scorer(const float *pcm, size_t n, float *out_prob, void *user) {
+    (void)pcm; (void)n;
+    reg_throttle_ctx_t *tc = (reg_throttle_ctx_t *)user;
+    tc->score_calls++;
+    *out_prob = tc->ret_prob;
+    return Q4_DUPLEX_OK;
+}
+
+typedef struct reg_stale_ctx_s {
+    q4_duplex_engine_t *eng;
+    uint32_t            calls;
+} reg_stale_ctx_t;
+
+static int reg_stale_reset_scorer(const float *pcm, size_t n, float *out_prob, void *user) {
+    (void)pcm; (void)n;
+    reg_stale_ctx_t *sc = (reg_stale_ctx_t *)user;
+    sc->calls++;
+    /* Simulate concurrent reset() arriving while Smart Turn v3 is running unlocked */
+    q4_duplex_reset(sc->eng);
+    *out_prob = 0.99f;
+    return Q4_DUPLEX_OK;
+}
+
+typedef struct reg_fifo_ctx_s {
+    q4_duplex_engine_t *eng;
+    pthread_mutex_t     mu;
+    _Atomic uint32_t    in_cb_now;
+    _Atomic uint32_t    max_concurrent;
+    _Atomic bool        commit_evt_seen;
+    _Atomic bool        clause2_pushed;
+    int16_t             received[2048];
+    size_t              rec_len;
+    uint32_t            pb_calls;
+    uint64_t            commit_gen;
+    int16_t             clause2[320];
+} reg_fifo_ctx_t;
+
+static void reg_fifo_event_cb(const q4_duplex_event_t *evt, void *user) {
+    reg_fifo_ctx_t *fc = (reg_fifo_ctx_t *)user;
+    if (evt->kind == Q4_DUPLEX_EVT_COMMIT_PLAYBACK) {
+        fc->commit_gen = evt->generation_id;
+        atomic_store_explicit(&fc->commit_evt_seen, true, memory_order_release);
+        /* Give concurrent Clause-2 thread time to race against Clause-1 flush! */
+        sleep_us(2000u);
+    }
+}
+
+static void reg_fifo_playback_cb(const int16_t *pcm16,
+                                 size_t n_samples,
+                                 uint32_t sample_rate,
+                                 uint64_t generation_id,
+                                 bool is_final,
+                                 void *user) {
+    (void)sample_rate; (void)generation_id; (void)is_final;
+    reg_fifo_ctx_t *fc = (reg_fifo_ctx_t *)user;
+    const uint32_t active = atomic_fetch_add_explicit(&fc->in_cb_now, 1u, memory_order_acq_rel) + 1u;
+    uint32_t prev_max = atomic_load_explicit(&fc->max_concurrent, memory_order_relaxed);
+    while (active > prev_max &&
+           !atomic_compare_exchange_weak_explicit(&fc->max_concurrent, &prev_max, active,
+                                                  memory_order_acq_rel, memory_order_relaxed)) {
+    }
+    /* Hold callback open briefly to expose any concurrent playback_cb overlap under TSan */
+    sleep_us(2000u);
+    pthread_mutex_lock(&fc->mu);
+    fc->pb_calls++;
+    const size_t avail = (fc->rec_len < 2048u) ? (2048u - fc->rec_len) : 0u;
+    const size_t cp = (n_samples < avail) ? n_samples : avail;
+    if (cp > 0u) memcpy(fc->received + fc->rec_len, pcm16, cp * sizeof(int16_t));
+    fc->rec_len += n_samples;
+    pthread_mutex_unlock(&fc->mu);
+    (void)atomic_fetch_sub_explicit(&fc->in_cb_now, 1u, memory_order_acq_rel);
+}
+
+static void *reg_fifo_clause2_thread(void *arg) {
+    reg_fifo_ctx_t *fc = (reg_fifo_ctx_t *)arg;
+    while (!atomic_load_explicit(&fc->commit_evt_seen, memory_order_acquire)) {
+        sleep_us(100u);
+    }
+    (void)q4_duplex_push_held_tts_pcm16(fc->eng, fc->commit_gen, fc->clause2, 320u, true);
+    atomic_store_explicit(&fc->clause2_pushed, true, memory_order_release);
+    return NULL;
+}
+
+static void test_08_audit_regression_guards(void) {
+    int16_t sp[160], sil[160];
+    memset(sil, 0, sizeof(sil));
+
+    /* 8a (Defect 4e): Sample-rate mismatch must fail closed with Q4_DUPLEX_ERR_ARG */
+    {
+        q4_duplex_cfg_t cfg;
+        q4_duplex_cfg_default(&cfg, Q4_DUPLEX_LANG_ENGLISH);
+        q4_duplex_engine_t *eng = NULL;
+        CHECK(q4_duplex_create(&cfg, &eng) == Q4_DUPLEX_OK, "create sr-mismatch engine");
+        gen_speech_frame(sp, 160u, 16000u, 0u, 0.35f);
+        CHECK(q4_duplex_push_audio_pcm16(eng, sp, 160u, 48000u) == Q4_DUPLEX_ERR_ARG,
+              "reject 48000 Hz PCM16 on 16000 Hz engine");
+        float sp_f32[160];
+        for (int i = 0; i < 160; i++) sp_f32[i] = (float)sp[i] / 32768.0f;
+        CHECK(q4_duplex_push_audio_f32(eng, sp_f32, 160u, 8000u) == Q4_DUPLEX_ERR_ARG,
+              "reject 8000 Hz F32 on 16000 Hz engine");
+        CHECK(q4_duplex_push_audio_pcm16(eng, sp, 160u, 0u) == Q4_DUPLEX_OK,
+              "sample_rate==0 defaults to cfg.sample_rate");
+        q4_duplex_destroy(eng);
+    }
+
+    /* 8b (Defect 4a): In-band voice barge-in keeps abort_flag visible in event_cb and after return */
+    {
+        reg_throttle_ctx_t tc = { 0u, 0.95f };
+        reg_barge_ctx_t bc;
+        memset(&bc, 0, sizeof(bc));
+
+        q4_duplex_cfg_t cfg;
+        q4_duplex_cfg_default(&cfg, Q4_DUPLEX_LANG_ENGLISH);
+        cfg.vad_cfg.onset_ms    = 20u;
+        cfg.vad_cfg.hangover_ms = 20u;
+        cfg.pause_speculate_ms  = 40u;
+        cfg.commit_confirm_ms   = 40u;
+        cfg.barge_in_onset_ms   = 40u;
+        cfg.eot_scorer_fn       = reg_throttle_scorer;
+        cfg.eot_scorer_user     = &tc;
+        cfg.event_cb            = reg_barge_event_cb;
+        cfg.user                = &bc;
+
+        q4_duplex_engine_t *eng = NULL;
+        CHECK(q4_duplex_create(&cfg, &eng) == Q4_DUPLEX_OK, "create in-band abort visibility engine");
+        bc.eng = eng;
+
+        for (int f = 0; f < 10; f++) {
+            gen_speech_frame(sp, 160u, 16000u, (uint64_t)f * 160u, 0.35f);
+            (void)q4_duplex_push_audio_pcm16(eng, sp, 160u, 16000u);
+        }
+        for (int f = 0; f < 30; f++) {
+            (void)q4_duplex_push_audio_pcm16(eng, sil, 160u, 16000u);
+            if (q4_duplex_get_state(eng) == Q4_DUPLEX_STATE_COMMIT_SPEAK) break;
+        }
+        CHECK(q4_duplex_get_state(eng) == Q4_DUPLEX_STATE_COMMIT_SPEAK, "in COMMIT_SPEAK for 8b");
+
+        for (int f = 0; f < 12; f++) {
+            gen_speech_frame(sp, 160u, 16000u, (uint64_t)(200 + f) * 160u, 0.40f);
+            (void)q4_duplex_push_audio_pcm16(eng, sp, 160u, 16000u);
+            if (bc.barge_events > 0u) break;
+        }
+        CHECK(bc.barge_events == 1u && bc.aborted_inside_event_cb,
+              "in-band voice barge-in keeps abort_flag true inside INSTANT_BARGE_IN_ABORT callback");
+        CHECK(q4_duplex_is_aborted(eng) && *q4_duplex_abort_flag_ptr(eng),
+              "in-band voice barge-in keeps abort_flag true after push_audio returns");
+
+        /* Pause on the interrupting turn -> entering PAUSE_SPECULATE clears abort_flag */
+        for (int f = 0; f < 20; f++) {
+            (void)q4_duplex_push_audio_pcm16(eng, sil, 160u, 16000u);
+            if (q4_duplex_get_state(eng) == Q4_DUPLEX_STATE_PAUSE_SPECULATE) break;
+        }
+        CHECK(q4_duplex_get_state(eng) == Q4_DUPLEX_STATE_PAUSE_SPECULATE && !q4_duplex_is_aborted(eng),
+              "entering new PAUSE_SPECULATE cycle clears abort_flag cleanly");
+        q4_duplex_destroy(eng);
+    }
+
+    /* 8c (Defect 4b): SPEAKING pause scorer throttles to 80 ms intervals instead of every 10 ms */
+    {
+        reg_throttle_ctx_t tc = { 0u, 0.10f };
+        q4_duplex_cfg_t cfg;
+        q4_duplex_cfg_default(&cfg, Q4_DUPLEX_LANG_ENGLISH);
+        cfg.vad_cfg.onset_ms    = 20u;
+        cfg.vad_cfg.hangover_ms = 20u;
+        cfg.pause_speculate_ms  = 100u;
+        cfg.max_pause_commit_ms = 900u;
+        cfg.eot_scorer_fn       = reg_throttle_scorer;
+        cfg.eot_scorer_user     = &tc;
+
+        q4_duplex_engine_t *eng = NULL;
+        CHECK(q4_duplex_create(&cfg, &eng) == Q4_DUPLEX_OK, "create throttle engine");
+        for (int f = 0; f < 10; f++) {
+            gen_speech_frame(sp, 160u, 16000u, (uint64_t)f * 160u, 0.35f);
+            (void)q4_duplex_push_audio_pcm16(eng, sp, 160u, 16000u);
+        }
+        /* Push 500 ms silence: 20 ms hangover + 100 ms initial trigger + 380 ms -> ~5 calls (NOT 39!) */
+        for (int f = 0; f < 50; f++) {
+            (void)q4_duplex_push_audio_pcm16(eng, sil, 160u, 16000u);
+        }
+        printf("  [THROTTLE] 500 ms SPEAKING pause scorer_calls=%u (expected 4..7, not ~39)\n", tc.score_calls);
+        CHECK(tc.score_calls >= 4u && tc.score_calls <= 7u,
+              "SPEAKING pause Smart Turn v3 scoring throttled to 80 ms intervals");
+        q4_duplex_destroy(eng);
+    }
+
+    /* 8d (Defect 4c): Stale scorer result after generation change must NOT overwrite last_eot_prob */
+    {
+        reg_stale_ctx_t sc = { NULL, 0u };
+        q4_duplex_cfg_t cfg;
+        q4_duplex_cfg_default(&cfg, Q4_DUPLEX_LANG_ENGLISH);
+        cfg.vad_cfg.onset_ms    = 20u;
+        cfg.vad_cfg.hangover_ms = 20u;
+        cfg.pause_speculate_ms  = 40u;
+        cfg.eot_scorer_fn       = reg_stale_reset_scorer;
+        cfg.eot_scorer_user     = &sc;
+
+        q4_duplex_engine_t *eng = NULL;
+        CHECK(q4_duplex_create(&cfg, &eng) == Q4_DUPLEX_OK, "create stale-eot engine");
+        sc.eng = eng;
+        for (int f = 0; f < 10; f++) {
+            gen_speech_frame(sp, 160u, 16000u, (uint64_t)f * 160u, 0.35f);
+            (void)q4_duplex_push_audio_pcm16(eng, sp, 160u, 16000u);
+        }
+        for (int f = 0; f < 10 && sc.calls == 0u; f++) {
+            (void)q4_duplex_push_audio_pcm16(eng, sil, 160u, 16000u);
+        }
+        q4_duplex_stats_t st;
+        q4_duplex_get_stats(eng, &st);
+        CHECK(sc.calls == 1u && st.state == Q4_DUPLEX_STATE_IDLE && st.last_eot_prob == 0.0f,
+              "stale scorer completion after reset() does NOT overwrite last_eot_prob");
+        q4_duplex_destroy(eng);
+    }
+
+    /* 8e (Defect 4d): Strict FIFO playback_cb ordering & zero concurrent overlap under TSan */
+    {
+        reg_throttle_ctx_t tc = { 0u, 0.95f };
+        reg_fifo_ctx_t fc;
+        memset(&fc, 0, sizeof(fc));
+        pthread_mutex_init(&fc.mu, NULL);
+        atomic_init(&fc.in_cb_now, 0u);
+        atomic_init(&fc.max_concurrent, 0u);
+        atomic_init(&fc.commit_evt_seen, false);
+        atomic_init(&fc.clause2_pushed, false);
+
+        int16_t clause1[320];
+        for (int i = 0; i < 320; i++) {
+            clause1[i]    = (int16_t)(1000 + i);
+            fc.clause2[i] = (int16_t)(5000 + i);
+        }
+
+        q4_duplex_cfg_t cfg;
+        q4_duplex_cfg_default(&cfg, Q4_DUPLEX_LANG_ENGLISH);
+        cfg.vad_cfg.onset_ms    = 20u;
+        cfg.vad_cfg.hangover_ms = 20u;
+        cfg.pause_speculate_ms  = 40u;
+        cfg.commit_confirm_ms   = 40u;
+        cfg.eot_scorer_fn       = reg_throttle_scorer;
+        cfg.eot_scorer_user     = &tc;
+        cfg.event_cb            = reg_fifo_event_cb;
+        cfg.playback_cb         = reg_fifo_playback_cb;
+        cfg.user                = &fc;
+
+        q4_duplex_engine_t *eng = NULL;
+        CHECK(q4_duplex_create(&cfg, &eng) == Q4_DUPLEX_OK, "create FIFO playback engine");
+        fc.eng = eng;
+
+        for (int f = 0; f < 10; f++) {
+            gen_speech_frame(sp, 160u, 16000u, (uint64_t)f * 160u, 0.35f);
+            (void)q4_duplex_push_audio_pcm16(eng, sp, 160u, 16000u);
+        }
+        for (int f = 0; f < 20; f++) {
+            (void)q4_duplex_push_audio_pcm16(eng, sil, 160u, 16000u);
+            if (q4_duplex_get_state(eng) == Q4_DUPLEX_STATE_PAUSE_SPECULATE) break;
+        }
+        CHECK(q4_duplex_get_state(eng) == Q4_DUPLEX_STATE_PAUSE_SPECULATE, "entered PAUSE_SPECULATE for 8e");
+        const uint64_t sgen = q4_duplex_get_generation(eng);
+        CHECK(q4_duplex_push_held_tts_pcm16(eng, sgen, clause1, 320u, false) == Q4_DUPLEX_OK,
+              "hold Clause-1 for FIFO concurrency test");
+
+        /* Spawn concurrent Clause-2 pusher that races immediately upon COMMIT_PLAYBACK */
+        pthread_t th_c2;
+        CHECK(pthread_create(&th_c2, NULL, reg_fifo_clause2_thread, &fc) == 0, "spawn Clause-2 racer");
+        for (int f = 0; f < 20; f++) {
+            (void)q4_duplex_push_audio_pcm16(eng, sil, 160u, 16000u);
+            if (q4_duplex_get_state(eng) == Q4_DUPLEX_STATE_COMMIT_SPEAK) break;
+        }
+        (void)pthread_join(th_c2, NULL);
+
+        const uint32_t max_conc = atomic_load_explicit(&fc.max_concurrent, memory_order_acquire);
+        bool order_exact = (fc.rec_len == 640u) &&
+                           (memcmp(fc.received, clause1, sizeof(clause1)) == 0) &&
+                           (memcmp(fc.received + 320u, fc.clause2, sizeof(fc.clause2)) == 0);
+        printf("  [FIFO playback] rec_len=%zu pb_calls=%u max_concurrent=%u order_exact=%d\n",
+               fc.rec_len, fc.pb_calls, max_conc, order_exact ? 1 : 0);
+        CHECK(order_exact, "concurrent Clause-1 flush + Clause-2 push preserves exact [Clause-1][Clause-2] order");
+        CHECK(max_conc == 1u, "playback_cb serialized with zero concurrent re-entrant overlap");
+
+        pthread_mutex_destroy(&fc.mu);
+        q4_duplex_destroy(eng);
+    }
+}
+
 /* Optional CLI live Q4ST benchmark & scoring mode (`--q4st <path> [--threads N]`) */
 static int run_live_q4st_cli(const char *path, int n_threads) {
     char err[256];
@@ -1293,6 +1636,7 @@ int main(int argc, char **argv) {
     test_05_synthetic_q4st_roundtrip_and_live_duplex();
     test_06_malformed_binary_and_fuzz_rejection();
     test_07_multithreaded_tsan_stress();
+    test_08_audit_regression_guards();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

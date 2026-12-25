@@ -1108,6 +1108,7 @@ struct q4_smart_turn_ctx_s {
     int8_t                  *act_q;      /* [max_mel_frames * max_k_pad] */
     float                   *act_s;      /* [max_mel_frames * max_nb64] */
     size_t                   act_q_cap;
+    size_t                   act_s_cap;
     uint32_t                 max_nb64;
 };
 
@@ -1382,6 +1383,12 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
 
     /* Per-64-element block dynamic activation quantization for I8_PER_ROW weights */
     if (w->qtype == Q4_ST_QT_I8_PER_ROW) {
+        const size_t req_q = (size_t)M * (size_t)k_pad;
+        const size_t req_s = (size_t)M * (size_t)nb_act;
+        if (req_q > ctx->act_q_cap || req_s > ctx->act_s_cap) {
+            memset(Y, 0, (size_t)M * (size_t)N * sizeof(float));
+            return;
+        }
         for (uint32_t m = 0u; m < M; m++) {
             const float *xm = X + (size_t)m * K;
             int8_t      *qm = ctx->act_q + (size_t)m * k_pad;
@@ -1438,7 +1445,7 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
 
     uint32_t chunk = (N + (uint32_t)nt - 1u) / (uint32_t)nt;
     chunk = (chunk + 3u) & ~3u;
-    int launched = 0;
+    bool created[8] = { false };
     for (int t = 0; t < nt; t++) {
         const uint32_t ns = (uint32_t)t * chunk;
         uint32_t ne = ns + chunk;
@@ -1459,15 +1466,17 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
         tasks[t].n_end   = ne;
         if (t > 0) {
             if (pthread_create(&tids[t], NULL, st_gemm_worker, &tasks[t]) == 0) {
-                launched = t;
+                created[t] = true;
             } else {
                 st_gemm_exec_slice(&tasks[t]);
             }
         }
     }
     st_gemm_exec_slice(&tasks[0]);
-    for (int t = 1; t <= launched; t++) {
-        (void)pthread_join(tids[t], NULL);
+    for (int t = 1; t < nt; t++) {
+        if (created[t]) {
+            (void)pthread_join(tids[t], NULL);
+        }
     }
 }
 
@@ -1698,10 +1707,19 @@ static int st_ctx_init_from_memory(uint8_t *base,
             duplex_set_err(err_buf, err_cap, "tensor payload overlaps header/table");
             return Q4_DUPLEX_ERR_FORMAT;
         }
+        const uint64_t a0 = tbl[i].data_off;
+        const uint64_t a1 = a0 + tbl[i].byte_size;
         for (uint32_t j = 0u; j < i; j++) {
             if (strcmp(tbl[i].name, tbl[j].name) == 0) {
                 free(tbl);
                 duplex_set_err(err_buf, err_cap, "duplicate tensor name in Q4ST");
+                return Q4_DUPLEX_ERR_FORMAT;
+            }
+            const uint64_t b0 = tbl[j].data_off;
+            const uint64_t b1 = b0 + tbl[j].byte_size;
+            if (a0 < b1 && b0 < a1) {
+                free(tbl);
+                duplex_set_err(err_buf, err_cap, "overlapping tensor payload spans in Q4ST");
                 return Q4_DUPLEX_ERR_FORMAT;
             }
         }
@@ -1924,8 +1942,11 @@ static int st_ctx_init_from_memory(uint8_t *base,
     const size_t max_samples = (size_t)g.max_audio_sec * (size_t)g.sample_rate;
     const uint32_t max_k_conv = (g.d_model * 3u > g.n_mel_bins * 3u) ? (g.d_model * 3u) : (g.n_mel_bins * 3u);
     uint32_t max_k = max_k_conv;
-    if (g.ffn_dim > max_k) max_k = g.ffn_dim;
-    if (g.d_model > max_k) max_k = g.d_model;
+    if (g.ffn_dim > max_k)     max_k = g.ffn_dim;
+    if (g.d_model > max_k)     max_k = g.d_model;
+    if (g.pool_hidden > max_k) max_k = g.pool_hidden;
+    if (g.cls_h1 > max_k)      max_k = g.cls_h1;
+    if (g.cls_h2 > max_k)      max_k = g.cls_h2;
     const uint32_t max_nb64  = (max_k + Q4_ST_ACT_BLK - 1u) / Q4_ST_ACT_BLK;
     const uint32_t max_k_pad = max_nb64 * Q4_ST_ACT_BLK;
     ctx->max_nb64 = max_nb64;
@@ -1947,8 +1968,9 @@ static int st_ctx_init_from_memory(uint8_t *base,
     ctx->pool_h   = (float *)calloc((size_t)g.max_source_pos * (size_t)g.pool_hidden, sizeof(float));
     ctx->pool_w   = (float *)calloc((size_t)g.max_source_pos, sizeof(float));
     ctx->act_q_cap = (size_t)g.max_mel_frames * (size_t)max_k_pad;
+    ctx->act_s_cap = (size_t)g.max_mel_frames * (size_t)max_nb64;
     ctx->act_q    = (int8_t *)calloc(ctx->act_q_cap, sizeof(int8_t));
-    ctx->act_s    = (float *)calloc((size_t)g.max_mel_frames * (size_t)max_nb64, sizeof(float));
+    ctx->act_s    = (float *)calloc(ctx->act_s_cap, sizeof(float));
 
     if (!ctx->pcm_pad || !ctx->fft_win || !ctx->fft_pwr || !ctx->mel_buf ||
         !ctx->im2col || !ctx->conv_tmp || !ctx->h_buf || !ctx->hn_buf ||
@@ -2226,7 +2248,7 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
             st_attn_head_task_t at[8];
             pthread_t htids[8];
             const uint32_t hchunk = (H + (uint32_t)nt_h - 1u) / (uint32_t)nt_h;
-            int hlaunched = 0;
+            bool hcreated[8] = { false };
             for (int t = 0; t < nt_h; t++) {
                 const uint32_t hs = (uint32_t)t * hchunk;
                 uint32_t he = hs + hchunk;
@@ -2239,15 +2261,17 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
                 at[t].inv_sqrt_hd = inv_sqrt_hd;
                 if (t > 0) {
                     if (pthread_create(&htids[t], NULL, st_attn_worker, &at[t]) == 0) {
-                        hlaunched = t;
+                        hcreated[t] = true;
                     } else {
                         st_attn_exec_heads(&at[t]);
                     }
                 }
             }
             st_attn_exec_heads(&at[0]);
-            for (int t = 1; t <= hlaunched; t++) {
-                (void)pthread_join(htids[t], NULL);
+            for (int t = 1; t < nt_h; t++) {
+                if (hcreated[t]) {
+                    (void)pthread_join(htids[t], NULL);
+                }
             }
         }
 
@@ -2365,6 +2389,14 @@ int q4_smart_turn_score_pcm16(q4_smart_turn_ctx_t *ctx,
 
 #define DUPLEX_MAX_QUEUED_EVENTS 8u
 
+typedef struct duplex_pb_chunk_s {
+    struct duplex_pb_chunk_s *next;
+    int16_t                  *pcm;
+    size_t                    n_samples;
+    uint64_t                  gen;
+    bool                      is_final;
+} duplex_pb_chunk_t;
+
 struct q4_duplex_engine_s {
     q4_duplex_cfg_t       cfg;
     q4_duplex_vad_state_t vad;
@@ -2383,6 +2415,8 @@ struct q4_duplex_engine_s {
     uint32_t              silence_ms;
     uint32_t              spec_elapsed_ms;
     uint32_t              rescore_acc_ms;
+    uint32_t              speak_rescore_acc_ms;
+    bool                  speak_scored_initial;
     uint32_t              barge_speech_ms;
     uint32_t              barge_silence_ms;
     bool                  spec_asr_done;
@@ -2399,6 +2433,11 @@ struct q4_duplex_engine_s {
     size_t                hold_cap;
     size_t                hold_len;
     bool                  hold_is_final;
+
+    /* Strict FIFO committed-playback queue (serialized single-drainer, protected by mu) */
+    duplex_pb_chunk_t    *pb_head;
+    duplex_pb_chunk_t    *pb_tail;
+    bool                  pb_draining;
 
     /* Telemetry stats (protected by mu) */
     q4_duplex_stats_t     stats;
@@ -2502,6 +2541,79 @@ static void duplex_hold_clear_locked(q4_duplex_engine_t *eng) {
     }
     eng->hold_len      = 0u;
     eng->hold_is_final = false;
+}
+
+static void duplex_pb_clear_locked(q4_duplex_engine_t *eng) {
+    duplex_pb_chunk_t *cur = eng->pb_head;
+    eng->pb_head = NULL;
+    eng->pb_tail = NULL;
+    while (cur != NULL) {
+        duplex_pb_chunk_t *next = cur->next;
+        free(cur->pcm);
+        free(cur);
+        cur = next;
+    }
+}
+
+static int duplex_pb_enqueue_locked(q4_duplex_engine_t *eng,
+                                    uint64_t gen,
+                                    const int16_t *pcm,
+                                    size_t n_samples,
+                                    bool is_final) {
+    if (!pcm || n_samples == 0u) return Q4_DUPLEX_OK;
+    duplex_pb_chunk_t *ch = (duplex_pb_chunk_t *)calloc(1u, sizeof(*ch));
+    if (!ch) return Q4_DUPLEX_ERR_OOM;
+    ch->pcm = (int16_t *)malloc(n_samples * sizeof(int16_t));
+    if (!ch->pcm) {
+        free(ch);
+        return Q4_DUPLEX_ERR_OOM;
+    }
+    memcpy(ch->pcm, pcm, n_samples * sizeof(int16_t));
+    ch->n_samples = n_samples;
+    ch->gen       = gen;
+    ch->is_final  = is_final;
+    ch->next      = NULL;
+    if (eng->pb_tail != NULL) {
+        eng->pb_tail->next = ch;
+    } else {
+        eng->pb_head = ch;
+    }
+    eng->pb_tail = ch;
+    return Q4_DUPLEX_OK;
+}
+
+/* Single-drainer strict-FIFO committed playback dispatch (zero overlap, zero lock held in callback) */
+static void duplex_drain_pb_fifo_owned(q4_duplex_engine_t *eng) {
+    for (;;) {
+        pthread_mutex_lock(&eng->mu);
+        duplex_pb_chunk_t *ch = eng->pb_head;
+        if (ch == NULL) {
+            eng->pb_draining = false;
+            pthread_mutex_unlock(&eng->mu);
+            return;
+        }
+        eng->pb_head = ch->next;
+        if (eng->pb_head == NULL) eng->pb_tail = NULL;
+
+        const bool valid =
+            (eng->cfg.playback_cb != NULL) &&
+            (eng->state == Q4_DUPLEX_STATE_COMMIT_SPEAK) &&
+            (ch->gen == eng->generation_id) &&
+            !atomic_load_explicit(&eng->abort_flag, memory_order_acquire);
+        if (valid) {
+            eng->stats.playback_samples_emitted += ch->n_samples;
+        }
+        const uint32_t          pb_sr = eng->cfg.playback_sample_rate;
+        q4_duplex_playback_cb_t pb_cb = eng->cfg.playback_cb;
+        void                   *user  = eng->cfg.user;
+        pthread_mutex_unlock(&eng->mu);
+
+        if (valid) {
+            pb_cb(ch->pcm, ch->n_samples, pb_sr, ch->gen, ch->is_final, user);
+        }
+        free(ch->pcm);
+        free(ch);
+    }
 }
 
 static void duplex_set_state_locked(q4_duplex_engine_t *eng, q4_duplex_state_t ns) {
@@ -2614,6 +2726,7 @@ int q4_duplex_create(const q4_duplex_cfg_t *cfg, q4_duplex_engine_t **out_eng) {
 
 void q4_duplex_destroy(q4_duplex_engine_t *eng) {
     if (!eng) return;
+    duplex_pb_clear_locked(eng);
     if (eng->mu_init) (void)pthread_mutex_destroy(&eng->mu);
     free(eng->ring_buf);
     free(eng->hold_buf);
@@ -2626,13 +2739,17 @@ void q4_duplex_reset(q4_duplex_engine_t *eng) {
     q4_duplex_vad_reset(&eng->vad);
     duplex_ring_clear_locked(eng);
     duplex_hold_clear_locked(eng);
-    eng->silence_ms       = 0u;
-    eng->spec_elapsed_ms  = 0u;
-    eng->rescore_acc_ms   = 0u;
-    eng->barge_speech_ms  = 0u;
-    eng->barge_silence_ms = 0u;
-    eng->spec_asr_done    = false;
-    eng->spec_llm_done    = false;
+    duplex_pb_clear_locked(eng);
+    eng->silence_ms           = 0u;
+    eng->spec_elapsed_ms      = 0u;
+    eng->rescore_acc_ms       = 0u;
+    eng->speak_rescore_acc_ms = 0u;
+    eng->speak_scored_initial = false;
+    eng->barge_speech_ms      = 0u;
+    eng->barge_silence_ms     = 0u;
+    eng->spec_asr_done        = false;
+    eng->spec_llm_done        = false;
+    eng->stats.last_eot_prob  = 0.0f;
     atomic_store_explicit(&eng->abort_flag, false, memory_order_release);
     eng->stats.aborted = false;
     (void)duplex_bump_gen_locked(eng);
@@ -2675,18 +2792,14 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
                                   uint32_t sample_rate) {
     if (!eng || n_samples == 0u || (!pcm16_opt && !pcm_f32_opt)) return Q4_DUPLEX_ERR_ARG;
     if (sample_rate == 0u) sample_rate = eng->cfg.sample_rate;
-    if (sample_rate < 8000u || sample_rate > 48000u) return Q4_DUPLEX_ERR_ARG;
+    if (sample_rate != eng->cfg.sample_rate) return Q4_DUPLEX_ERR_ARG;
 
     uint32_t frame_ms = (uint32_t)(((uint64_t)n_samples * 1000ULL) / (uint64_t)sample_rate);
     if (frame_ms == 0u) frame_ms = 1u;
 
     q4_duplex_event_t evts[DUPLEX_MAX_QUEUED_EVENTS];
     uint32_t          n_evts = 0u;
-
-    int16_t *commit_pcm   = NULL;
-    size_t   commit_len   = 0u;
-    bool     commit_final = false;
-    uint64_t commit_gen   = 0ULL;
+    bool              own_pb_drain = false;
 
     /* Step 1: Run VAD & update ring buffer under lock; determine if Smart Turn v3 scoring is needed */
     bool     need_score    = false;
@@ -2716,11 +2829,15 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
             eng->stats.aborted = false;
             duplex_ring_clear_locked(eng);
             duplex_hold_clear_locked(eng);
+            duplex_pb_clear_locked(eng);
             if (pcm16_opt) duplex_ring_push_pcm16_locked(eng, pcm16_opt, n_samples);
             else           duplex_ring_push_f32_locked(eng, pcm_f32_opt, n_samples);
-            eng->silence_ms      = 0u;
-            eng->spec_elapsed_ms = 0u;
-            eng->rescore_acc_ms  = 0u;
+            eng->silence_ms           = 0u;
+            eng->spec_elapsed_ms      = 0u;
+            eng->rescore_acc_ms       = 0u;
+            eng->speak_rescore_acc_ms = 0u;
+            eng->speak_scored_initial = false;
+            eng->stats.last_eot_prob  = 0.0f;
             duplex_set_state_locked(eng, Q4_DUPLEX_STATE_SPEAKING);
             duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
                              Q4_DUPLEX_STATE_IDLE, Q4_DUPLEX_STATE_SPEAKING,
@@ -2732,14 +2849,30 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
         else           duplex_ring_push_f32_locked(eng, pcm_f32_opt, n_samples);
 
         if (is_speech) {
-            eng->silence_ms = 0u;
+            eng->silence_ms           = 0u;
+            eng->speak_rescore_acc_ms = 0u;
+            eng->speak_scored_initial = false;
         } else {
             eng->silence_ms += frame_ms;
             if (eng->silence_ms >= eng->cfg.pause_speculate_ms) {
-                need_score     = true;
-                score_for_spec = true;
-                score_gen_chk  = eng->generation_id;
-                score_sil_ms   = eng->silence_ms;
+                if (!eng->speak_scored_initial) {
+                    eng->speak_scored_initial = true;
+                    eng->speak_rescore_acc_ms = 0u;
+                    need_score     = true;
+                    score_for_spec = true;
+                    score_gen_chk  = eng->generation_id;
+                    score_sil_ms   = eng->silence_ms;
+                } else {
+                    eng->speak_rescore_acc_ms += frame_ms;
+                    if (eng->speak_rescore_acc_ms >= 80u ||
+                        eng->silence_ms >= eng->cfg.max_pause_commit_ms) {
+                        eng->speak_rescore_acc_ms = 0u;
+                        need_score     = true;
+                        score_for_spec = true;
+                        score_gen_chk  = eng->generation_id;
+                        score_sil_ms   = eng->silence_ms;
+                    }
+                }
             }
         }
     } else if (eng->state == Q4_DUPLEX_STATE_PAUSE_SPECULATE) {
@@ -2750,29 +2883,34 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
             /* FALSE-PAUSE CONTINUATION ROLLBACK — ZERO AUDIO LEAKAGE! */
             const uint64_t cancelled_gen = eng->generation_id;
             const size_t   discarded     = eng->hold_len;
+            const float    prev_eot      = eng->stats.last_eot_prob;
             duplex_hold_clear_locked(eng);
+            duplex_pb_clear_locked(eng);
             (void)duplex_bump_gen_locked(eng);
-            eng->silence_ms      = 0u;
-            eng->spec_elapsed_ms = 0u;
-            eng->rescore_acc_ms  = 0u;
-            eng->spec_asr_done   = false;
-            eng->spec_llm_done   = false;
+            eng->silence_ms           = 0u;
+            eng->spec_elapsed_ms      = 0u;
+            eng->rescore_acc_ms       = 0u;
+            eng->speak_rescore_acc_ms = 0u;
+            eng->speak_scored_initial = false;
+            eng->spec_asr_done        = false;
+            eng->spec_llm_done        = false;
+            eng->stats.last_eot_prob  = 0.0f;
             eng->stats.cancellations++;
             eng->stats.held_samples_discarded += discarded;
 
             duplex_set_state_locked(eng, Q4_DUPLEX_STATE_CANCEL_CONTINUE);
             duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
                              Q4_DUPLEX_STATE_PAUSE_SPECULATE, Q4_DUPLEX_STATE_CANCEL_CONTINUE,
-                             cancelled_gen, eng->stats.last_eot_prob, vad_prob,
+                             cancelled_gen, prev_eot, vad_prob,
                              eng->ring_len, discarded, 0.0, NULL);
             duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_CANCEL_SPECULATION,
                              Q4_DUPLEX_STATE_PAUSE_SPECULATE, Q4_DUPLEX_STATE_CANCEL_CONTINUE,
-                             cancelled_gen, eng->stats.last_eot_prob, vad_prob,
+                             cancelled_gen, prev_eot, vad_prob,
                              eng->ring_len, discarded, 0.0, NULL);
             duplex_set_state_locked(eng, Q4_DUPLEX_STATE_SPEAKING);
             duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
                              Q4_DUPLEX_STATE_CANCEL_CONTINUE, Q4_DUPLEX_STATE_SPEAKING,
-                             eng->generation_id, eng->stats.last_eot_prob, vad_prob,
+                             eng->generation_id, 0.0f, vad_prob,
                              eng->ring_len, 0u, 0.0, NULL);
         } else {
             eng->silence_ms      += frame_ms;
@@ -2796,18 +2934,27 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
             eng->barge_silence_ms = 0u;
 
             if (eng->barge_speech_ms >= eng->cfg.barge_in_onset_ms) {
-                /* INSTANT BARGE-IN ABORT (<= 10 ms!) */
+                /* INSTANT BARGE-IN ABORT (<= 10 ms!)
+                 * Keep abort_flag latched true across event dispatch and while capturing
+                 * the interrupting turn so polling LLM/TTS workers reliably observe it;
+                 * cleared only when a fresh speculative/commit cycle begins or on reset(). */
                 const uint64_t bt0 = duplex_now_ns();
                 atomic_store_explicit(&eng->abort_flag, true, memory_order_release);
                 eng->stats.aborted = true;
                 const uint64_t aborted_gen = eng->generation_id;
                 const size_t   discarded   = eng->hold_len;
+                const float    prev_eot    = eng->stats.last_eot_prob;
                 duplex_hold_clear_locked(eng);
+                duplex_pb_clear_locked(eng);
                 (void)duplex_bump_gen_locked(eng);
-                eng->barge_speech_ms  = 0u;
-                eng->barge_silence_ms = 0u;
-                eng->silence_ms       = 0u;
-                eng->spec_elapsed_ms  = 0u;
+                eng->barge_speech_ms      = 0u;
+                eng->barge_silence_ms     = 0u;
+                eng->silence_ms           = 0u;
+                eng->spec_elapsed_ms      = 0u;
+                eng->rescore_acc_ms       = 0u;
+                eng->speak_rescore_acc_ms = 0u;
+                eng->speak_scored_initial = false;
+                eng->stats.last_eot_prob  = 0.0f;
                 eng->stats.barge_ins++;
                 eng->stats.held_samples_discarded += discarded;
 
@@ -2820,20 +2967,18 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
                 duplex_set_state_locked(eng, Q4_DUPLEX_STATE_BARGE_IN);
                 duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
                                  Q4_DUPLEX_STATE_COMMIT_SPEAK, Q4_DUPLEX_STATE_BARGE_IN,
-                                 aborted_gen, eng->stats.last_eot_prob, vad_prob,
+                                 aborted_gen, prev_eot, vad_prob,
                                  eng->ring_len, discarded, barge_ms, NULL);
                 duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_INSTANT_BARGE_IN_ABORT,
                                  Q4_DUPLEX_STATE_COMMIT_SPEAK, Q4_DUPLEX_STATE_BARGE_IN,
-                                 aborted_gen, eng->stats.last_eot_prob, vad_prob,
+                                 aborted_gen, prev_eot, vad_prob,
                                  eng->ring_len, discarded, barge_ms, NULL);
 
-                /* Resume immediately capturing user's interrupting turn */
-                atomic_store_explicit(&eng->abort_flag, false, memory_order_release);
-                eng->stats.aborted = false;
+                /* Resume immediately capturing user's interrupting turn (abort_flag stays true) */
                 duplex_set_state_locked(eng, Q4_DUPLEX_STATE_SPEAKING);
                 duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
                                  Q4_DUPLEX_STATE_BARGE_IN, Q4_DUPLEX_STATE_SPEAKING,
-                                 eng->generation_id, eng->stats.last_eot_prob, vad_prob,
+                                 eng->generation_id, 0.0f, vad_prob,
                                  eng->ring_len, 0u, 0.0, NULL);
             }
         } else {
@@ -2873,19 +3018,25 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
         score_snap = NULL;
 
         pthread_mutex_lock(&eng->mu);
-        eng->stats.last_eot_prob      = eot_prob;
-        eng->stats.last_smart_turn_ms = eot_ms;
+        if (eng->generation_id == score_gen_chk &&
+            (eng->state == Q4_DUPLEX_STATE_SPEAKING || eng->state == Q4_DUPLEX_STATE_PAUSE_SPECULATE)) {
+            eng->stats.last_eot_prob      = eot_prob;
+            eng->stats.last_smart_turn_ms = eot_ms;
 
-        if (eng->generation_id == score_gen_chk) {
             if (score_for_spec && eng->state == Q4_DUPLEX_STATE_SPEAKING) {
                 if (eot_prob >= eng->cfg.speculate_eot_thresh ||
                     eng->silence_ms >= eng->cfg.max_pause_commit_ms) {
                     const uint64_t sgen = duplex_bump_gen_locked(eng);
                     duplex_hold_clear_locked(eng);
-                    eng->spec_elapsed_ms = 0u;
-                    eng->rescore_acc_ms  = 0u;
-                    eng->spec_asr_done   = false;
-                    eng->spec_llm_done   = false;
+                    duplex_pb_clear_locked(eng);
+                    atomic_store_explicit(&eng->abort_flag, false, memory_order_release);
+                    eng->stats.aborted        = false;
+                    eng->spec_elapsed_ms      = 0u;
+                    eng->rescore_acc_ms       = 0u;
+                    eng->speak_rescore_acc_ms = 0u;
+                    eng->speak_scored_initial = false;
+                    eng->spec_asr_done        = false;
+                    eng->spec_llm_done        = false;
                     eng->stats.spec_triggers++;
                     duplex_set_state_locked(eng, Q4_DUPLEX_STATE_PAUSE_SPECULATE);
                     duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
@@ -2919,29 +3070,35 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
                                   (eng->spec_elapsed_ms >= eng->cfg.commit_confirm_ms);
         const bool hard_ceiling = (eng->silence_ms >= eng->cfg.max_pause_commit_ms);
         if (fast_confirm || hard_ceiling) {
-            commit_gen   = eng->generation_id;
-            commit_len   = eng->hold_len;
-            commit_final = eng->hold_is_final;
-            if (commit_len > 0u) {
-                commit_pcm = (int16_t *)malloc(commit_len * sizeof(int16_t));
-                if (commit_pcm) {
-                    memcpy(commit_pcm, eng->hold_buf, commit_len * sizeof(int16_t));
-                } else {
+            const uint64_t commit_gen = eng->generation_id;
+            size_t         commit_len = eng->hold_len;
+            duplex_pb_clear_locked(eng);
+            if (commit_len > 0u && eng->cfg.playback_cb != NULL) {
+                if (duplex_pb_enqueue_locked(eng, commit_gen, eng->hold_buf,
+                                             commit_len, eng->hold_is_final) != Q4_DUPLEX_OK) {
                     commit_len = 0u;
                 }
             }
             duplex_hold_clear_locked(eng);
             duplex_ring_clear_locked(eng);
-            eng->silence_ms       = 0u;
-            eng->spec_elapsed_ms  = 0u;
-            eng->rescore_acc_ms   = 0u;
-            eng->barge_speech_ms  = 0u;
-            eng->barge_silence_ms = 0u;
+            eng->silence_ms           = 0u;
+            eng->spec_elapsed_ms      = 0u;
+            eng->rescore_acc_ms       = 0u;
+            eng->speak_rescore_acc_ms = 0u;
+            eng->speak_scored_initial = false;
+            eng->barge_speech_ms      = 0u;
+            eng->barge_silence_ms     = 0u;
             eng->stats.commits++;
             atomic_store_explicit(&eng->abort_flag, false, memory_order_release);
             eng->stats.aborted = false;
 
             duplex_set_state_locked(eng, Q4_DUPLEX_STATE_COMMIT_SPEAK);
+            /* Claim playback drain ownership BEFORE unlocking so COMMIT_PLAYBACK event
+             * strictly precedes playback_cb and Clause-1 strictly precedes concurrent Clause-2. */
+            if (eng->cfg.playback_cb != NULL && !eng->pb_draining) {
+                eng->pb_draining = true;
+                own_pb_drain     = true;
+            }
             duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
                              Q4_DUPLEX_STATE_PAUSE_SPECULATE, Q4_DUPLEX_STATE_COMMIT_SPEAK,
                              commit_gen, eng->stats.last_eot_prob, vad_prob,
@@ -2954,20 +3111,10 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
     }
     pthread_mutex_unlock(&eng->mu);
 
-    /* Step 4: Dispatch all events & release held Clause-1 playback outside lock */
+    /* Step 4: Dispatch all events & drain committed FIFO playback outside lock */
     duplex_dispatch_evts_unlocked(eng, evts, n_evts);
-
-    if (commit_pcm != NULL && commit_len > 0u) {
-        if (!atomic_load_explicit(&eng->abort_flag, memory_order_acquire) &&
-            atomic_load_explicit(&eng->gen_atomic, memory_order_acquire) == commit_gen &&
-            eng->cfg.playback_cb != NULL) {
-            pthread_mutex_lock(&eng->mu);
-            eng->stats.playback_samples_emitted += commit_len;
-            pthread_mutex_unlock(&eng->mu);
-            eng->cfg.playback_cb(commit_pcm, commit_len, eng->cfg.playback_sample_rate,
-                                 commit_gen, commit_final, eng->cfg.user);
-        }
-        free(commit_pcm);
+    if (own_pb_drain) {
+        duplex_drain_pb_fifo_owned(eng);
     }
 
     return Q4_DUPLEX_OK;
@@ -3059,9 +3206,6 @@ int q4_duplex_push_held_tts_pcm16(q4_duplex_engine_t *eng,
                                   bool is_final) {
     if (!eng || (n_samples > 0u && !pcm16)) return Q4_DUPLEX_ERR_ARG;
 
-    int16_t *emit_copy = NULL;
-    size_t   emit_n    = 0u;
-
     pthread_mutex_lock(&eng->mu);
     if (generation_id != eng->generation_id ||
         atomic_load_explicit(&eng->abort_flag, memory_order_acquire)) {
@@ -3084,27 +3228,22 @@ int q4_duplex_push_held_tts_pcm16(q4_duplex_engine_t *eng,
     }
 
     if (eng->state == Q4_DUPLEX_STATE_COMMIT_SPEAK) {
+        bool own_drain = false;
         if (n_samples > 0u && eng->cfg.playback_cb != NULL) {
-            emit_copy = (int16_t *)malloc(n_samples * sizeof(int16_t));
-            if (!emit_copy) {
+            const int rc = duplex_pb_enqueue_locked(eng, generation_id, pcm16, n_samples, is_final);
+            if (rc != Q4_DUPLEX_OK) {
                 pthread_mutex_unlock(&eng->mu);
-                return Q4_DUPLEX_ERR_OOM;
+                return rc;
             }
-            memcpy(emit_copy, pcm16, n_samples * sizeof(int16_t));
-            emit_n = n_samples;
+            if (!eng->pb_draining) {
+                eng->pb_draining = true;
+                own_drain        = true;
+            }
         }
         pthread_mutex_unlock(&eng->mu);
 
-        if (emit_copy != NULL && emit_n > 0u) {
-            if (!atomic_load_explicit(&eng->abort_flag, memory_order_acquire) &&
-                atomic_load_explicit(&eng->gen_atomic, memory_order_acquire) == generation_id) {
-                pthread_mutex_lock(&eng->mu);
-                eng->stats.playback_samples_emitted += emit_n;
-                pthread_mutex_unlock(&eng->mu);
-                eng->cfg.playback_cb(emit_copy, emit_n, eng->cfg.playback_sample_rate,
-                                     generation_id, is_final, eng->cfg.user);
-            }
-            free(emit_copy);
+        if (own_drain) {
+            duplex_drain_pb_fifo_owned(eng);
         }
         return Q4_DUPLEX_OK;
     }
@@ -3125,14 +3264,19 @@ int q4_duplex_notify_playback_complete(q4_duplex_engine_t *eng, uint64_t generat
         pthread_mutex_unlock(&eng->mu);
         return Q4_DUPLEX_ERR_STALE_GEN;
     }
+    const float prev_eot = eng->stats.last_eot_prob;
     duplex_hold_clear_locked(eng);
+    duplex_pb_clear_locked(eng);
     duplex_ring_clear_locked(eng);
-    eng->barge_speech_ms  = 0u;
-    eng->barge_silence_ms = 0u;
+    eng->barge_speech_ms      = 0u;
+    eng->barge_silence_ms     = 0u;
+    eng->speak_rescore_acc_ms = 0u;
+    eng->speak_scored_initial = false;
+    eng->stats.last_eot_prob  = 0.0f;
     duplex_set_state_locked(eng, Q4_DUPLEX_STATE_IDLE);
     duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
                      Q4_DUPLEX_STATE_COMMIT_SPEAK, Q4_DUPLEX_STATE_IDLE,
-                     generation_id, eng->stats.last_eot_prob, eng->stats.last_vad_prob,
+                     generation_id, prev_eot, eng->stats.last_vad_prob,
                      0u, 0u, 0.0, NULL);
     pthread_mutex_unlock(&eng->mu);
 
@@ -3154,16 +3298,21 @@ int q4_duplex_trigger_barge_in(q4_duplex_engine_t *eng) {
     const q4_duplex_state_t prev = eng->state;
     const uint64_t aborted_gen   = eng->generation_id;
     const size_t   discarded     = eng->hold_len;
+    const float    prev_eot      = eng->stats.last_eot_prob;
     duplex_hold_clear_locked(eng);
+    duplex_pb_clear_locked(eng);
     (void)duplex_bump_gen_locked(eng);
-    eng->silence_ms       = 0u;
-    eng->spec_elapsed_ms  = 0u;
-    eng->rescore_acc_ms   = 0u;
-    eng->barge_speech_ms  = 0u;
-    eng->barge_silence_ms = 0u;
-    eng->spec_asr_done    = false;
-    eng->spec_llm_done    = false;
-    eng->stats.aborted    = true;
+    eng->silence_ms           = 0u;
+    eng->spec_elapsed_ms      = 0u;
+    eng->rescore_acc_ms       = 0u;
+    eng->speak_rescore_acc_ms = 0u;
+    eng->speak_scored_initial = false;
+    eng->barge_speech_ms      = 0u;
+    eng->barge_silence_ms     = 0u;
+    eng->spec_asr_done        = false;
+    eng->spec_llm_done        = false;
+    eng->stats.last_eot_prob  = 0.0f;
+    eng->stats.aborted        = true;
     eng->stats.barge_ins++;
     eng->stats.held_samples_discarded += discarded;
 
@@ -3176,17 +3325,17 @@ int q4_duplex_trigger_barge_in(q4_duplex_engine_t *eng) {
     duplex_set_state_locked(eng, Q4_DUPLEX_STATE_BARGE_IN);
     duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
                      prev, Q4_DUPLEX_STATE_BARGE_IN, aborted_gen,
-                     eng->stats.last_eot_prob, eng->stats.last_vad_prob,
+                     prev_eot, eng->stats.last_vad_prob,
                      eng->ring_len, discarded, barge_ms, NULL);
     duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_INSTANT_BARGE_IN_ABORT,
                      prev, Q4_DUPLEX_STATE_BARGE_IN, aborted_gen,
-                     eng->stats.last_eot_prob, eng->stats.last_vad_prob,
+                     prev_eot, eng->stats.last_vad_prob,
                      eng->ring_len, discarded, barge_ms, NULL);
 
     duplex_set_state_locked(eng, Q4_DUPLEX_STATE_IDLE);
     duplex_queue_evt(evts, &n_evts, Q4_DUPLEX_EVT_STATE_CHANGE,
                      Q4_DUPLEX_STATE_BARGE_IN, Q4_DUPLEX_STATE_IDLE, eng->generation_id,
-                     eng->stats.last_eot_prob, eng->stats.last_vad_prob,
+                     0.0f, eng->stats.last_vad_prob,
                      0u, 0u, 0.0, NULL);
     pthread_mutex_unlock(&eng->mu);
 
