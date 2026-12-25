@@ -59,7 +59,7 @@ import q4aud_io as qio  # noqa: E402
 MODEL_KIND_SUPERTONIC3 = 5
 
 SUPERTONIC3_UPSTREAM_REPO = "supertone-oss-archive/supertonic-3"
-SUPERTONIC3_PINNED_REV = "724fb5abbf5502583fb520898d45929e62f02c0b"
+SUPERTONIC3_PINNED_REV = "aafc6e32416a594460b32413efc49d7fe4ce6d46"
 SUPERTONIC3_LICENSE = "BigScience-Open-RAIL-M"
 SUPERTONIC3_COPYRIGHT = "Copyright (c) 2026 Supertone Inc."
 SUPERTONIC3_OPEN_RAIL_M_NOTICE = (
@@ -800,13 +800,11 @@ _SYMBOL_REPL: Tuple[Tuple[str, str], ...] = (
     ("\u2013", "-"),
     ("\u2011", "-"),
     ("\u2014", "-"),
-    ("\u00af", " "),
     ("_", " "),
     ("\u201c", '"'),
     ("\u201d", '"'),
     ("\u2018", "'"),
     ("\u2019", "'"),
-    ("\u00b4", "'"),
     ("`", "'"),
     ("[", " "),
     ("]", " "),
@@ -819,13 +817,13 @@ _SYMBOL_REPL: Tuple[Tuple[str, str], ...] = (
 
 _SPECIAL_STRIP_RE = re.compile(r"[♥☆♡©\\]")
 _PUNCT_SPACE_RE: Tuple[Tuple[re.Pattern, str], ...] = (
-    (re.compile(r" ,"), ","),
-    (re.compile(r" \."), "."),
-    (re.compile(r" !"), "!"),
-    (re.compile(r" \?"), "?"),
-    (re.compile(r" ;"), ";"),
-    (re.compile(r" :"), ":"),
-    (re.compile(r" '"), "'"),
+    (re.compile(r"\s+,"), ","),
+    (re.compile(r"\s+\."), "."),
+    (re.compile(r"\s+!"), "!"),
+    (re.compile(r"\s+\?"), "?"),
+    (re.compile(r"\s+;"), ";"),
+    (re.compile(r"\s+:"), ":"),
+    (re.compile(r"\s+'"), "'"),
 )
 _DUP_QUOTES_RE = re.compile(r'(["\'`])\1+')
 _WS_RE = re.compile(r"\s+")
@@ -841,6 +839,7 @@ def preprocess_supertonic3_text(text: str, lang: Optional[str] = "na") -> str:
     s = _SPECIAL_STRIP_RE.sub("", s)
     for old, new in (("@", " at "), ("e.g.,", "for example, "), ("i.e.,", "that is, ")):
         s = s.replace(old, new)
+    s = _WS_RE.sub(" ", s)
     for pat, repl in _PUNCT_SPACE_RE:
         s = pat.sub(repl, s)
     s = _DUP_QUOTES_RE.sub(r"\1", s)
@@ -1843,6 +1842,31 @@ def write_parity_fixture(
     ref_ar = run_supertonic3_numpy_ref(
         out_q4aud, text_ar, lang="ar", voice="F2", steps=3, speed=1.05, noisy_latent_override=z0
     )
+    norm_inputs = [
+        ("ja_kana", "ja", "がぎぐげごパピプペポ"),
+        ("pl_diac", "pl", "zażółć gęślą jaźń"),
+        ("cs_diac", "cs", "Příliš žluťoučký kůň"),
+        ("tr_diac", "tr", "İstanbul şöför"),
+        ("vi_diac", "vi", "Tiếng Việt ế ệ"),
+        ("el_diac", "el", "Ελληνικά έ ή"),
+        ("hu_diac", "hu", "Árvíztűrő ő ű"),
+        ("ro_diac", "ro", "ă â î ș ț"),
+        ("lv_diac", "lv", "ā ž š ķ ū"),
+        ("lt_diac", "lt", "į š ą č"),
+        ("fr_diac", "fr", "ÿ Ý ç é"),
+        ("ar_ccc",  "ar", "أهلاً الشَّدَّةُ فَتْحَةً <breath>"),
+        ("en_edge", "en", "Hello   ,   world   !  \u00af \u00b4"),
+    ]
+    norm_cases = [
+        {
+            "name": nm,
+            "lang": lg,
+            "input": txt,
+            "expected": preprocess_supertonic3_text(txt, lg),
+        }
+        for nm, lg, txt in norm_inputs
+    ]
+
     fixture = {
         "profile": profile,
         "q4aud_path": str(out_q4aud.name),
@@ -1851,6 +1875,7 @@ def write_parity_fixture(
         "steps": 3,
         "speed": 1.05,
         "z0": z0.reshape(-1).tolist(),
+        "norm_cases": norm_cases,
         "cases": [
             {
                 "name": "en_M1",

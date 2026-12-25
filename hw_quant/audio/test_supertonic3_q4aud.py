@@ -95,6 +95,12 @@ class TestSupertonic3Converter(unittest.TestCase):
         self.assertIn("\u0306", ru_out)
         self.assertIn("\u0308", ru_out)
 
+        # Multi-space punctuation, NFKD compatibility, and Arabic Shadda+Fatha CCC ordering
+        edge_out = conv.preprocess_supertonic3_text("Hello   ,   world   !  \u00af \u00b4", lang="en")
+        self.assertIn("Hello, world!", edge_out)
+        ar_ccc = conv.preprocess_supertonic3_text("الش\u0651\u064eد\u0651\u064eة", lang="ar")
+        self.assertIn("\u064e\u0651", ar_ccc)
+
         # Emojis stripped, invalid lang rejected
         emo_out = conv.preprocess_supertonic3_text("😀🎉", lang="en")
         self.assertEqual(emo_out, "<en>.</en>")

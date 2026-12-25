@@ -215,14 +215,23 @@ typedef struct {
 } parity_case_t;
 
 typedef struct {
-    uint32_t      T_lat;
-    uint32_t      C_lat;
-    uint32_t      steps;
-    float         speed;
-    float        *z0;
-    size_t        n_z0;
-    parity_case_t cases[2];
-    size_t        n_cases;
+    char name[32];
+    char lang[16];
+    char input[256];
+    char expected[512];
+} norm_parity_case_t;
+
+typedef struct {
+    uint32_t           T_lat;
+    uint32_t           C_lat;
+    uint32_t           steps;
+    float              speed;
+    float             *z0;
+    size_t             n_z0;
+    norm_parity_case_t norm_cases[24];
+    size_t             n_norm_cases;
+    parity_case_t      cases[2];
+    size_t             n_cases;
 } parity_fixture_t;
 
 static void parity_fixture_free(parity_fixture_t *fx) {
@@ -399,6 +408,40 @@ static bool load_parity_fixture(const char *json_path, parity_fixture_t *fx) {
         free(raw);
         parity_fixture_free(fx);
         return false;
+    }
+
+    /* Optional multilingual NFKD + CCC normalization parity cases */
+    const char *nc = json_find_key_in(s, e, "norm_cases");
+    if (nc && *nc == '[') {
+        const char *np = nc + 1;
+        while (np < e && fx->n_norm_cases < 24u) {
+            const char *os = strchr(np, '{');
+            const char *arr_end = strchr(np, ']');
+            if (!os || os >= e || (arr_end && arr_end < os)) break;
+            int depth = 0;
+            bool in_str = false;
+            const char *q = os;
+            while (q < e) {
+                if (*q == '"' && (q == os || q[-1] != '\\')) in_str = !in_str;
+                if (!in_str) {
+                    if (*q == '{') depth++;
+                    else if (*q == '}') {
+                        depth--;
+                        if (depth == 0) break;
+                    }
+                }
+                q++;
+            }
+            if (q >= e || depth != 0) break;
+            norm_parity_case_t *nc_item = &fx->norm_cases[fx->n_norm_cases];
+            if (json_parse_str(os, q + 1, "name", nc_item->name, sizeof(nc_item->name)) &&
+                json_parse_str(os, q + 1, "lang", nc_item->lang, sizeof(nc_item->lang)) &&
+                json_parse_str(os, q + 1, "input", nc_item->input, sizeof(nc_item->input)) &&
+                json_parse_str(os, q + 1, "expected", nc_item->expected, sizeof(nc_item->expected))) {
+                fx->n_norm_cases++;
+            }
+            np = q + 1;
+        }
     }
 
     const char *cases = json_find_key_in(s, e, "cases");
@@ -593,6 +636,21 @@ static bool test_normalizer_and_encoder(const char *f32_pack, const parity_fixtu
     ST3_CHECK(q4_tts_supertonic3_normalize_text("Hello", "xx", norm, sizeof(norm)) == Q4_AUD_ERR_UNSUP,
               "unsupported lang should return Q4_AUD_ERR_UNSUP");
 
+    /* Full 31-language NFKD + CCC + multi-space punct exact byte-for-byte Python parity */
+    ST3_CHECK(fx->n_norm_cases >= 13u, "missing norm_cases in parity fixture (%zu)", fx->n_norm_cases);
+    for (size_t ni = 0u; ni < fx->n_norm_cases; ni++) {
+        const norm_parity_case_t *nc = &fx->norm_cases[ni];
+        char got[512];
+        int nrc = q4_tts_supertonic3_normalize_text(nc->input, nc->lang, got, sizeof(got));
+        if (nrc != Q4_AUD_OK || strcmp(got, nc->expected) != 0) {
+            q4_tts_supertonic3_close(ctx);
+            ST3_CHECK(false, "norm parity %s (%s) mismatch: rc=%d got='%s' exp='%s'",
+                      nc->name, nc->lang, nrc, got, nc->expected);
+        }
+    }
+    fprintf(stdout, "  [INFO] 31-lang NFKD+CCC normalizer parity: %zu/%zu exact UTF-8 matches\n",
+            fx->n_norm_cases, fx->n_norm_cases);
+
     /* Exact token-for-token char-id parity against Python fixture (EN + AR) */
     for (size_t ci = 0u; ci < fx->n_cases; ci++) {
         const parity_case_t *c = &fx->cases[ci];
@@ -710,6 +768,40 @@ static bool test_exact_python_c11_parity(const char *f32_pack,
             q4_tts_supertonic3_close(ctx_f32_4t);
             q4_tts_supertonic3_close(ctx_q8);
             ST3_CHECK(false, "%s: parity threshold failed", c->name);
+        }
+    }
+
+    /* Subnormal activation stability guard (1e-38f z0 -> finite, zero +INF/NaN in Q8 quantizer) */
+    {
+        float *z_sub = (float *)calloc(lat_elems, sizeof(float));
+        if (!z_sub) {
+            free(lat_1t); free(lat_4t); free(lat_q8);
+            q4_tts_supertonic3_close(ctx_f32_1t);
+            q4_tts_supertonic3_close(ctx_f32_4t);
+            q4_tts_supertonic3_close(ctx_q8);
+            ST3_CHECK(false, "OOM");
+        }
+        for (size_t i = 0u; i < lat_elems; i++) z_sub[i] = ((i & 1u) ? 1.0f : -1.0f) * 1e-38f;
+        float dur_sub = 0.0f;
+        float *pcm_sub = NULL;
+        size_t n_sub = 0u;
+        int rc_sub = q4_tts_supertonic3_forward_parity(
+            ctx_q8, fx->cases[0].text_ids, fx->cases[0].n_text_ids, "M1", fx->speed, fx->steps,
+            z_sub, fx->T_lat, &dur_sub, NULL, &pcm_sub, &n_sub);
+        free(z_sub);
+        bool sub_ok = (rc_sub == Q4_AUD_OK) && isfinite(dur_sub) && (n_sub == fx->cases[0].n_pcm);
+        if (sub_ok) {
+            for (size_t i = 0u; i < n_sub; i++) {
+                if (!isfinite(pcm_sub[i])) { sub_ok = false; break; }
+            }
+        }
+        free(pcm_sub);
+        if (!sub_ok) {
+            free(lat_1t); free(lat_4t); free(lat_q8);
+            q4_tts_supertonic3_close(ctx_f32_1t);
+            q4_tts_supertonic3_close(ctx_f32_4t);
+            q4_tts_supertonic3_close(ctx_q8);
+            ST3_CHECK(false, "subnormal Q8 activation guard failed (rc=%d)", rc_sub);
         }
     }
 
@@ -897,6 +989,72 @@ static bool test_e2e_synthesis_and_wav(const char *q8_pack, const char *tmp_dir)
     p.target_sample_rate = 999999u;
     ST3_CHECK(q4_tts_supertonic3_synthesize_pcm16(ctx, "Hi", &p, &pcm16k, &n16k, &sr16k, NULL) == Q4_AUD_ERR_ARG,
               "OOB target_sr should return ARG");
+    p.target_sample_rate = 0u;
+    p.silence_sec = (float)NAN;
+    ST3_CHECK(q4_tts_supertonic3_synthesize_pcm16(ctx, "Hi", &p, &pcm16k, &n16k, &sr16k, NULL) == Q4_AUD_ERR_ARG,
+              "NaN silence_sec should return ARG");
+    p.silence_sec = 25.0f;
+    ST3_CHECK(q4_tts_supertonic3_synthesize_pcm16(ctx, "Hi", &p, &pcm16k, &n16k, &sr16k, NULL) == Q4_AUD_ERR_ARG,
+              "OOB silence_sec should return ARG");
+
+    /* Long-text chunking (max_len=300 EN & max_len=120 JA) + silence_sec zero-sample pauses */
+    {
+        const char *long_en =
+            "First sentence of a long multi-chunk utterance testing Supertonic-3 chunking behavior. "
+            "Second sentence keeps adding enough text so the first chunk stays near three hundred characters cleanly. "
+            "Third sentence pushes the combined input well past the three hundred character limit cleanly. "
+            "Fourth sentence lives strictly inside the second synthesized chunk with an inserted silence pause.";
+        p.voice = "M1";
+        p.lang = "en";
+        p.steps = 2u;
+        p.seed = 12345ULL;
+        p.target_sample_rate = 0u;
+        p.silence_sec = 0.0f;
+        float *f_s0 = NULL, *f_s25 = NULL;
+        size_t n_s0 = 0u, n_s25 = 0u;
+        uint32_t sr_s0 = 0u, sr_s25 = 0u;
+        int rc0 = q4_tts_supertonic3_synthesize_f32(ctx, long_en, &p, &f_s0, &n_s0, &sr_s0, NULL);
+        p.silence_sec = 0.25f;
+        int rc25 = q4_tts_supertonic3_synthesize_f32(ctx, long_en, &p, &f_s25, &n_s25, &sr_s25, NULL);
+        const size_t exp_gap = 11025u; /* 0.25s * 44100 Hz */
+        bool chunk_ok = (rc0 == Q4_AUD_OK && rc25 == Q4_AUD_OK &&
+                         sr_s0 == 44100u && sr_s25 == 44100u &&
+                         n_s25 == n_s0 + exp_gap);
+        free(f_s0);
+        free(f_s25);
+        if (!chunk_ok) {
+            q4_tts_supertonic3_close(ctx);
+            ST3_CHECK(false, "EN long-text chunking silence delta failed (rc=%d,%d n=%zu vs %zu)",
+                      rc0, rc25, n_s0, n_s25);
+        }
+
+        /* Japanese chunking at max_len = 120 codepoints (>130 kana) */
+        char long_ja[600];
+        size_t jpos = 0u;
+        for (int r = 0; r < 14; r++) {
+            const char *seg = "\xE3\x81\x8C\xE3\x81\x8E\xE3\x81\x90\xE3\x81\x92\xE3\x81\x94"
+                              "\xE3\x83\x91\xE3\x83\x94\xE3\x83\x97\xE3\x83\x9A\xE3\x83\x9D"; /* 10 kana */
+            size_t sl = strlen(seg);
+            memcpy(long_ja + jpos, seg, sl);
+            jpos += sl;
+        }
+        long_ja[jpos] = '\0';
+        p.lang = "ja";
+        p.silence_sec = 0.0f;
+        float *j_s0 = NULL, *j_s10 = NULL;
+        size_t nj0 = 0u, nj10 = 0u;
+        rc0 = q4_tts_supertonic3_synthesize_f32(ctx, long_ja, &p, &j_s0, &nj0, &sr_s0, NULL);
+        p.silence_sec = 0.10f;
+        rc25 = q4_tts_supertonic3_synthesize_f32(ctx, long_ja, &p, &j_s10, &nj10, &sr_s25, NULL);
+        bool ja_ok = (rc0 == Q4_AUD_OK && rc25 == Q4_AUD_OK && nj10 == nj0 + 4410u);
+        free(j_s0);
+        free(j_s10);
+        if (!ja_ok) {
+            q4_tts_supertonic3_close(ctx);
+            ST3_CHECK(false, "JA max_len=120 chunking silence delta failed (rc=%d,%d n=%zu vs %zu)",
+                      rc0, rc25, nj0, nj10);
+        }
+    }
 
     q4_tts_supertonic3_close(ctx);
     return true;
@@ -1211,11 +1369,34 @@ static bool test_malformed_q4aud_fuzz_rejection(const char *q8_pack, const char 
         all_ok &= run_fuzz_case(fuzz_path, mut, orig_len, Q4_AUD_ERR_FORMAT, "overlapping_tensor_span");
     }
 
+    /* 18. Non-finite FP16 scale (NaN = 0x7E00) inside Q8_0_G32 matrix weight (re-signed!) */
+    memcpy(mut, orig, orig_len);
+    memcpy(&hdr, mut, sizeof(hdr));
+    for (uint32_t ti = 0u; ti < hdr.n_tensors; ti++) {
+        q4_audio_tensor_entry_t tcur;
+        memcpy(&tcur, mut + hdr.tensor_table_off + (size_t)ti * sizeof(tcur), sizeof(tcur));
+        if (tcur.qtype == Q4_AUD_QT_Q8_0_G32 && tcur.n_dims == 2u) {
+            uint16_t nan_h = 0x7E00u;
+            memcpy(mut + tcur.data_off, &nan_h, 2u);
+            resign_q4aud(mut, orig_len);
+            all_ok &= run_fuzz_case(fuzz_path, mut, orig_len, Q4_AUD_ERR_FORMAT, "nan_q8_fp16_scale");
+            break;
+        }
+    }
+
+    /* 19. Header vs meta_json sample_rate mismatch (re-signed!) */
+    memcpy(mut, orig, orig_len);
+    memcpy(&hdr, mut, sizeof(hdr));
+    hdr.sample_rate = 24000u; /* meta_json says 44100 */
+    memcpy(mut, &hdr, sizeof(hdr));
+    resign_q4aud(mut, orig_len);
+    all_ok &= run_fuzz_case(fuzz_path, mut, orig_len, Q4_AUD_ERR_FORMAT, "sr_header_meta_mismatch");
+
     unlink(fuzz_path);
     free(mut);
     free(orig);
 
-    /* 18. Reject non-regular directory path */
+    /* 20. Reject non-regular directory path */
     {
         char err[256] = {0};
         q4_tts_st3_ctx_t *ctx = NULL;
@@ -1225,7 +1406,7 @@ static bool test_malformed_q4aud_fuzz_rejection(const char *q8_pack, const char 
     }
 
     ST3_CHECK(all_ok, "one or more malformed .q4aud fuzz cases failed");
-    fprintf(stdout, "  [INFO] 18/18 malformed .q4aud fuzz mutations rejected fail-closed\n");
+    fprintf(stdout, "  [INFO] 20/20 malformed .q4aud fuzz mutations rejected fail-closed\n");
     return true;
 }
 
