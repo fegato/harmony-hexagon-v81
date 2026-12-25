@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Render bench_scaling/SCALING_REPORT.md directly from bench_scaling/results.json."""
 from __future__ import annotations
 

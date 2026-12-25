@@ -23206,12 +23206,43 @@ static void test_v210_1413_zram_df2_rollback_vk_audit(void) {
         }
     }
 
-    /* 3. Adreno 840 Vulkan SPIR-V 8-bit unpack/pack audit & <4 GFLOP per-submit TDR cap */
+    /* 3. Adreno 840 Vulkan SPIR-V 8-bit unpack/pack audit & <64 GFLOP per-submit TDR cap */
     {
         uint32_t mods_checked = 0u, bad_ops = 99u;
         int spv_rc = q4_tier2_gpu_vk_audit_all_spirv_no_8bit_pack(&mods_checked, &bad_ops);
         CHECK(spv_rc == 0 && mods_checked == 62u && bad_ops == 0u,
               "#1413-3 ALL 62 Vulkan SPIR-V 1.6 modules (15 FITQ + 47 Pass-B) pass zero unpack8/pack32/i8vec4 audit");
+
+        /* Synthetic SPIR-V regression check: GLSL.std.450 54/55/63/64 (8-bit pack/unpack) MUST fail,
+         * while 58/62 (16-bit PackHalf2x16/UnpackHalf2x16) MUST pass! */
+        const uint32_t bad_ext_ops[4]  = { 54u, 55u, 63u, 64u };
+        const uint32_t safe_ext_ops[2] = { 58u, 62u };
+        bool synth_bad_ok  = true;
+        bool synth_safe_ok = true;
+        for (uint32_t bi = 0u; bi < 4u; bi++) {
+            const uint32_t spv[17] = {
+                0x07230203u, 0x00010600u, 0u, 8u, 0u,
+                (6u << 16) | 11u, 1u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u,
+                (6u << 16) | 12u, 2u, 3u, 1u, bad_ext_ops[bi], 4u
+            };
+            uint32_t nb = 0u;
+            if (q4_tier2_gpu_vk_audit_spirv_module_no_8bit_pack(spv, sizeof(spv), &nb) != -4 || nb != 1u) {
+                synth_bad_ok = false;
+            }
+        }
+        for (uint32_t si = 0u; si < 2u; si++) {
+            const uint32_t spv[17] = {
+                0x07230203u, 0x00010600u, 0u, 8u, 0u,
+                (6u << 16) | 11u, 1u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u,
+                (6u << 16) | 12u, 2u, 3u, 1u, safe_ext_ops[si], 4u
+            };
+            uint32_t nb = 99u;
+            if (q4_tier2_gpu_vk_audit_spirv_module_no_8bit_pack(spv, sizeof(spv), &nb) != 0 || nb != 0u) {
+                synth_safe_ok = false;
+            }
+        }
+        CHECK(synth_bad_ok && synth_safe_ok,
+              "R-3 SPIR-V auditor rejects GLSL.std.450 54/55/63/64 (incl. UnpackUnorm4x8=64) & allows FP16 58/62");
 
         const uint32_t max_cols_512  = q4_tier2_gpu_vk_pb_max_submit_cols(512u);
         const double   gflop_512     = q4_tier2_gpu_vk_pb_gflop_for_cols(max_cols_512, 512u);

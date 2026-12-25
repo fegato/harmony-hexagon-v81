@@ -177,7 +177,7 @@ if [[ "${RUN_SANITIZER}" == "1" ]]; then
         fi
         SAN_COMMON="-std=c11 -O1 -g -Wall -Wextra -Werror ${SAN_EXTRA}"
         set +e
-        {
+        (
             # shellcheck disable=SC2086
             "${SAN_CC}" ${SAN_COMMON} -Wno-unused-function -DQ4_CPU_REF -DQ4_NO_ASM \
                 -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp" -I"${ROOT_DIR}/dsp_img" \
@@ -192,13 +192,13 @@ if [[ "${RUN_SANITIZER}" == "1" ]]; then
             "${SAN_CC}" ${SAN_COMMON} -Wno-unused-function -DQ4_CPU_REF -DQ4_NO_ASM \
                 -I"${ROOT_DIR}/src" -I"${ROOT_DIR}/include" \
                 -c "${ROOT_DIR}/src/prefix_cache.c" -o "${SAN_OBJ_DIR}/prefix_cache.o" && \
-            for _ocr_s in q4_ocr_math.c q4_ocr_bidi.c q4_ocr_order.c q4_ocr_img.c q4_ocr_dbnet.c q4_ocr_dsp.c q4_ocr_engine.c q4_ocr_pdf.c; do
+            for _ocr_s in q4_ocr_math.c q4_ocr_bidi.c q4_ocr_order.c q4_ocr_img.c q4_ocr_dbnet.c q4_ocr_dsp.c q4_ocr_charlm.c q4_ocr_engine.c q4_ocr_pdf.c; do
                 # shellcheck disable=SC2086
                 "${SAN_CC}" ${SAN_COMMON} -I"${ROOT_DIR}/src_ocr" -I"${ROOT_DIR}/include" -I"${ROOT_DIR}/dsp_img" \
                     -c "${ROOT_DIR}/src_ocr/${_ocr_s}" -o "${SAN_OBJ_DIR}/${_ocr_s}.o" || exit 1
             done && \
             "${SAN_CC}" -O1 -g ${SAN_EXTRA} "${SAN_OBJ_DIR}"/*.o -pthread -lm -ldl -o "${SAN_BIN}"
-        } > "${TMP_DIR}/san_build.log" 2>&1
+        ) > "${TMP_DIR}/san_build.log" 2>&1
         BRC=$?
         set -e
         if [[ "${BRC}" -ne 0 ]]; then
@@ -444,9 +444,14 @@ CLANG_HIGH_PREFIXES = (
     "core.UndefinedBinaryOperatorResult",
     "core.uninitialized.",
     "core.StackAddressEscape",
+    "core.NonNullParamChecker",
+    "core.CallAndMessage",
     "unix.Malloc",
     "unix.MallocSizeof",
     "unix.MismatchedDeallocator",
+    "unix.Errno",
+    "unix.BlockInCriticalSection",
+    "deadcode.DeadStores",
     "security.insecureAPI.strcpy",
     "security.insecureAPI.gets",
     "security.ArrayBound",

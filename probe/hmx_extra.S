@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // Extra HMX v81 ISA raw probes (INT8, FP8, INT4, legacy :after.hf)
     .text
 

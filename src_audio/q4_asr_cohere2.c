@@ -1118,7 +1118,6 @@ static void coh2_select_prompt_tokens(const coh2_cfg_t *c,
     if (base[0] == '\0' || strcmp(base, "auto") == 0) {
         if (chunk_sec >= 4.0) {
             lang_id = c->unklang_id;
-            resolved_lang = "auto";
         } else {
             lang_id = c->en_id;
             resolved_lang = "en";
@@ -1126,7 +1125,6 @@ static void coh2_select_prompt_tokens(const coh2_cfg_t *c,
     } else if (strncmp(base, "auto:", 5u) == 0) {
         if (chunk_sec >= 4.0) {
             lang_id = c->unklang_id;
-            resolved_lang = "auto";
         } else {
             const char *fb = base + 5;
             if (coh2_lookup_lang(c, fb, &lang_id)) {
@@ -1150,7 +1148,6 @@ static void coh2_select_prompt_tokens(const coh2_cfg_t *c,
             resolved_lang = "en";
         } else {
             lang_id = c->unklang_id;
-            resolved_lang = "auto";
         }
     }
 

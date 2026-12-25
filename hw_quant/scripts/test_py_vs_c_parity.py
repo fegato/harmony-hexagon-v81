@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Cross-language bit-exact parity test: Python `colab_quantize_qwen4_hvx.py` packers
 vs C11 `hw_quant/hvx_quant_ref.h` dequantizers (compiled via gcc -std=c11 -O3)."""
 import ctypes, os, subprocess, sys

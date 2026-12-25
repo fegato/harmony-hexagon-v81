@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // ARMv9 SME (Scalable Matrix Extension) real-silicon probe for Oryon Gen 3 (SM8850)
 // Compiled with: aarch64-linux-android35-clang -O3 -march=armv9-a+sme
 #define _GNU_SOURCE

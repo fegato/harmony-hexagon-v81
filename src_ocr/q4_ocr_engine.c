@@ -202,6 +202,7 @@ struct q4_ocr_engine {
 
     q4_ocr_opts_t           opts;
     q4_ocr_dsp_ctx_t       *dsp;
+    q4_ocr_charlm6_t       *charlm;
     q4_ocr_profile_t        prof;
     q4_ocr_stats_t          stats;
 };
@@ -287,12 +288,20 @@ static void ocr_pack_q8_worker(void *arg, uint32_t idx) {
 void q4_ocr_opts_default(q4_ocr_opts_t *opts) {
     if (!opts) return;
     memset(opts, 0, sizeof(*opts));
-    opts->num_threads       = 4;
-    opts->dsp_mode          = Q4_OCR_DSP_AUTO;
-    opts->dsp_min_lines     = Q4_OCR_DSP_DEFAULT_MIN_LINES;
-    opts->dsp_use_fp16_attn = false;
-    opts->dsp_lib_dir       = NULL;
-    opts->normalize_uthmani = false;
+    opts->num_threads          = 4;
+    opts->dsp_mode             = Q4_OCR_DSP_AUTO;
+    opts->dsp_min_lines        = Q4_OCR_DSP_DEFAULT_MIN_LINES;
+    opts->dsp_use_fp16_attn    = false;
+    opts->dsp_lib_dir          = NULL;
+    opts->normalize_uthmani    = false;
+    opts->enable_charlm        = false;
+    opts->charlm_path          = NULL;
+    opts->charlm_alpha         = Q4_OCR_CHARLM6_DEFAULT_ALPHA;
+    opts->charlm_beta          = Q4_OCR_CHARLM6_DEFAULT_BETA;
+    opts->charlm_beam_width    = Q4_OCR_CHARLM6_DEFAULT_BEAM;
+    opts->charlm_top_k         = Q4_OCR_CHARLM6_DEFAULT_TOPK;
+    opts->charlm_conf_mean_thr = Q4_OCR_CHARLM6_DEFAULT_MEAN_THR;
+    opts->charlm_conf_min_thr  = Q4_OCR_CHARLM6_DEFAULT_MIN_THR;
 }
 
 void q4_ocr_get_last_profile(const q4_ocr_engine_t *eng, q4_ocr_profile_t *out_prof) {
@@ -316,6 +325,19 @@ bool q4_ocr_get_uthmani_normalize(const q4_ocr_engine_t *eng) {
     return eng ? eng->opts.normalize_uthmani : false;
 }
 
+bool q4_ocr_has_charlm6(const q4_ocr_engine_t *eng) {
+    return (eng && eng->charlm != NULL);
+}
+
+void q4_ocr_set_charlm_enabled(q4_ocr_engine_t *eng, bool enable) {
+    if (!eng) return;
+    eng->opts.enable_charlm = enable;
+}
+
+bool q4_ocr_get_charlm_enabled(const q4_ocr_engine_t *eng) {
+    return eng ? eng->opts.enable_charlm : false;
+}
+
 void q4_ocr_dsp_set_mock_runner(q4_ocr_engine_t *eng,
                                 q4_ocr_dsp_mock_fn fn,
                                 void *ctx,
@@ -331,6 +353,11 @@ int q4_ocr_init(const char *q4ocr_path, int32_t num_threads, q4_ocr_engine_t **o
     return q4_ocr_init_ex(q4ocr_path, &opts, out_eng);
 }
 
+static bool ocr_ranges_disjoint(uint64_t a0, uint64_t alen, uint64_t b0, uint64_t blen) {
+    if (alen == 0ULL || blen == 0ULL) return true;
+    return (a0 + alen <= b0) || (b0 + blen <= a0);
+}
+
 int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_engine_t **out_eng) {
     if (out_eng) *out_eng = NULL;
     if (!q4ocr_path || !q4ocr_path[0] || !out_eng) return Q4_OCR_ERR_ARG;
@@ -339,10 +366,23 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
     if (opts_in) {
         opts = *opts_in;
         if (opts.dsp_min_lines == 0u) opts.dsp_min_lines = Q4_OCR_DSP_DEFAULT_MIN_LINES;
+        if (opts.charlm_beam_width == 0u) opts.charlm_beam_width = Q4_OCR_CHARLM6_DEFAULT_BEAM;
+        if (opts.charlm_beam_width > Q4_OCR_CHARLM6_MAX_BEAM) {
+            opts.charlm_beam_width = Q4_OCR_CHARLM6_MAX_BEAM;
+        }
+        if (opts.charlm_top_k == 0u) opts.charlm_top_k = Q4_OCR_CHARLM6_DEFAULT_TOPK;
+        if (opts.charlm_top_k > Q4_OCR_CHARLM6_MAX_TOPK) {
+            opts.charlm_top_k = Q4_OCR_CHARLM6_MAX_TOPK;
+        }
+        if (!isfinite(opts.charlm_alpha) || !isfinite(opts.charlm_beta) ||
+            !isfinite(opts.charlm_conf_mean_thr) || !isfinite(opts.charlm_conf_min_thr)) {
+            return Q4_OCR_ERR_ARG;
+        }
     } else {
         q4_ocr_opts_default(&opts);
     }
-    const int32_t num_threads = opts.num_threads;
+    const char   *ext_charlm_path = opts.charlm_path;
+    const int32_t num_threads     = opts.num_threads;
 
     int fd = open(q4ocr_path, O_RDONLY);
     if (fd < 0) return Q4_OCR_ERR_IO;
@@ -398,6 +438,7 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
     eng->hdr              = hdr;
     eng->opts             = opts;
     eng->opts.dsp_lib_dir = NULL;
+    eng->opts.charlm_path = NULL;
     eng->backend          = q4_ocr_detect_cpu_backend();
     eng->prof.init_sha_ms = sha_ms;
     eng->prof.read_backend = q4_ocr_backend_name(eng->backend);
@@ -630,12 +671,57 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
         }
     }
 
+    /* Optional Phase-2 CharLM6 binary trailer (embedded in Q4OCR001 via Q4OCR_FLAG_HAS_CHARLM6,
+     * and/or standalone file via opts.charlm_path). Strictly fail-closed on malformed trailers;
+     * inactive during decoding unless opts.enable_charlm == true! */
+    if ((hdr.flags & Q4OCR_FLAG_HAS_CHARLM6) != 0u) {
+        const uint64_t t_dir_b = (uint64_t)hdr.tensor_count * (uint64_t)sizeof(q4ocr_tensor_desc_t);
+        const uint64_t d_ops_b = (uint64_t)hdr.db_op_count * (uint64_t)sizeof(q4ocr_db_op_t);
+        if (hdr.charlm6_offset < (uint64_t)sizeof(q4ocr_header_t) ||
+            (hdr.charlm6_offset & 63ULL) != 0ULL ||
+            hdr.charlm6_bytes == 0ULL ||
+            hdr.charlm6_offset > body_end ||
+            hdr.charlm6_bytes > body_end - hdr.charlm6_offset ||
+            !ocr_ranges_disjoint(hdr.charlm6_offset, hdr.charlm6_bytes, hdr.alphabet_offset, hdr.alphabet_bytes) ||
+            !ocr_ranges_disjoint(hdr.charlm6_offset, hdr.charlm6_bytes, hdr.tensors_offset, t_dir_b) ||
+            !ocr_ranges_disjoint(hdr.charlm6_offset, hdr.charlm6_bytes, hdr.db_ops_offset, d_ops_b) ||
+            (hdr.payload_offset <= body_end && hdr.payload_bytes <= body_end - hdr.payload_offset &&
+             !ocr_ranges_disjoint(hdr.charlm6_offset, hdr.charlm6_bytes, hdr.payload_offset, hdr.payload_bytes))) {
+            q4_ocr_destroy(eng);
+            return Q4_OCR_ERR_FORMAT;
+        }
+        const int lrc = q4_ocr_charlm6_parse_mem(base + (size_t)hdr.charlm6_offset,
+                                                 (size_t)hdr.charlm6_bytes,
+                                                 hdr.n_classes,
+                                                 &eng->charlm);
+        if (lrc != Q4_OCR_OK) {
+            q4_ocr_destroy(eng);
+            return lrc;
+        }
+    }
+    if (ext_charlm_path && ext_charlm_path[0] != '\0') {
+        q4_ocr_charlm6_t *ext_lm = NULL;
+        const int lrc = q4_ocr_charlm6_load_file(ext_charlm_path, hdr.n_classes, &ext_lm);
+        if (lrc != Q4_OCR_OK || !ext_lm) {
+            q4_ocr_charlm6_free(ext_lm);
+            q4_ocr_destroy(eng);
+            return (lrc != Q4_OCR_OK) ? lrc : Q4_OCR_ERR_FORMAT;
+        }
+        q4_ocr_charlm6_free(eng->charlm);
+        eng->charlm = ext_lm;
+    }
+    if (eng->charlm) {
+        q4_ocr_charlm6_set_neutral_digits_from_alphabet(
+            eng->charlm, (const char *const *)eng->alphabet, eng->n_alphabet);
+    }
+
     *out_eng = eng;
     return Q4_OCR_OK;
 }
 
 void q4_ocr_destroy(q4_ocr_engine_t *eng) {
     if (!eng) return;
+    q4_ocr_charlm6_free(eng->charlm);
     q4_ocr_dsp_destroy(eng->dsp);
     q4_ocr_tpool_destroy(eng->pool);
     if (eng->alphabet) {
@@ -1419,9 +1505,74 @@ static int ctc_decode_one(const q4_ocr_engine_t *eng,
     }
     vis[vpos] = '\0';
 
+    double csum = 0.0;
+    float  min_conf = 1.0f;
+    for (uint32_t i = 0u; i < n_conf; i++) {
+        csum += (double)confs[i];
+        if (confs[i] < min_conf) min_conf = confs[i];
+    }
+    float final_conf = (n_conf > 0u) ? (float)(csum / (double)n_conf) : 0.0f;
+    free(confs);
+
+    /* Opt-in Phase-2 CharLM6 CTC prefix beam search shallow fusion (STRICTLY default OFF!).
+     * When eng->opts.enable_charlm == false (default), the greedy path above is 100% bit-identical. */
+    if (eng->opts.enable_charlm && eng->charlm &&
+        valid_len > 0u && valid_len <= Q4_OCR_CHARLM6_MAX_SEQ_LEN) {
+        const bool gate_active = (eng->opts.charlm_conf_mean_thr > 0.0f &&
+                                  eng->opts.charlm_conf_mean_thr < 1.0f);
+        const bool need_beam   = !gate_active ||
+                                 (n_conf == 0u) ||
+                                 (final_conf < eng->opts.charlm_conf_mean_thr) ||
+                                 (min_conf   < eng->opts.charlm_conf_min_thr);
+        if (need_beam) {
+            uint16_t *beam_ids = (uint16_t *)malloc((size_t)valid_len * sizeof(uint16_t));
+            if (!beam_ids) {
+                free(vis);
+                return Q4_OCR_ERR_OOM;
+            }
+            q4_ocr_beam_params_t bp;
+            bp.alpha      = eng->opts.charlm_alpha;
+            bp.beta       = eng->opts.charlm_beta;
+            bp.beam_width = eng->opts.charlm_beam_width;
+            bp.top_k      = eng->opts.charlm_top_k;
+
+            uint32_t beam_len  = 0u;
+            float    beam_conf = 0.0f;
+            if (q4_ocr_ctc_beam_search_charlm6(logits, valid_len, C, eng->charlm, &bp,
+                                               beam_ids, valid_len, &beam_len, &beam_conf,
+                                               NULL) == Q4_OCR_OK &&
+                beam_len <= valid_len) {
+                size_t bpos = 0u;
+                bool   oom  = false;
+                for (uint32_t i = 0u; i < beam_len; i++) {
+                    const uint32_t cid = (uint32_t)beam_ids[i];
+                    const char *tok = (cid > 0u && cid - 1u < eng->n_alphabet)
+                                    ? eng->alphabet[cid - 1u] : "";
+                    const size_t tlen = strlen(tok);
+                    if (bpos + tlen + 1u > vis_cap) {
+                        vis_cap = (vis_cap + tlen + 64u) * 2u;
+                        char *nv = (char *)realloc(vis, vis_cap);
+                        if (!nv) { oom = true; break; }
+                        vis = nv;
+                    }
+                    memcpy(vis + bpos, tok, tlen);
+                    bpos += tlen;
+                }
+                if (oom) {
+                    free(beam_ids);
+                    free(vis);
+                    return Q4_OCR_ERR_OOM;
+                }
+                vis[bpos]  = '\0';
+                final_conf = beam_conf;
+            }
+            free(beam_ids);
+        }
+    }
+
     char *vis_trim = trim_ascii_ws_dup(vis);
     free(vis);
-    if (!vis_trim) { free(confs); return Q4_OCR_ERR_OOM; }
+    if (!vis_trim) return Q4_OCR_ERR_OOM;
 
     char *log_raw  = q4_ocr_bidi_logical_from_visual(vis_trim);
     char *log_trim = trim_ascii_ws_dup(log_raw ? log_raw : vis_trim);
@@ -1435,13 +1586,9 @@ static int ctc_decode_one(const q4_ocr_engine_t *eng,
         }
     }
 
-    double csum = 0.0;
-    for (uint32_t i = 0u; i < n_conf; i++) csum += (double)confs[i];
-    free(confs);
-
     *out_visual  = vis_trim;
     *out_logical = log_trim ? log_trim : trim_ascii_ws_dup("");
-    *out_conf    = (n_conf > 0u) ? (float)(csum / (double)n_conf) : 0.0f;
+    *out_conf    = final_conf;
     return Q4_OCR_OK;
 }
 

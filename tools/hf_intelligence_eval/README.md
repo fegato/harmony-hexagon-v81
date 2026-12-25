@@ -15,17 +15,38 @@ Each track explicitly distinguishes between end-to-end compiled C11 inference an
 | **Vision 27L ViT** (`eval_vision_q4v.py`) | `.q4v` | **Python NumPy dequantized weights** (`tools/pack_vision.py`, default `merger_act=erf` matching C11 `dsp/vision_vit.c`) | Validates `.q4v` container weight parity; does not invoke C11 `dsp/vision_vit.c` |
 | **Tier-0 Reflex 0.8B** (`eval_reflex_lm_eval.py`) | `.q4rf` | **Python dequantized weights** (`pack_qwen35_q4rf.dequantize_q4rf_tensor`) injected into FP32 PyTorch `AutoModelForCausalLM` | Validates `.q4rf` weight + pruned-vocab parity; does not invoke C11 `src_reflex/q4_reflex_engine.c` |
 
-## 1. Compile the Exact Host C11 Dequantization Bridge
+## 1. Compile the Exact Host C11 Dequantization Bridge (FITQ 1.0 + FITQ 2.0)
 
 Run from the repository root (`midhatn/harmony-hexagon-v81`):
 
 ```bash
-gcc -O3 -march=native -fopenmp -shared -fPIC -Wall -Wextra \
+gcc -std=c11 -O2 -fopenmp -shared -fPIC -Wall -Wextra -Werror \
   -Iinclude -Idsp -Ihw_quant/v4 -Ihw_quant/engram \
   tools/hf_intelligence_eval/q4_dequant_bridge.c \
   dsp/q4_dequant_ref.c \
   dsp/q4_iq_tables.c \
   -lm -o tools/hf_intelligence_eval/libq4_dequant.so
+```
+
+`q4_dequant_bridge.c` supports both shipped FITQ 1.0 (`FTQ1`: `t2..t4`, FP16 `s_row`) and
+all 15 unified FITQ 2.0 codes (`fq0p5..fq6`, `FTQ2` / `input_major` safetensors, FP32 `s_row`,
+FP64 Hadamard unrotation, `packedrow`, `plain8`, and normative block-128 dynamic `A8`
+ties-to-even + `1e-8` floor quantization).
+
+### Verify FITQ 2.0 Bridge 0-ULP Parity & Unit Tests
+
+```bash
+# C11 standalone unit test (0-ULP across all 15 codes, 4 short rings, A8 ties, FTQ1/FTQ2)
+gcc -std=c11 -O2 -Wall -Wextra -Werror \
+  -Iinclude -Idsp -Ihw_quant/v4 -Ihw_quant/engram \
+  tools/hf_intelligence_eval/test_fitq2_bridge_c11.c \
+  tools/hf_intelligence_eval/q4_dequant_bridge.c \
+  dsp/q4_dequant_ref.c \
+  dsp/q4_iq_tables.c \
+  -lm -o /tmp/test_fitq2_bridge_c11 && /tmp/test_fitq2_bridge_c11
+
+# Python unittest suite (exact check_spec_20.py vectors, Container v2 reader, 3-way charts)
+python3 -B -m unittest tools/hf_intelligence_eval/test_fitq2_eval_bridge.py -v
 ```
 
 ## 2. Core LLM (`Qwen/Qwen4-35B-A3B` vs. `Harmony V6-B .q4rm + .q4e2`)
@@ -82,7 +103,18 @@ OMP_NUM_THREADS=32 python3 tools/hf_intelligence_eval/eval_qwen4_lm_eval.py \
 Download `eval_results/` from [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/tree/main/eval_results) and run:
 
 ```bash
+# 2-way v3.0.0 charts (Original BF16 vs Harmony V6-B)
 python3 tools/hf_intelligence_eval/generate_v300_charts.py \
   --eval-dir ./eval_results \
   --out-dir  ./assets/charts
+
+# 3-way V7 comparison charts (Original BF16 vs Harmony V6-B vs Harmony V7 FITQ 2.0)
+# Strictly reads verified real JSON receipts (refuses TBD/placeholder/NaN/in-sample-warning).
+python3 tools/hf_intelligence_eval/generate_v7_comparison_charts.py \
+  --v300-master ./eval_results/intelligence_benchmark_v300.json \
+  --v7-lm-eval  ./eval_results/qwen4_v7_phase1.json ./eval_results/qwen4_v7_phase2.json \
+  --v6b-kld     ./eval_results/v6b_q4rm_q4e2_kl_gate.json \
+  --v7-kld      ./eval_results/v7_fitq2_kl_gate.json \
+  --out-dir     ./assets/charts \
+  --summary-json ./eval_results/v7_3way_summary.json
 ```

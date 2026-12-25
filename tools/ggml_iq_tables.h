@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Auto-extracted standard GGML IQ quantization grid tables (MIT license, ggml-org/llama.cpp). */
 #pragma once
 #include <stdint.h>

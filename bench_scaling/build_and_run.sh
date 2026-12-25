@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Separate-tree O(n log n) scaling benchmark builder & runner (make-no-mistakes §4.3).
 # Reads Harmony sources read-only; writes ONLY inside bench_scaling/.
 set -euo pipefail

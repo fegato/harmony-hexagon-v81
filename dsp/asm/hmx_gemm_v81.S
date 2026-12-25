@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* hmx_gemm_v81.S - Raw Hexagon v81 Deep-HMX (:deep) matrix-matrix multiply
  * and HVX croton pack/unpack kernels (26.97 TFLOPS chained K=2048 verified on SM8850!).
  *

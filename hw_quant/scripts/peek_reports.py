@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 import json
 
 with open(r"hw_quant\survey\hermitdave_error_db.json", "r", encoding="utf-8") as f:

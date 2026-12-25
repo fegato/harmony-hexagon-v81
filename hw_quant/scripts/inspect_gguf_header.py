@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 import struct, sys, os
 
 GGUF_TYPES = {
