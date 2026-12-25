@@ -763,6 +763,10 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
         q4_ocr_charlm6_free(eng->charlm);
         eng->charlm = ext_lm;
     }
+    if (eng->charlm) {
+        q4_ocr_charlm6_set_neutral_digits_from_alphabet(
+            eng->charlm, (const char *const *)eng->alphabet, eng->n_alphabet);
+    }
 
     *out_eng = eng;
     return Q4_OCR_OK;

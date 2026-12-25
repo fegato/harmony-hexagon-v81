@@ -34,6 +34,7 @@ struct q4_ocr_charlm6 {
     q4_ocr_charlm6_header_t hdr;
     const uint8_t          *keys_raw;  /* byte view into uint64_t[table_cap] */
     const int8_t           *vals_raw;  /* int8_t[table_cap] */
+    uint64_t                neutral_mask[16]; /* 1024-bit bitmap for LM-neutral digit classes */
     int                     owned_fd;
     void                   *owned_map;
     size_t                  owned_map_size;
@@ -213,6 +214,44 @@ bool q4_ocr_charlm6_get_header(const q4_ocr_charlm6_t *lm,
     return true;
 }
 
+static bool charlm6_glyph_is_digit(const char *utf8) {
+    if (!utf8 || !utf8[0]) return false;
+    const uint8_t b0 = (uint8_t)utf8[0];
+    /* ASCII '0'..'9' */
+    if (b0 >= (uint8_t)'0' && b0 <= (uint8_t)'9' && utf8[1] == '\0') return true;
+    /* Arabic-Indic U+0660..U+0669 (UTF-8: D9 A0..A9) */
+    if (b0 == 0xD9u && utf8[1] != '\0' && utf8[2] == '\0') {
+        const uint8_t b1 = (uint8_t)utf8[1];
+        if (b1 >= 0xA0u && b1 <= 0xA9u) return true;
+    }
+    /* Extended Arabic-Indic U+06F0..U+06F9 (UTF-8: DB B0..B9) */
+    if (b0 == 0xDBu && utf8[1] != '\0' && utf8[2] == '\0') {
+        const uint8_t b1 = (uint8_t)utf8[1];
+        if (b1 >= 0xB0u && b1 <= 0xB9u) return true;
+    }
+    return false;
+}
+
+void q4_ocr_charlm6_set_neutral_digits_from_alphabet(q4_ocr_charlm6_t *lm,
+                                                     const char *const *alphabet,
+                                                     uint32_t n_alphabet) {
+    if (!lm) return;
+    memset(lm->neutral_mask, 0, sizeof(lm->neutral_mask));
+    if (!alphabet || n_alphabet == 0u) return;
+    for (uint32_t i = 0u; i < n_alphabet; i++) {
+        const uint32_t cid = i + 1u;
+        if (cid > lm->hdr.vocab_size || cid > Q4_OCR_CHARLM6_MAX_VOCAB) break;
+        if (alphabet[i] && charlm6_glyph_is_digit(alphabet[i])) {
+            lm->neutral_mask[cid >> 6] |= (1ULL << (cid & 63u));
+        }
+    }
+}
+
+bool q4_ocr_charlm6_is_class_neutral(const q4_ocr_charlm6_t *lm, uint16_t class_id) {
+    if (!lm || class_id == 0u || class_id > Q4_OCR_CHARLM6_MAX_VOCAB) return false;
+    return ((lm->neutral_mask[class_id >> 6] >> (class_id & 63u)) & 1ULL) != 0ULL;
+}
+
 static bool charlm6_lookup_key(const q4_ocr_charlm6_t *lm, uint64_t key, int8_t *out_q) {
     if (key == 0ULL) return false;
     const uint32_t mask = lm->hdr.table_cap - 1u;
@@ -240,6 +279,11 @@ float q4_ocr_charlm6_score_next(const q4_ocr_charlm6_t *lm,
     if (next_sym == 0u || next_sym > lm->hdr.vocab_size) {
         return lm->hdr.unk_logp;
     }
+    /* Numeral neutrality: all ASCII/Arabic-Indic digits share uniform -ln(10) so
+     * acoustic CTC logits strictly govern numerals on invoices/tables/dates. */
+    if (q4_ocr_charlm6_is_class_neutral(lm, next_sym)) {
+        return Q4_OCR_CHARLM6_DIGIT_NEUTRAL_LOGP;
+    }
 
     const uint32_t max_ord = lm->hdr.order;
     const bool bos_pad     = (lm->hdr.flags & Q4_OCR_CHARLM6_FLAG_BOS_PAD) != 0u;
@@ -255,7 +299,8 @@ float q4_ocr_charlm6_score_next(const q4_ocr_charlm6_t *lm,
         for (uint32_t i = 0u; i < n_bos; i++) win[i] = 0u;
         for (uint32_t i = 0u; i < use_ctx; i++) {
             const uint16_t s = ctx[ctx_len - use_ctx + i];
-            win[n_bos + i] = (s <= lm->hdr.vocab_size) ? s : 0u;
+            const bool is_dig = q4_ocr_charlm6_is_class_neutral(lm, s);
+            win[n_bos + i] = (!is_dig && s <= lm->hdr.vocab_size) ? s : 0u;
         }
         avail_ctx = need_ctx;
     } else if (ctx && ctx_len > 0u) {
@@ -263,7 +308,8 @@ float q4_ocr_charlm6_score_next(const q4_ocr_charlm6_t *lm,
         const uint32_t use_ctx  = (ctx_len < need_ctx) ? ctx_len : need_ctx;
         for (uint32_t i = 0u; i < use_ctx; i++) {
             const uint16_t s = ctx[ctx_len - use_ctx + i];
-            win[i] = (s <= lm->hdr.vocab_size) ? s : 0u;
+            const bool is_dig = q4_ocr_charlm6_is_class_neutral(lm, s);
+            win[i] = (!is_dig && s <= lm->hdr.vocab_size) ? s : 0u;
         }
         avail_ctx = use_ctx;
     }

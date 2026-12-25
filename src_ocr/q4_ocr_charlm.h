@@ -45,6 +45,7 @@ extern "C" {
 #define Q4_OCR_CHARLM6_DEFAULT_TOPK       8u
 #define Q4_OCR_CHARLM6_DEFAULT_MEAN_THR   0.96f
 #define Q4_OCR_CHARLM6_DEFAULT_MIN_THR    0.78f
+#define Q4_OCR_CHARLM6_DIGIT_NEUTRAL_LOGP (-2.3025851f) /* -ln(10): uniform across 0..9 / ٠..٩ / ۰..۹ */
 
 /* Fixed 128-byte little-endian header (naturally aligned, zero implicit padding).
  * Layout:
@@ -152,6 +153,14 @@ void q4_ocr_charlm6_free(q4_ocr_charlm6_t *lm);
 
 bool q4_ocr_charlm6_get_header(const q4_ocr_charlm6_t *lm,
                                q4_ocr_charlm6_header_t *out_hdr);
+
+/* Mark ASCII (0..9), Arabic-Indic (U+0660..U+0669), and Extended Arabic-Indic
+ * (U+06F0..U+06F9) numeral classes from the model alphabet as LM-neutral so
+ * CharLM6 shallow fusion never swaps numerals on degraded invoice/table scans. */
+void q4_ocr_charlm6_set_neutral_digits_from_alphabet(q4_ocr_charlm6_t *lm,
+                                                     const char *const *alphabet,
+                                                     uint32_t n_alphabet);
+bool q4_ocr_charlm6_is_class_neutral(const q4_ocr_charlm6_t *lm, uint16_t class_id);
 
 /* Score natural log P_LM(next_sym | ctx[0..ctx_len-1]) via longest-order match
  * with stupid backoff. Returns 0.0f if lm == NULL. */

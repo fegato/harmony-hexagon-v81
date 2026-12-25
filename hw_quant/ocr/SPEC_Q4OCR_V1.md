@@ -186,6 +186,7 @@ Strictly additive and opt-in (**default OFF** in runtime/CLI so existing `.q4ocr
 - **Fixed Header (`q4_ocr_charlm6_header_t`, `128 B`):** `magic = "Q4CLM601"`, `version = 1`, `flags` (`Q4_OCR_CHARLM6_FLAG_SHA256` mandatory, optional `Q4_OCR_CHARLM6_FLAG_BOS_PAD`), `total_bytes`, `order` (`1..6`), `vocab_size` (`1..1023`, `== n_classes - 1`), power-of-2 `table_cap` (`16..16M`), `num_entries < table_cap`, bounded `max_probe` (`1..64`), `hash_seed`, `logp_scale`, `log_backoff`, `unk_logp`, `default_alpha`, 64B-aligned `keys_offset` & `vals_offset`, `order_counts[6]`, `reserved[24]`.
 - **Lossless 64-bit Key Packing:** `bits[63:60] = order (1..6; 0 = empty slot)`, `bits[10*i+9 : 10*i] = sym[i]` (`0 = BOS '^'`, `1..vocab_size` = CTC class IDs in visual order).
 - **Quantized `int8_t` Log-Probs:** `log_p = (q == 127) ? 0.0f : -((float)(127 - (int32_t)q) * logp_scale)` (`<= 0.0f` for all 256 `int8_t` values).
+- **Numeral Neutrality:** ASCII (`0..9`), Arabic-Indic (`U+0660..U+0669`), and Extended Arabic-Indic (`U+06F0..U+06F9`) classes are auto-marked LM-neutral (`-ln(10)` uniform, boundary-masked in context) so degraded invoice/table scans never swap numerals.
 - **Integrity:** Mandatory 32-byte `SHA-256(trailer[0 .. total_bytes - 32))` at `[total_bytes - 32 .. total_bytes)` plus strict non-overlap, alignment, finiteness, and bounded-probe validation.
 
 ---

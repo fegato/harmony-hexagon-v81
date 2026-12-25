@@ -3456,6 +3456,69 @@ static void test_r4_charlm6_trailer_and_beam(void) {
         CHECK(q4_ocr_ctc_beam_search_charlm6(lg_nan, 1u, NCLS, lm, &bp_on, out_r, 8u, &l_bad, NULL, NULL) == Q4_OCR_ERR_ARG &&
               l_bad == 0u,
               "R-4 CTC beam rejects NaN logits cleanly without UB");
+
+        /* Numeral neutrality (٠..٩ / ۰..۹ / 0..9): degraded invoice/table numerals must NEVER be swapped
+         * by biased CharLM6 counts, neither directly nor retroactively via right-context! */
+        {
+            const char *dig_alpha[6] = { "٢", "٣", "0", "5", "۵", "ر" };
+            const uint16_t D_AR2 = 1u, D_AR3 = 2u, D_A0 = 3u, D_A5 = 4u, D_EX5 = 5u, L_RA = 6u;
+            const t_charlm_entry_t dig_entries[] = {
+                /* Heavily skewed corpus favoring ٢/0 and (٢, ر) over ٣/5 and (٣, ر) */
+                { 1u, { D_AR2 },       -0.125f },
+                { 1u, { D_AR3 },      -10.0f   },
+                { 1u, { D_A0 },        -0.125f },
+                { 1u, { D_A5 },       -10.0f   },
+                { 2u, { D_AR2, L_RA }, -0.125f },
+                { 2u, { D_AR3, L_RA },-10.0f   },
+                { 1u, { L_RA },        -1.0f   },
+            };
+            size_t dlen = 0u;
+            uint8_t *dblob = build_synth_charlm6_blob(
+                6u, 6u, 32u, Q4_OCR_CHARLM6_FLAG_SHA256,
+                0.0625f, -0.9162907f, -10.0f, 0.5f, dig_entries, 7u, &dlen);
+            q4_ocr_charlm6_t *dlm = NULL;
+            int drc = dblob ? q4_ocr_charlm6_parse_mem(dblob, dlen, 7u, &dlm) : Q4_OCR_ERR_OOM;
+            if (drc == Q4_OCR_OK && dlm) {
+                q4_ocr_charlm6_set_neutral_digits_from_alphabet(dlm, dig_alpha, 6u);
+                const uint16_t c_ar2[1] = { D_AR2 }, c_ar3[1] = { D_AR3 };
+                const float s_ar2 = q4_ocr_charlm6_score_next(dlm, NULL, 0u, D_AR2);
+                const float s_ar3 = q4_ocr_charlm6_score_next(dlm, NULL, 0u, D_AR3);
+                const float s_a0  = q4_ocr_charlm6_score_next(dlm, NULL, 0u, D_A0);
+                const float s_a5  = q4_ocr_charlm6_score_next(dlm, NULL, 0u, D_A5);
+                const float s_ra2 = q4_ocr_charlm6_score_next(dlm, c_ar2, 1u, L_RA);
+                const float s_ra3 = q4_ocr_charlm6_score_next(dlm, c_ar3, 1u, L_RA);
+
+                /* Degraded invoice CTC lattice: acoustic slightly favors ٣ (1.10) over ٢ (1.00), then ر */
+                float inv_lg[3 * 7];
+                for (int i = 0; i < 21; i++) inv_lg[i] = -6.0f;
+                inv_lg[0 * 7 + D_AR3] = 1.10f;
+                inv_lg[0 * 7 + D_AR2] = 1.00f;
+                inv_lg[1 * 7 + L_RA]  = 5.0f;
+                inv_lg[2 * 7 + 0]     = 5.0f;
+                uint16_t inv_ids[8];
+                uint32_t inv_len = 0u;
+                q4_ocr_beam_params_t inv_bp = { 0.5f, 0.0f, 8u, 6u };
+                int brc = q4_ocr_ctc_beam_search_charlm6(
+                    inv_lg, 3u, 7u, dlm, &inv_bp, inv_ids, 8u, &inv_len, NULL, NULL);
+
+                CHECK(q4_ocr_charlm6_is_class_neutral(dlm, D_AR2) &&
+                      q4_ocr_charlm6_is_class_neutral(dlm, D_AR3) &&
+                      q4_ocr_charlm6_is_class_neutral(dlm, D_A0) &&
+                      q4_ocr_charlm6_is_class_neutral(dlm, D_A5) &&
+                      q4_ocr_charlm6_is_class_neutral(dlm, D_EX5) &&
+                      !q4_ocr_charlm6_is_class_neutral(dlm, L_RA) &&
+                      s_ar2 == s_ar3 && s_a0 == s_a5 &&
+                      fabsf(s_ar2 - Q4_OCR_CHARLM6_DIGIT_NEUTRAL_LOGP) < 1e-6f &&
+                      s_ra2 == s_ra3 &&
+                      brc == Q4_OCR_OK && inv_len == 2u &&
+                      inv_ids[0] == D_AR3 && inv_ids[1] == L_RA,
+                      "R-4 ASCII/Arabic-Indic/Extended digit neutrality prevents numeral swapping on degraded scans");
+            } else {
+                CHECK(false, "R-4 digit neutrality synthetic trailer load");
+            }
+            q4_ocr_charlm6_free(dlm);
+            free(dblob);
+        }
     }
 
     /* 4g-4. Corrupted / truncated / overflowing / adversarial trailer fail-closed refusal */
