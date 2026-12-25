@@ -40,6 +40,7 @@
 #include "q4_prewake.h"
 #include "q4_8gb_ace_skip.h"
 #include "q4_spec_turbo.h"
+#include "q4_effort_router.h"
 #if defined(Q4_USE_DSP_HOST_REF)
 #include "q4_dsp_internal.h"
 #endif
@@ -35979,6 +35980,73 @@ static void test_v7_moonshot_spec_turbo(void) {
     q4_spec_turbo_destroy(st);
 }
 
+/* ---- Harmony V8 Adaptive `reasoning_effort` Router (EN + Arabic, Fail-Upward) ---- */
+static void test_v8_effort_router(void) {
+    printf("[test] v8_effort_router: bilingual EN+AR adaptive reasoning_effort + fail-upward + native Qwen4 ABI\n");
+
+    /* 1:1 ABI enum parity between q4_effort_tier_t and q4_think_effort_t */
+    _Static_assert((int)Q4_EFFORT_OFF   == (int)Q4_THINK_OFF,   "Q4_EFFORT_OFF ABI parity");
+    _Static_assert((int)Q4_EFFORT_LOW   == (int)Q4_THINK_LOW,   "Q4_EFFORT_LOW ABI parity");
+    _Static_assert((int)Q4_EFFORT_HIGH  == (int)Q4_THINK_HIGH,  "Q4_EFFORT_HIGH ABI parity");
+    _Static_assert((int)Q4_EFFORT_XHIGH == (int)Q4_THINK_XHIGH, "Q4_EFFORT_XHIGH ABI parity");
+
+    CHECK(strcmp(q4_effort_tier_to_str(Q4_EFFORT_OFF),   q4_think_to_str(Q4_THINK_OFF))   == 0 &&
+          strcmp(q4_effort_tier_to_str(Q4_EFFORT_LOW),   q4_think_to_str(Q4_THINK_LOW))   == 0 &&
+          strcmp(q4_effort_tier_to_str(Q4_EFFORT_HIGH),  q4_think_to_str(Q4_THINK_HIGH))  == 0 &&
+          strcmp(q4_effort_tier_to_str(Q4_EFFORT_XHIGH), q4_think_to_str(Q4_THINK_XHIGH)) == 0 &&
+          !q4_effort_is_valid_native_str("medium"),
+          "v8 effort_router 1:1 string parity with q4_think_to_str & rejects invalid \"medium\"");
+
+    q4_effort_decision_t d;
+    CHECK(q4_effort_route_text("مرحبا", 0u, &d) == Q4_EFFORT_OFF &&
+          d.is_arabic && d.est_think_tokens == 0u && strcmp(d.tier_str, "off") == 0,
+          "v8 effort_router routes Arabic greeting to OFF (0 think tokens)");
+    CHECK(q4_effort_route_text("السلام عليكم", 0u, &d) == Q4_EFFORT_OFF &&
+          (d.cue_flags & Q4_EFFORT_CUE_NEGATION) == 0ULL,
+          "v8 effort_router does not false-trigger negation on Arabic 'السلام'");
+    CHECK(q4_effort_route_text("Draft a polite email declining a meeting", 0u, &d) == Q4_EFFORT_LOW &&
+          strcmp(d.tier_str, "low") == 0,
+          "v8 effort_router routes email drafting to LOW");
+    CHECK(q4_effort_route_text("اكتب بريد إلكتروني رسمي لطلب إجازة", 0u, &d) == Q4_EFFORT_LOW &&
+          d.is_arabic && strcmp(d.tier_str, "low") == 0,
+          "v8 effort_router routes Arabic email drafting to LOW");
+
+    static const char *const kArMustHigh[] = {
+        "أثبت أن مجموع عددين فرديين عدد زوجي",
+        "احسب مساحة المثلث",
+        "حلل أسباب التضخم",
+        "قارن بين لغة سي ولغة رست",
+        "لماذا تطفو السفينة على الماء؟",
+        "اكتب كود بايثون",
+        "عندي خطأ برمجي في الدالة"
+    };
+    bool ar_all_high = true;
+    for (size_t i = 0u; i < sizeof(kArMustHigh) / sizeof(kArMustHigh[0]); i++) {
+        q4_effort_tier_t t = q4_effort_route_text(kArMustHigh[i], 0u, &d);
+        if (t < Q4_EFFORT_HIGH || strcmp(d.tier_str, "medium") == 0) ar_all_high = false;
+    }
+    CHECK(ar_all_high, "v8 effort_router fails upward on all mandatory Arabic reasoning cues");
+
+    CHECK(q4_effort_route_text("فكر بعمق وأثبت بالتناقض أن الأعداد الأولية لا نهائية", 0u, &d) == Q4_EFFORT_XHIGH &&
+          strcmp(d.tier_str, "xhigh") == 0,
+          "v8 effort_router escalates Arabic 'فكر بعمق' + proof to XHIGH");
+    CHECK(q4_effort_route_text("Think deeply and prove Fermat's Little Theorem by induction", 0u, &d) == Q4_EFFORT_XHIGH &&
+          strcmp(d.tier_str, "xhigh") == 0,
+          "v8 effort_router escalates EN 'think deeply' + induction proof to XHIGH");
+    CHECK(q4_effort_route_text("Hello! Can you solve 2x + 3 = 11?", 0u, &d) >= Q4_EFFORT_HIGH &&
+          d.failed_upward,
+          "v8 effort_router fails upward when greeting precedes math equation");
+    CHECK(q4_effort_route_text("List 5 capitals without Paris", 0u, &d) >= Q4_EFFORT_HIGH &&
+          (d.cue_flags & Q4_EFFORT_CUE_NEGATION) != 0ULL,
+          "v8 effort_router fails upward on negation constraint");
+
+    q4_think_effort_t resolved = Q4_THINK_OFF;
+    q4_effort_tier_t routed = q4_effort_route_text("Translate 'Good morning' to Arabic", 0u, &d);
+    CHECK(q4_resolve_thinking_controls(false, false, true, (q4_think_effort_t)routed, Q4_THINK_HIGH, &resolved) == 0 &&
+          resolved == Q4_THINK_OFF,
+          "v8 effort_router output feeds cleanly into q4_resolve_thinking_controls");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -36086,6 +36154,7 @@ int main(void) {
     test_v302_silicon_multimodal_twopass_and_adaptive_k();
     test_v302_vision_vit_hmx_perf();
     test_v7_phase_d_fitq2_host_loader();
+    test_v8_effort_router();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
