@@ -155,6 +155,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/tier2_gpu_cl.c"
     "${SCRIPT_DIR}/tier2_gpu_vk.c"
     "${SCRIPT_DIR}/d05_prefetch.c"
+    "${SCRIPT_DIR}/q4_8gb_stream.c"
     "${SCRIPT_DIR}/expert_cache.c"
     "${SCRIPT_DIR}/kv_spill.c"
     "${SCRIPT_DIR}/q4_kv_streamer.c"

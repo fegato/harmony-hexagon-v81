@@ -31976,6 +31976,749 @@ static void test_v325_1752_dfly2_mb_embd_fetch(void) {
     free(ref_f32);
 }
 
+typedef struct t302_demand_race_ctx {
+    q4_demand_priority_gate_t *gate;
+    _Atomic bool               stop;
+    _Atomic uint64_t           prefetch_attempts;
+    _Atomic uint64_t           prefetch_entered;
+    _Atomic uint64_t           prefetch_yielded;
+    _Atomic uint64_t           demand_cycles;
+    _Atomic uint64_t           demand_blocked_seen;
+} t302_demand_race_ctx_t;
+
+static void *t302_prefetch_worker(void *arg) {
+    t302_demand_race_ctx_t *ctx = (t302_demand_race_ctx_t *)arg;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&ctx->prefetch_attempts, 1ULL, memory_order_relaxed);
+        if (q4_demand_gate_try_prefetch_enter(ctx->gate)) {
+            atomic_fetch_add_explicit(&ctx->prefetch_entered, 1ULL, memory_order_relaxed);
+            for (int k = 0; k < 8; k++) {
+                if (q4_demand_gate_prefetch_should_yield(ctx->gate)) break;
+            }
+            q4_demand_gate_prefetch_exit(ctx->gate);
+        } else {
+            atomic_fetch_add_explicit(&ctx->prefetch_yielded, 1ULL, memory_order_relaxed);
+            (void)q4_demand_gate_wait_if_demand(ctx->gate, 4u);
+        }
+    }
+    return NULL;
+}
+
+static bool t302_write_arabic_q4t(const char *path,
+                                  uint32_t vocab_size,
+                                  const uint32_t *ar_ids,
+                                  uint32_t n_ar,
+                                  const uint32_t *tash_ids,
+                                  uint32_t n_tash,
+                                  const uint32_t *bidi_ids,
+                                  uint32_t n_bidi) {
+    uint32_t *voff = (uint32_t *)calloc((size_t)vocab_size + 1u, sizeof(uint32_t));
+    uint8_t  *vtyp = (uint8_t *)calloc((size_t)vocab_size, 1u);
+    const size_t scap = (size_t)vocab_size * 16u + 4096u;
+    uint8_t  *vstr = (uint8_t *)malloc(scap);
+    if (!voff || !vtyp || !vstr) {
+        free(voff); free(vtyp); free(vstr);
+        return false;
+    }
+
+    uint8_t *kind = (uint8_t *)calloc((size_t)vocab_size, 1u);
+    if (!kind) { free(voff); free(vtyp); free(vstr); return false; }
+    for (uint32_t i = 0u; i < n_ar; i++)   if (ar_ids[i]   < vocab_size) kind[ar_ids[i]]   = 1u;
+    for (uint32_t i = 0u; i < n_tash; i++) if (tash_ids[i] < vocab_size) kind[tash_ids[i]] = 2u;
+    for (uint32_t i = 0u; i < n_bidi; i++) if (bidi_ids[i] < vocab_size) kind[bidi_ids[i]] = 3u;
+
+    static const uint8_t kArUtf8[]   = { 0xD9, 0x85, 0xD8, 0xB1, 0xD8, 0xAD };
+    static const uint8_t kTashUtf8[] = { 0xD8, 0xB9, 0xD9, 0x8E, 0xD8, 0xB1, 0xD9, 0x91 };
+    static const uint8_t kBidiUtf8[] = { 0xE2, 0x80, 0x8C };
+
+    uint32_t spos = 0u;
+    for (uint32_t i = 0u; i < vocab_size; i++) {
+        voff[i] = spos;
+        if (i < 256u) {
+            vstr[spos++] = (uint8_t)i;
+            vtyp[i] = Q4_TOK_TYPE_BYTE;
+        } else if (kind[i] == 1u) {
+            memcpy(vstr + spos, kArUtf8, sizeof(kArUtf8));
+            spos += (uint32_t)sizeof(kArUtf8);
+            vtyp[i] = Q4_TOK_TYPE_NORMAL;
+        } else if (kind[i] == 2u) {
+            memcpy(vstr + spos, kTashUtf8, sizeof(kTashUtf8));
+            spos += (uint32_t)sizeof(kTashUtf8);
+            vtyp[i] = Q4_TOK_TYPE_NORMAL;
+        } else if (kind[i] == 3u) {
+            memcpy(vstr + spos, kBidiUtf8, sizeof(kBidiUtf8));
+            spos += (uint32_t)sizeof(kBidiUtf8);
+            vtyp[i] = Q4_TOK_TYPE_NORMAL;
+        } else if (i >= vocab_size - 4u) {
+            const char *sp = (i == vocab_size - 4u) ? "<|endoftext|>"
+                           : (i == vocab_size - 3u) ? "<|im_start|>"
+                           : (i == vocab_size - 2u) ? "<|im_end|>" : "</think>";
+            const uint32_t sl = (uint32_t)strlen(sp);
+            memcpy(vstr + spos, sp, sl);
+            spos += sl;
+            vtyp[i] = Q4_TOK_TYPE_CONTROL;
+        } else {
+            vstr[spos++] = 'a';
+            vstr[spos++] = 'b';
+            vtyp[i] = Q4_TOK_TYPE_NORMAL;
+        }
+    }
+    voff[vocab_size] = spos;
+
+    q4_tok_header_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic               = Q4_MAGIC_TOK;
+    h.version             = Q4_FORMAT_VERSION;
+    h.header_bytes        = sizeof(q4_tok_header_t);
+    h.flags               = 1u;
+    h.pre_tokenizer_id    = 1u;
+    h.vocab_size          = vocab_size;
+    h.n_merges            = 0u;
+    h.vocab_offsets_off   = 4096u;
+    h.vocab_strings_off   = h.vocab_offsets_off + (uint64_t)(vocab_size + 1u) * sizeof(uint32_t);
+    h.vocab_strings_bytes = spos;
+    h.token_types_off     = h.vocab_strings_off + (uint64_t)spos;
+    h.merges_off          = h.token_types_off + (uint64_t)vocab_size;
+    h.total_file_bytes    = h.merges_off;
+    h.tok_bos             = 0xFFFFFFFFu;
+    h.tok_eot             = vocab_size - 4u;
+    h.tok_pad             = vocab_size - 4u;
+    h.tok_im_start        = vocab_size - 3u;
+    h.tok_im_end          = vocab_size - 2u;
+    h.tok_eos             = vocab_size - 2u;
+    h.tok_think_start     = 0xFFFFFFFFu;
+    h.tok_think_end       = vocab_size - 1u;
+
+    FILE *f = fopen(path, "wb");
+    bool ok = (f != NULL &&
+               fwrite(&h, sizeof(h), 1u, f) == 1u &&
+               fwrite(voff, sizeof(uint32_t), (size_t)vocab_size + 1u, f) == (size_t)vocab_size + 1u &&
+               fwrite(vstr, 1u, (size_t)spos, f) == (size_t)spos &&
+               fwrite(vtyp, 1u, (size_t)vocab_size, f) == (size_t)vocab_size);
+    if (f) fclose(f);
+    free(kind); free(voff); free(vtyp); free(vstr);
+    return ok;
+}
+
+static bool t302_write_q4vp_from_arrays(const char *path,
+                                        uint32_t vocab_size,
+                                        uint32_t v_eff,
+                                        uint32_t m_static,
+                                        uint32_t p3_max,
+                                        uint32_t p1_ctrl,
+                                        uint32_t p1_byte,
+                                        uint32_t p1_ar,
+                                        const uint32_t *n2o,
+                                        const uint32_t *o2n) {
+    const size_t arr_b = (size_t)vocab_size * sizeof(uint32_t);
+    uint8_t *payload = (uint8_t *)malloc(arr_b * 2u);
+    if (!payload) return false;
+    memcpy(payload, n2o, arr_b);
+    memcpy(payload + arr_b, o2n, arr_b);
+
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < arr_b * 2u; i++) {
+        crc ^= (uint32_t)payload[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1u) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+        }
+    }
+    crc = ~crc;
+
+    struct {
+        uint32_t magic, ver, hdr_b, v_full, v_eff, m_static, p3_max;
+        uint32_t p1_ctrl, p1_byte, p1_ar, p1_cua, crc;
+        uint8_t  res[16];
+    } h;
+    memset(&h, 0, sizeof(h));
+    h.magic    = Q4_MAGIC_FRSPEC_VP;
+    h.ver      = Q4_FRSPEC_VP_VER;
+    h.hdr_b    = 64u;
+    h.v_full   = vocab_size;
+    h.v_eff    = v_eff;
+    h.m_static = m_static;
+    h.p3_max   = p3_max;
+    h.p1_ctrl  = p1_ctrl;
+    h.p1_byte  = p1_byte;
+    h.p1_ar    = p1_ar;
+    h.p1_cua   = 0u;
+    h.crc      = crc;
+
+    FILE *f = fopen(path, "wb");
+    bool ok = (f != NULL &&
+               fwrite(&h, sizeof(h), 1u, f) == 1u &&
+               fwrite(payload, 1u, arr_b * 2u, f) == arr_b * 2u);
+    if (f) fclose(f);
+    free(payload);
+    return ok;
+}
+
+static void test_v302_8gb_ufs_stream_adaptive_k(void) {
+    printf("[test] v3.0.2 8 GB UFS Streaming, Adaptive-K {8,4,2,1}, preadv Merger, Non-Spinning Demand Gate, 48 KiB L0 LUT & Arabic 64K Hot lm_head\n");
+
+    /* ---- 1. AL-Gated Adaptive K in {8, 4, 2, 1} Hysteresis & 16 GB Full-Resident Lock ---- */
+    {
+        q4_8gb_adapt_k_cfg_t cfg16;
+        q4_8gb_adapt_k_cfg_default(&cfg16);
+        cfg16.ram_budget_mb = 0u;
+        cfg16.mem_total_mb  = 15360.0;
+        cfg16.full_resident = true;
+        q4_8gb_adapt_k_t c16;
+        q4_8gb_adapt_k_init(&c16, &cfg16);
+        CHECK(!c16.ufs_spill_active && q4_8gb_adapt_k_choose_k(&c16) == 8u,
+              "8GB-AdaptK: 16 GB full-resident starts inactive at K=8");
+        const double low_als[4] = { 1.8, 2.23, 3.1, 1.2 };
+        bool stayed_k8 = true;
+        for (int i = 0; i < 12; i++) {
+            uint32_t k = q4_8gb_adapt_k_observe_al(&c16, low_als[i & 3], 45.0);
+            if (k != 8u || q4_8gb_adapt_k_cap_draft_n(&c16, 45.0, 7u) != 7u) stayed_k8 = false;
+        }
+        CHECK(stayed_k8 && c16.step_downs == 0ULL,
+              "8GB-AdaptK: 16 GB full-resident preserves 100% unchanged flagship K=8");
+
+        const double amp_hi_al = q4_8gb_ufs_amp_ratio(8u, 6.4, 0.25);
+        const double amp_ar_k8 = q4_8gb_ufs_amp_ratio(8u, 2.23, 0.25);
+        const double amp_ar_k2 = q4_8gb_ufs_amp_ratio(2u, 2.23, 0.25);
+        CHECK(amp_hi_al < 1.0 && amp_ar_k8 > 2.0 && amp_ar_k2 < 1.0,
+              "8GB-AdaptK: UFS amplification law (K=8 AL=6.4 <1.0x win; K=8 AL=2.23 >2.0x cliff; K=2 AL=2.23 <1.0x win)");
+
+        q4_8gb_adapt_k_cfg_t cfg8;
+        q4_8gb_adapt_k_cfg_default(&cfg8);
+        cfg8.ram_budget_mb    = 2800u;
+        cfg8.mem_total_mb     = 7600.0;
+        cfg8.has_expert_spill = true;
+        cfg8.hyst_streak      = 2u;
+        cfg8.reprobe_period   = 4u;
+        q4_8gb_adapt_k_t c8;
+        q4_8gb_adapt_k_init(&c8, &cfg8);
+        CHECK(c8.ufs_spill_active && q4_8gb_adapt_k_choose_k(&c8) == 8u,
+              "8GB-AdaptK: 8 GB budget activates UFS-spill mode starting at K=8");
+
+        uint32_t k_hi = 0u;
+        for (int i = 0; i < 6; i++) k_hi = q4_8gb_adapt_k_observe_al(&c8, 6.4, 45.0);
+        CHECK(k_hi == 8u && q4_8gb_adapt_k_cap_draft_n(&c8, 45.0, 7u) == 7u,
+              "8GB-AdaptK: AL=6.4 under UFS spill stays K=8 (4-6x UFS bandwidth amortization)");
+
+        uint32_t k_dip1 = q4_8gb_adapt_k_observe_al(&c8, 3.1, 45.0);
+        CHECK(k_dip1 == 8u, "8GB-AdaptK: single AL=3.1 dip respects hysteresis without premature drop");
+
+        uint32_t k_mid = 0u;
+        for (int i = 0; i < 10; i++) k_mid = q4_8gb_adapt_k_observe_al(&c8, 3.1, 45.0);
+        CHECK(k_mid == 4u && q4_8gb_adapt_k_cap_draft_n(&c8, 45.0, 7u) == 3u,
+              "8GB-AdaptK: sustained AL=3.1 converges cleanly to K=4 (draft_n=3)");
+
+        uint32_t k_ar = 0u;
+        for (int i = 0; i < 10; i++) k_ar = q4_8gb_adapt_k_observe_al(&c8, 2.23, 45.0);
+        CHECK(k_ar == 2u && q4_8gb_adapt_k_cap_draft_n(&c8, 45.0, 7u) == 1u,
+              "8GB-AdaptK: untuned Arabic AL=2.23 drops cleanly to K=2 (avoids K=8 2.3x UFS cliff)");
+
+        uint32_t k_lo = 0u;
+        for (int i = 0; i < 10; i++) k_lo = q4_8gb_adapt_k_observe_al(&c8, 1.8, 45.0);
+        CHECK(k_lo == 1u && q4_8gb_adapt_k_cap_draft_n(&c8, 45.0, 7u) == 0u,
+              "8GB-AdaptK: AL=1.8 drops cleanly to K=1 (draft_n=0 pure AR decode)");
+
+        for (int i = 0; i < 4; i++) q4_8gb_adapt_k_observe_ar_step(&c8, 45.0);
+        CHECK(q4_8gb_adapt_k_choose_k(&c8) == 2u && c8.reprobes == 1ULL,
+              "8GB-AdaptK: periodic K=2 re-probe fires after reprobe_period AR steps");
+
+        uint32_t k_rec = q4_8gb_adapt_k_choose_k(&c8);
+        for (int i = 0; i < 20; i++) {
+            uint32_t dn = (k_rec > 1u) ? (k_rec - 1u) : 1u;
+            k_rec = q4_8gb_adapt_k_observe_step(&c8, dn, dn, 45.0);
+        }
+        CHECK(k_rec == 8u && c8.step_ups >= 3ULL,
+              "8GB-AdaptK: live saturated step recovery climbs K=1 -> K=2 -> K=4 -> K=8 cleanly");
+
+        /* Warm 99% cache hit -> sudden genuine 0.0% hit (100% Belady UFS thrash) must NOT be ignored;
+         * negative sentinel (-1.0) preserves existing ema_miss_rate cleanly. */
+        q4_8gb_adapt_k_t c_thrash;
+        q4_8gb_adapt_k_init(&c_thrash, &cfg8);
+        for (int i = 0; i < 6; i++) (void)q4_8gb_adapt_k_observe_al(&c_thrash, 2.1, 99.0);
+        const double warm_miss = c_thrash.ema_miss_rate;
+        (void)q4_8gb_adapt_k_observe_al(&c_thrash, 2.1, -1.0);
+        const bool sentinel_kept = (fabs(c_thrash.ema_miss_rate - warm_miss) < 1e-12 &&
+                                    q4_8gb_adapt_k_choose_k(&c_thrash) == 8u);
+        uint32_t k_thrash = 8u;
+        for (int i = 0; i < 12; i++) k_thrash = q4_8gb_adapt_k_observe_al(&c_thrash, 2.1, 0.0);
+        CHECK(sentinel_kept && c_thrash.ema_miss_rate > 0.90 && k_thrash == 1u,
+              "8GB-AdaptK: genuine 0.0% hit rate (100% UFS thrash) exits warm K=8 -> K=1 while -1.0 is no-telemetry sentinel");
+
+        q4_engine_config_t ec16, ec8;
+        q4_engine_config_default(&ec16); ec16.cpu_ref_mode = true; ec16.ram_budget_mb = 0u;
+        q4_engine_config_default(&ec8);  ec8.cpu_ref_mode  = true; ec8.ram_budget_mb  = 2800u;
+        q4_engine_t *e16 = q4_engine_open(&ec16);
+        q4_engine_t *e8  = q4_engine_open(&ec8);
+        CHECK(e16 != NULL && e8 != NULL &&
+              !q4_engine_is_ufs_spill_mode(e16) && q4_engine_is_ufs_spill_mode(e8),
+              "8GB-AdaptK: q4_engine_is_ufs_spill_mode distinguishes 16 GB (false) vs 8 GB 2800 MiB (true)");
+        if (e16 && e8) {
+            int32_t prompt[8] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+            int32_t out16[12] = {0}, out8[12] = {0};
+            uint32_t n16 = 0u, n8 = 0u;
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.spec_mode = Q4_SPEC_DFLASH2;
+            gp.think_effort = Q4_THINK_OFF;
+            gp.max_tokens = 12;
+            gp.ignore_eos = true;
+            gp.sample.temperature = 0.0f;
+            gp.sample.top_k = 1;
+            (void)q4_generate(e16, prompt, 8u, &gp, NULL, NULL, out16, &n16, NULL);
+            (void)q4_generate(e8,  prompt, 8u, &gp, NULL, NULL, out8,  &n8,  NULL);
+            CHECK(n16 == 12u && n8 == 12u && memcmp(out16, out8, sizeof(out16)) == 0,
+                  "8GB-AdaptK: E2E q4_generate 8 GB spill mode matches 16 GB baseline 12/12 tokens bit-exact");
+        }
+        q4_engine_close(e16);
+        q4_engine_close(e8);
+    }
+
+    /* ---- 2. Clustered preadv Contiguous Run-Merger & 4 KiB Alignment Invariants ---- */
+    {
+        char fpath[128];
+        snprintf(fpath, sizeof(fpath), "/tmp/q4_test_8gb_preadv_%d.bin", (int)getpid());
+        const uint32_t rec_sz   = 592u * 1024u;
+        const uint32_t total_sz = 4u * 1024u * 1024u;
+        uint8_t *golden = (uint8_t *)test_aligned_calloc(4096u, total_sz);
+        CHECK(golden != NULL, "8GB-preadv: allocate 4 MiB deterministic golden fixture");
+        if (golden) {
+            for (uint32_t pg = 0u; pg < total_sz / 4096u; pg++) {
+                const uint8_t tag = (uint8_t)((pg * 73u + 19u) & 0xFFu);
+                memset(golden + (size_t)pg * 4096u, tag, 4096u);
+                golden[(size_t)pg * 4096u + 0u] = (uint8_t)(pg & 0xFFu);
+                golden[(size_t)pg * 4096u + 1u] = (uint8_t)((pg >> 8u) & 0xFFu);
+            }
+            int wfd = open(fpath, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+            bool wrote = false;
+            if (wfd >= 0) {
+                size_t done = 0u;
+                while (done < total_sz) {
+                    ssize_t w = write(wfd, golden + done, total_sz - done);
+                    if (w <= 0) break;
+                    done += (size_t)w;
+                }
+                wrote = (done == total_sz);
+                close(wfd);
+            }
+            CHECK(wrote, "8GB-preadv: write 4 MiB clustered fq1p5 fixture");
+
+            uint8_t *dsts[5] = { NULL, NULL, NULL, NULL, NULL };
+            for (int i = 0; i < 5; i++) dsts[i] = (uint8_t *)test_aligned_calloc(4096u, rec_sz);
+
+            q4_8gb_io_req_t reqs[5] = {
+                { (uint64_t)3072u * 1024u, rec_sz, 4u, dsts[4], false },
+                { (uint64_t)592u  * 1024u, rec_sz, 1u, dsts[1], false },
+                { (uint64_t)1776u * 1024u, rec_sz, 3u, dsts[3], false },
+                { 0ULL,                    rec_sz, 0u, dsts[0], false },
+                { (uint64_t)1184u * 1024u, rec_sz, 2u, dsts[2], false }
+            };
+            uint32_t order[5] = {0};
+            q4_8gb_preadv_run_t runs[5];
+            int n_runs = q4_8gb_plan_preadv_runs(reqs, 5u, Q4_8GB_DEFAULT_MAX_RUN_BYTES, true,
+                                                 order, runs, 5u);
+            CHECK(n_runs == 3 &&
+                  runs[0].file_offset == 0ULL && runs[0].count == 3u && runs[0].total_bytes == 3u * rec_sz &&
+                  runs[1].file_offset == (uint64_t)1776u * 1024u && runs[1].count == 1u &&
+                  runs[2].file_offset == (uint64_t)3072u * 1024u && runs[2].count == 1u,
+                  "8GB-preadv: merges 3 contiguous 592 KiB experts <=2 MiB, splits 4th at 2 MiB cap, isolates gap");
+
+            int rfd = open(fpath, O_RDONLY);
+            q4_8gb_preadv_stats_t pstats;
+            int erc = (rfd >= 0 && n_runs == 3)
+                    ? q4_8gb_exec_preadv_runs(rfd, false, reqs, 5u, order, runs, (uint32_t)n_runs, &pstats)
+                    : -1;
+            bool all_exact = (erc == 0);
+            for (int i = 0; i < 5 && all_exact; i++) {
+                if (memcmp(reqs[i].dst_ptr, golden + reqs[i].file_offset, reqs[i].byte_len) != 0) {
+                    all_exact = false;
+                }
+            }
+            CHECK(all_exact && pstats.syscalls_saved == 2u && pstats.bytes_read == (uint64_t)5u * rec_sz,
+                  "8GB-preadv: scatter-gather preadv reads all 5 experts bit-exact with 2 syscalls saved");
+
+            for (int i = 0; i < 5; i++) {
+                memset(dsts[i], 0, rec_sz);
+                reqs[i].is_dmabuf = true;
+            }
+            n_runs = q4_8gb_plan_preadv_runs(reqs, 5u, Q4_8GB_DEFAULT_MAX_RUN_BYTES, true,
+                                             order, runs, 5u);
+            q4_8gb_preadv_stats_t bstats;
+            int brc = (rfd >= 0 && n_runs == 3)
+                    ? q4_8gb_exec_preadv_runs(rfd, true, reqs, 5u, order, runs, (uint32_t)n_runs, &bstats)
+                    : -1;
+            bool bounce_exact = (brc == 0 && bstats.efault_bounces == 3u && bstats.syscalls_saved == 2u);
+            for (int i = 0; i < 5 && bounce_exact; i++) {
+                if (memcmp(reqs[i].dst_ptr, golden + reqs[i].file_offset, reqs[i].byte_len) != 0) {
+                    bounce_exact = false;
+                }
+            }
+            CHECK(bounce_exact,
+                  "8GB-preadv: O_DIRECT DMA-BUF aligned bounce coalesces & scatters bit-exact");
+
+            q4_8gb_io_req_t bad_off = { 4097ULL, 4096u, 0u, dsts[0], false };
+            q4_8gb_io_req_t bad_len = { 4096ULL, 5000u, 0u, dsts[0], false };
+            q4_8gb_io_req_t bad_ovf = { UINT64_MAX - 4095ULL, 8192u, 0u, dsts[0], false };
+            q4_8gb_io_req_t ovl[2]  = { { 0ULL, 8192u, 0u, dsts[0], false },
+                                        { 4096ULL, 8192u, 1u, dsts[1], false } };
+            uint32_t bad_ord[2] = {0};
+            q4_8gb_preadv_run_t bad_runs[2];
+            CHECK(!q4_8gb_io_req_is_4k_aligned(&bad_off) &&
+                  !q4_8gb_io_req_is_4k_aligned(&bad_len) &&
+                  !q4_8gb_io_req_is_4k_aligned(&bad_ovf) &&
+                  q4_8gb_plan_preadv_runs(&bad_off, 1u, 0u, true, bad_ord, bad_runs, 2u) < 0 &&
+                  q4_8gb_plan_preadv_runs(&bad_len, 1u, 0u, true, bad_ord, bad_runs, 2u) < 0 &&
+                  q4_8gb_plan_preadv_runs(&bad_ovf, 1u, 0u, true, bad_ord, bad_runs, 2u) < 0 &&
+                  q4_8gb_plan_preadv_runs(ovl,      2u, 0u, true, bad_ord, bad_runs, 2u) < 0,
+                  "8GB-preadv: fails closed on misaligned offset/len, uint64 overflow, and overlapping spans");
+
+            /* Malformed caller-supplied sorted_order OOB, mismatched total_bytes, oversized req,
+             * empty run plan for n_reqs > 0, and DMA-BUF per-request fallback must all behave safely */
+            uint32_t oob_ord[1] = { 99u };
+            q4_8gb_preadv_run_t bad_run_oob = { 0ULL, rec_sz, 0u, 1u, false };
+            q4_8gb_preadv_run_t bad_run_sz  = { 0ULL, rec_sz + 4096u, 0u, 1u, false };
+            uint32_t valid_ord0[1] = { 0u };
+            q4_8gb_io_req_t bad_huge = { 0ULL, Q4_8GB_MAX_RUN_BYTES_CAP + 4096u, 0u, dsts[0], false };
+            CHECK(rfd >= 0 &&
+                  q4_8gb_plan_preadv_runs(&bad_huge, 1u, 0u, true, bad_ord, bad_runs, 2u) < 0 &&
+                  q4_8gb_exec_preadv_runs(rfd, false, reqs, 5u, order, runs, 0u, NULL) < 0 &&
+                  q4_8gb_exec_preadv_runs(rfd, false, reqs, 5u, oob_ord, &bad_run_oob, 1u, NULL) < 0 &&
+                  q4_8gb_exec_preadv_runs(rfd, false, reqs, 5u, valid_ord0, &bad_run_sz, 1u, NULL) < 0,
+                  "8GB-preadv: fails closed on >4 MiB req, n_runs==0 with n_reqs>0, OOB sorted_order, or mismatched run total_bytes");
+
+            /* Per-request fallback with is_dmabuf=true under o_direct=true must bounce (never raw O_DIRECT) */
+            q4_8gb_io_req_t fb_reqs[2] = {
+                { (uint64_t)total_sz - 4096ULL, 4096u, 0u, dsts[0], true },
+                { (uint64_t)total_sz,           4096u, 1u, dsts[1], true } /* Past EOF -> forces per-req fallback */
+            };
+            memset(dsts[0], 0, 4096u);
+            uint32_t fb_ord[2] = { 0u, 1u };
+            q4_8gb_preadv_run_t fb_run = { (uint64_t)total_sz - 4096ULL, 8192u, 0u, 2u, true };
+            q4_8gb_preadv_stats_t fb_st;
+            int fb_rc = q4_8gb_exec_preadv_runs(rfd, true, fb_reqs, 2u, fb_ord, &fb_run, 1u, &fb_st);
+            CHECK(fb_rc < 0 && fb_st.fallback_singles == 1u && fb_st.efault_bounces == 1u &&
+                  memcmp(dsts[0], golden + ((size_t)total_sz - 4096u), 4096u) == 0,
+                  "8GB-preadv: per-request fallback bounces valid DMA-BUF req & fails closed on EOF req");
+
+            if (rfd >= 0) close(rfd);
+            for (int i = 0; i < 5; i++) free(dsts[i]);
+            free(golden);
+        }
+        (void)unlink(fpath);
+    }
+
+    /* ---- 3. Non-Spinning Atomic demand_priority_gate (NG-PERF-DEKKER-VIS) & Engram Wiring ---- */
+    {
+        q4_demand_priority_gate_t gate;
+        q4_demand_gate_init(&gate);
+        CHECK(!q4_demand_gate_has_demand(&gate) &&
+              q4_demand_gate_wait_if_demand(&gate, 0u) &&
+              q4_demand_gate_try_prefetch_enter(&gate),
+              "8GB-DemandGate: prefetch enters & fast-path wait succeeds cleanly when no demand active");
+        q4_demand_gate_enter(&gate);
+        CHECK(q4_demand_gate_has_demand(&gate) &&
+              q4_demand_gate_prefetch_should_yield(&gate) &&
+              !q4_demand_gate_wait_if_demand(&gate, 0u) &&
+              !q4_demand_gate_try_prefetch_enter(&gate),
+              "8GB-DemandGate: active demand immediately defers (non-spinning) & rejects new prefetchers");
+        q4_demand_gate_prefetch_exit(&gate);
+        q4_demand_gate_exit(&gate);
+        q4_demand_gate_exit(&gate);
+
+        q4_demand_gate_stats_t gs0;
+        q4_demand_gate_get_stats(&gate, &gs0);
+        CHECK(gs0.demand_active == 0u && gs0.prefetch_active == 0u &&
+              gs0.demand_entries == 1ULL && gs0.prefetch_yields >= 2ULL,
+              "8GB-DemandGate: counters balanced and underflow-safe");
+        q4_demand_gate_destroy(&gate);
+
+        q4_demand_priority_gate_t race_gate;
+        q4_demand_gate_init(&race_gate);
+        t302_demand_race_ctx_t rctx;
+        memset(&rctx, 0, sizeof(rctx));
+        rctx.gate = &race_gate;
+        atomic_init(&rctx.stop, false);
+        atomic_init(&rctx.prefetch_attempts, 0ULL);
+        atomic_init(&rctx.prefetch_entered, 0ULL);
+        atomic_init(&rctx.prefetch_yielded, 0ULL);
+        atomic_init(&rctx.demand_cycles, 0ULL);
+        atomic_init(&rctx.demand_blocked_seen, 0ULL);
+
+        pthread_t pf_ths[4];
+        int created = 0;
+        for (int t = 0; t < 4; t++) {
+            if (pthread_create(&pf_ths[t], NULL, t302_prefetch_worker, &rctx) == 0) created++;
+        }
+        for (int iter = 0; iter < 4000; iter++) {
+            q4_demand_gate_enter(&race_gate);
+            atomic_fetch_add_explicit(&rctx.demand_cycles, 1ULL, memory_order_relaxed);
+            if (q4_demand_gate_try_prefetch_enter(&race_gate)) {
+                atomic_fetch_add_explicit(&rctx.demand_blocked_seen, 1ULL, memory_order_relaxed);
+                q4_demand_gate_prefetch_exit(&race_gate);
+            }
+            q4_demand_gate_exit(&race_gate);
+        }
+        atomic_store_explicit(&rctx.stop, true, memory_order_release);
+        q4_demand_gate_wake_all(&race_gate);
+        for (int t = 0; t < created; t++) pthread_join(pf_ths[t], NULL);
+
+        q4_demand_gate_stats_t rgs;
+        q4_demand_gate_get_stats(&race_gate, &rgs);
+        CHECK(created == 4 &&
+              rgs.demand_active == 0u && rgs.prefetch_active == 0u &&
+              rgs.demand_entries >= 4000ULL && rgs.prefetch_yields > 0ULL &&
+              atomic_load_explicit(&rctx.demand_blocked_seen, memory_order_acquire) == 0ULL,
+              "8GB-DemandGate: 4T non-spinning atomic + condvar stress passes with 0 admissions during demand & 0 leaks");
+        q4_demand_gate_destroy(&race_gate);
+
+        char emb_p[128];
+        snprintf(emb_p, sizeof(emb_p), "/tmp/q4_test_8gb_eng_gate_%d.bin", (int)getpid());
+        const uint32_t n_v = 16u, dim = 64u;
+        uint16_t *bf = (uint16_t *)calloc((size_t)n_v * dim, sizeof(uint16_t));
+        if (bf) {
+            for (uint32_t i = 0u; i < n_v * dim; i++) bf[i] = f32_to_bf16(0.25f);
+            FILE *ef = fopen(emb_p, "wb");
+            if (ef) { (void)fwrite(bf, sizeof(uint16_t), (size_t)n_v * dim, ef); fclose(ef); }
+            q4_engram_ctx_t *eg = q4_engram_open(NULL, 2);
+            if (eg && q4_engram_attach_token_embd(eg, emb_p, 0ULL, n_v, dim,
+                                                  Q4_QT_BF16, dim * 2u, dim * 2u) == 0) {
+                float row_out[64] = {0};
+                int32_t tid0 = 3;
+                int r0 = q4_engram_read_token_embd(eg, &tid0, 1u, row_out, NULL);
+                q4_demand_gate_stats_t egs;
+                q4_engram_get_demand_gate_stats(eg, &egs);
+                CHECK(r0 == 0 && fabsf(row_out[0] - 0.25f) < 1e-3f &&
+                      egs.demand_entries >= 1ULL && egs.demand_active == 0u,
+                      "8GB-DemandGate: live engram_ufs.c token_embd demand read wired & balanced");
+            }
+            q4_engram_close(eg);
+            free(bf);
+            (void)unlink(emb_p);
+        }
+    }
+
+    /* ---- 4. Exact 48 KiB L0 Token-ID Hot LUT & Progressive Boot Window (boot_window=64) ---- */
+    {
+        CHECK(sizeof(q4_8gb_l0_lut_entry_t) == 12u && sizeof(q4_8gb_l0_lut_t) == 49152u,
+              "8GB-L0LUT: exact 48 KiB (4,096 x 12 B) memory footprint invariant");
+        q4_8gb_l0_lut_t *lut = (q4_8gb_l0_lut_t *)malloc(sizeof(q4_8gb_l0_lut_t));
+        CHECK(lut != NULL, "8GB-L0LUT: allocate 48 KiB LUT");
+        if (lut) {
+            q4_8gb_l0_lut_init(lut);
+            q4_8gb_l0_lut_stats_t lstats;
+            memset(&lstats, 0, sizeof(lstats));
+            uint8_t out8[8] = {0};
+            CHECK(!q4_8gb_l0_lut_lookup(lut, 200001u, out8, &lstats) && lstats.misses == 1ULL,
+                  "8GB-L0LUT: cold token returns clean miss (0 false positives)");
+
+            bool lut_ok = true;
+            for (uint32_t i = 0u; i < 64u; i++) {
+                uint32_t tid = 200000u + i;
+                uint8_t ex[8];
+                for (uint32_t k = 0u; k < 8u; k++) ex[k] = (uint8_t)((i * 7u + k * 13u) & 0xFFu);
+                q4_8gb_l0_lut_update(lut, tid, ex, 8u, &lstats);
+                if (!q4_8gb_l0_lut_lookup(lut, tid, out8, &lstats) || memcmp(out8, ex, 8u) != 0) {
+                    lut_ok = false;
+                }
+            }
+            CHECK(lut_ok && lstats.hits == 64ULL && lstats.updates == 64ULL,
+                  "8GB-L0LUT: 64 high-ID Arabic tokens round-trip exact L0 top-8 experts");
+            free(lut);
+        }
+
+        q4_8gb_prog_boot_t pb;
+        q4_8gb_prog_boot_init(&pb, 1771u, Q4_8GB_PROG_BOOT_WINDOW_DEFAULT,
+                              Q4_8GB_PROG_BOOT_STEP_DEFAULT, Q4_8GB_PROG_BOOT_RESERVE_MB);
+        CHECK(q4_8gb_prog_boot_sync_target(&pb) == 64u && !q4_8gb_prog_boot_is_complete(&pb),
+              "8GB-ProgBoot: initial sync boot_window == 64 slots");
+        q4_8gb_prog_boot_mark_sync_loaded(&pb, 64u);
+
+        q4_demand_priority_gate_t bg_gate;
+        q4_demand_gate_init(&bg_gate);
+        q4_demand_gate_enter(&bg_gate);
+        uint32_t b_dem = q4_8gb_prog_boot_next_bg_batch(&pb, 1200.0, &bg_gate);
+        q4_demand_gate_exit(&bg_gate);
+        uint32_t b_mem = q4_8gb_prog_boot_next_bg_batch(&pb, 680.0, &bg_gate);
+        CHECK(b_dem == 0u && pb.bg_yields_demand == 1ULL &&
+              b_mem == 0u && pb.paused_mem_pressure && pb.bg_pauses_mem == 1ULL,
+              "8GB-ProgBoot: background expansion yields to demand & pauses cleanly under MemAvail < 750 MiB");
+
+        while (!q4_8gb_prog_boot_is_complete(&pb)) {
+            uint32_t take = q4_8gb_prog_boot_next_bg_batch(&pb, 1200.0, &bg_gate);
+            if (take == 0u) break;
+            q4_8gb_prog_boot_record_bg_loaded(&pb, take);
+        }
+        q4_demand_gate_destroy(&bg_gate);
+        CHECK(q4_8gb_prog_boot_is_complete(&pb) && pb.loaded_slots == 1771u && pb.bg_steps_run > 200ULL,
+              "8GB-ProgBoot: resumes cleanly & completes all 1,771 hot slots in bounded 8-slot slices");
+    }
+
+    /* ---- 5. Arabic-Pinned 64K FR-Spec Hot lm_head Hard Coverage Invariant (8,826 + 3 Bidi + 256 Bytes) ---- */
+    {
+        const uint8_t ar_word[]   = { 0xD9, 0x85, 0xD8, 0xB1, 0xD8, 0xAD, 0xD8, 0xA8, 0xD8, 0xA7 };
+        const uint8_t ar_tash[]   = { 0xD8, 0xA7, 0xD9, 0x84, 0xD8, 0xB9, 0xD9, 0x8E, 0xD8, 0xB1 };
+        const uint8_t bidi_zwnj[] = { 0xE2, 0x80, 0x8C };
+        const uint8_t ascii_tok[] = { 'h', 'e', 'l', 'l', 'o' };
+        const uint8_t bad_utf8[]  = { 0xFF, 0xFE, 0xD8 };
+        bool ia = false, ht = false, hb = false;
+        (void)q4_8gb_utf8_classify_arabic(ar_word, sizeof(ar_word), &ia, &ht, &hb);
+        CHECK(ia && !ht && !hb, "8GB-ArabicHot: classifies Arabic word UTF-8 accurately");
+        (void)q4_8gb_utf8_classify_arabic(ar_tash, sizeof(ar_tash), &ia, &ht, &hb);
+        CHECK(ia && ht && !hb, "8GB-ArabicHot: classifies Arabic Tashkeel diacritic accurately");
+        (void)q4_8gb_utf8_classify_arabic(bidi_zwnj, sizeof(bidi_zwnj), &ia, &ht, &hb);
+        CHECK(!ia && !ht && hb, "8GB-ArabicHot: classifies Arabic Bidi/ZWNJ (U+200C) accurately");
+        (void)q4_8gb_utf8_classify_arabic(ascii_tok, sizeof(ascii_tok), &ia, &ht, &hb);
+        CHECK(!ia && !ht && !hb, "8GB-ArabicHot: non-Arabic ASCII returns false");
+        (void)q4_8gb_utf8_classify_arabic(bad_utf8, sizeof(bad_utf8), &ia, &ht, &hb);
+        CHECK(!ia && !ht && !hb, "8GB-ArabicHot: malformed/truncated UTF-8 handled safely (0 over-reads)");
+
+        const uint32_t V       = Q4_VOCAB_SIZE;
+        const uint32_t V_EFF   = Q4_8GB_HOT_LMHEAD_MAX_V;
+        const uint32_t M_STAT  = Q4_8GB_HOT_LMHEAD_DEF_STATIC;
+        const uint32_t N_AR    = Q4_8GB_QWEN4_ARABIC_5BLK_COUNT;
+        const uint32_t N_TASH  = 349u;
+        const uint32_t bidi3[3] = { 51766u, 75557u, 86288u };
+
+        uint32_t *ar_ids   = (uint32_t *)malloc(N_AR * sizeof(uint32_t));
+        uint32_t *byte_ids = (uint32_t *)malloc(256u * sizeof(uint32_t));
+        uint32_t *pin_ids  = (uint32_t *)malloc(12000u * sizeof(uint32_t));
+        uint32_t *n2o      = (uint32_t *)malloc((size_t)V * sizeof(uint32_t));
+        uint32_t *o2n      = (uint32_t *)malloc((size_t)V * sizeof(uint32_t));
+        CHECK(ar_ids && byte_ids && pin_ids && n2o && o2n, "8GB-ArabicHot: alloc 248K vocab arrays");
+        if (ar_ids && byte_ids && pin_ids && n2o && o2n) {
+            uint32_t np = 0u;
+            for (uint32_t t = 248044u; t < V; t++) pin_ids[np++] = t;
+            for (uint32_t t = 0u; t < 256u; t++) { byte_ids[t] = t; pin_ids[np++] = t; }
+            for (uint32_t i = 0u; i < 69u; i++) {
+                ar_ids[i] = 1000u + i;
+                pin_ids[np++] = ar_ids[i];
+            }
+            for (uint32_t i = 69u; i < N_AR; i++) {
+                ar_ids[i] = 131072u + (i - 69u) * 13u;
+                pin_ids[np++] = ar_ids[i];
+            }
+            for (uint32_t i = 0u; i < 3u; i++) pin_ids[np++] = bidi3[i];
+
+            const uint32_t *tash_ids = ar_ids + 69u;
+
+            int brc = q4_8gb_frspec_build_pinned_perm(V, M_STAT, pin_ids, np, n2o, o2n);
+            q4_frspec_vocab_t vp;
+            memset(&vp, 0, sizeof(vp));
+            vp.vocab_size   = V;
+            vp.v_eff        = V_EFF;
+            vp.m_static     = M_STAT;
+            vp.p3_max_slots = V_EFF - M_STAT;
+            vp.p1_ctrl      = 276u;
+            vp.p1_byte      = 256u;
+            vp.p1_arabic    = N_AR;
+            vp.new_to_old   = n2o;
+            vp.old_to_new   = o2n;
+
+            q4_8gb_arabic_vocab_audit_t audit;
+            int vrc = (brc == 0)
+                    ? q4_8gb_frspec_verify_arabic_id_sets(&vp, ar_ids, N_AR, tash_ids, N_TASH,
+                                                          bidi3, 3u, byte_ids, 256u, &audit)
+                    : -1;
+            CHECK(brc == 0 && vrc == 0 &&
+                  audit.valid_bijection && audit.valid_64k_tile32 &&
+                  audit.all_arabic_pinned && audit.arabic_hot == 8826u && audit.arabic_cold_misses == 0u &&
+                  audit.all_tashkeel_pinned && audit.tashkeel_hot == 349u &&
+                  audit.all_bidi_pinned && audit.bidi_hot == 3u &&
+                  (audit.arabic_hot + audit.bidi_hot) == Q4_8GB_QWEN4_ARABIC_TOTAL_PIN &&
+                  audit.all_bytes_pinned && audit.byte_hot == 256u &&
+                  audit.arabic_w6_bytes == (uint64_t)8826u * 1600ULL &&
+                  audit.saved_vs_full_w6_bytes == (uint64_t)(V - V_EFF) * 1600ULL,
+                  "8GB-ArabicHot: 100% of all 8,829 Arabic+Bidi (8,826 5-block + 349 Tashkeel + 3 Bidi) + 256 byte tokens pinned in 64K hot lm_head (saves 278.91 MiB!)");
+
+            uint32_t cands[71], hot_r[71], hot_p[71], cold_r[71];
+            for (uint32_t i = 0u; i < 61u; i++) cands[i] = ar_ids[69u + i * 100u];
+            cands[61] = bidi3[0]; cands[62] = bidi3[1]; cands[63] = bidi3[2];
+            for (uint32_t i = 0u; i < 4u; i++) cands[64u + i] = n2o[M_STAT + 100u + i];
+            cands[68] = V; cands[69] = V + 77u; cands[70] = UINT32_MAX; /* OOB -> must be dropped! */
+            uint32_t n_hot = 0u, n_cold = 0u;
+            q4_8gb_lmhead_split_candidates(&vp, cands, 71u, hot_r, hot_p, &n_hot, cold_r, &n_cold);
+            bool all_hot_in_bounds = (n_hot == 64u && n_cold == 4u);
+            for (uint32_t i = 0u; i < n_hot && all_hot_in_bounds; i++) {
+                if (hot_r[i] >= V || hot_p[i] >= M_STAT) all_hot_in_bounds = false;
+            }
+            CHECK(all_hot_in_bounds && o2n[cold_r[0]] >= M_STAT,
+                  "8GB-ArabicHot: W2 shortlist partitioner routes 64/64 Arabic+Bidi to hot RAM, 4 tail to cold, & drops OOB >= vocab_size");
+
+            const uint32_t bad_ar_raw  = ar_ids[500u];
+            const uint32_t bad_ar_perm = o2n[bad_ar_raw];
+            const uint32_t tail_perm   = M_STAT + 7u;
+            const uint32_t tail_raw    = n2o[tail_perm];
+            n2o[bad_ar_perm] = tail_raw;   o2n[tail_raw]   = bad_ar_perm;
+            n2o[tail_perm]   = bad_ar_raw; o2n[bad_ar_raw] = tail_perm;
+            q4_8gb_arabic_vocab_audit_t bad_audit;
+            int bad_rc = q4_8gb_frspec_verify_arabic_id_sets(&vp, ar_ids, N_AR, tash_ids, N_TASH,
+                                                             bidi3, 3u, byte_ids, 256u, &bad_audit);
+            CHECK(bad_rc != 0 && !bad_audit.all_arabic_pinned &&
+                  bad_audit.arabic_cold_misses == 1u &&
+                  bad_audit.first_cold_arabic_id == (int32_t)bad_ar_raw &&
+                  q4_8gb_frspec_verify_arabic_id_sets(&vp, NULL, N_AR, NULL, 0u, NULL, 0u, NULL, 0u, NULL) < 0,
+                  "8GB-ArabicHot: regression guard fails closed on 1 cold Arabic token or NULL non-empty ID list");
+            n2o[bad_ar_perm] = bad_ar_raw; o2n[bad_ar_raw] = bad_ar_perm;
+            n2o[tail_perm]   = tail_raw;   o2n[tail_raw]   = tail_perm;
+
+            /* Also verify 1-token Bidi/ZWNJ (75557) cold-spill fails closed */
+            const uint32_t bad_bi_raw  = bidi3[1];
+            const uint32_t bad_bi_perm = o2n[bad_bi_raw];
+            n2o[bad_bi_perm] = tail_raw;   o2n[tail_raw]   = bad_bi_perm;
+            n2o[tail_perm]   = bad_bi_raw; o2n[bad_bi_raw] = tail_perm;
+            q4_8gb_arabic_vocab_audit_t bad_bi_audit;
+            int bad_bi_rc = q4_8gb_frspec_verify_arabic_id_sets(&vp, ar_ids, N_AR, tash_ids, N_TASH,
+                                                                bidi3, 3u, byte_ids, 256u, &bad_bi_audit);
+            CHECK(bad_bi_rc != 0 && !bad_bi_audit.all_bidi_pinned &&
+                  bad_bi_audit.bidi_cold_misses == 1u && bad_bi_audit.bidi_hot == 2u,
+                  "8GB-ArabicHot: regression guard fails closed when even 1/3 Bidi/ZWNJ token spills to cold tail");
+            n2o[bad_bi_perm] = bad_bi_raw; o2n[bad_bi_raw] = bad_bi_perm;
+            n2o[tail_perm]   = tail_raw;   o2n[tail_raw]   = tail_perm;
+
+            const uint32_t tv = 16384u, tm = 4096u;
+            uint32_t t_ar[32], t_ta[16], t_bi[3] = { 12000u, 13000u, 14000u };
+            uint32_t t_pin[320];
+            uint32_t tnp = 0u;
+            for (uint32_t i = 0u; i < 256u; i++) t_pin[tnp++] = i;
+            for (uint32_t i = 0u; i < 32u; i++) { t_ar[i] = 10000u + i; t_pin[tnp++] = t_ar[i]; }
+            for (uint32_t i = 0u; i < 16u; i++) { t_ta[i] = 11000u + i; t_pin[tnp++] = t_ta[i]; }
+            for (uint32_t i = 0u; i < 3u; i++)  t_pin[tnp++] = t_bi[i];
+            for (uint32_t i = tv - 4u; i < tv; i++) t_pin[tnp++] = i;
+
+            uint32_t *tn2o = (uint32_t *)malloc(tv * sizeof(uint32_t));
+            uint32_t *to2n = (uint32_t *)malloc(tv * sizeof(uint32_t));
+            char q4t_p[128], q4vp_p[128];
+            snprintf(q4t_p,  sizeof(q4t_p),  "/tmp/q4_test_8gb_ar_%d.q4t",  (int)getpid());
+            snprintf(q4vp_p, sizeof(q4vp_p), "/tmp/q4_test_8gb_ar_%d.q4vp", (int)getpid());
+            if (tn2o && to2n &&
+                q4_8gb_frspec_build_pinned_perm(tv, tm, t_pin, tnp, tn2o, to2n) == 0 &&
+                t302_write_arabic_q4t(q4t_p, tv, t_ar, 32u, t_ta, 16u, t_bi, 3u) &&
+                t302_write_q4vp_from_arrays(q4vp_p, tv, tm + 256u, tm, 256u, 4u, 256u, 48u, tn2o, to2n)) {
+                q4_engine_config_t ecfg;
+                q4_engine_config_default(&ecfg);
+                ecfg.cpu_ref_mode      = true;
+                ecfg.tokenizer_path    = q4t_p;
+                ecfg.frspec_vocab_path = q4vp_p;
+                q4_engine_t *eng_ar = q4_engine_open(&ecfg);
+                q4_8gb_arabic_vocab_audit_t live_aud;
+                int lrc = eng_ar ? q4_engine_frspec_audit_arabic(eng_ar, &live_aud) : -1;
+                CHECK(eng_ar != NULL && lrc == 0 &&
+                      live_aud.arabic_total == 48u && live_aud.arabic_hot == 48u &&
+                      live_aud.tashkeel_total == 16u && live_aud.tashkeel_hot == 16u &&
+                      live_aud.bidi_total == 3u && live_aud.bidi_hot == 3u &&
+                      live_aud.byte_total == 256u && live_aud.byte_hot == 256u &&
+                      live_aud.arabic_cold_misses == 0u,
+                      "8GB-ArabicHot: live q4_engine_frspec_audit_arabic verifies 100% Arabic/Tashkeel/Bidi/Byte hot coverage via loaded .q4t+.q4vp");
+                q4_engine_close(eng_ar);
+            } else {
+                CHECK(false, "8GB-ArabicHot: synthesize live .q4t+.q4vp fixture");
+            }
+            free(tn2o); free(to2n);
+            (void)unlink(q4t_p);
+            (void)unlink(q4vp_p);
+        }
+        free(ar_ids); free(byte_ids); free(pin_ids); free(n2o); free(o2n);
+    }
+}
+
 /* ---- Test: Multi-SoC FastRPC VA Ledger (v73/v75/v79/v81/v85) & 5-Tier Anti-Belady VMEM ---- */
 static void test_v302_multisoc_va_ledger(void) {
     /* 1. Multi-SoC arch helpers & skel selection (preserves #1316 fail-closed NPU gate!) */
@@ -32309,6 +33052,7 @@ int main(void) {
     test_v325_1752_dfly2_mb_embd_fetch();
     test_v302_e3_fuzz_regressions();
     test_v302_multisoc_va_ledger();
+    test_v302_8gb_ufs_stream_adaptive_k();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
