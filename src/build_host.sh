@@ -166,6 +166,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/prefix_cache.c"
     "${SCRIPT_DIR}/q4_kv_snapshot.c"
     "${SCRIPT_DIR}/q4_mokv.c"
+    "${SCRIPT_DIR}/q4_notes_mem.c"
     "${SCRIPT_DIR}/agent_pool.c"
     "${SCRIPT_DIR}/think_loop_breaker.c"
     "${SCRIPT_DIR}/q4_effort_router.c"
