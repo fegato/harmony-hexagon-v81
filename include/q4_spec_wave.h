@@ -37,12 +37,18 @@
 #ifdef __cplusplus
 #include <atomic>
 #define Q4_WAVE_ATOMIC_U32              std::atomic<uint32_t>
+#define Q4_WAVE_ATOMIC_LOAD(p, mo)      (p)->load(mo)
+#define Q4_WAVE_MO_RELAXED              std::memory_order_relaxed
+#define Q4_WAVE_MO_ACQUIRE              std::memory_order_acquire
 #define Q4_WAVE_STATIC_ASSERT(cond, m)  static_assert((cond), m)
 #define Q4_WAVE_ALIGNAS(n)              alignas(n)
 extern "C" {
 #else
 #include <stdatomic.h>
 #define Q4_WAVE_ATOMIC_U32              _Atomic uint32_t
+#define Q4_WAVE_ATOMIC_LOAD(p, mo)      atomic_load_explicit((p), (mo))
+#define Q4_WAVE_MO_RELAXED              memory_order_relaxed
+#define Q4_WAVE_MO_ACQUIRE              memory_order_acquire
 #define Q4_WAVE_STATIC_ASSERT(cond, m)  _Static_assert((cond), m)
 #define Q4_WAVE_ALIGNAS(n)              _Alignas(n)
 #endif
@@ -56,6 +62,17 @@ Q4_WAVE_STATIC_ASSERT(sizeof(Q4_WAVE_ATOMIC_U32) == 4u,
 
 #ifndef Q4_OP_AUTONOMOUS_SPEC_WAVE
 #define Q4_OP_AUTONOMOUS_SPEC_WAVE       34u /* Extends q4_op_t in q4_ipc.h (33=SET_POWER_MODE) */
+#endif
+
+/* Non-breaking Q4_OP_PING capability & Q4_OP_DFLY2_DRAFT MFD opt-in flags (disjoint from V6/V7). */
+#ifndef Q4_DSP_CAP_SPEC_WAVE_MFD
+#define Q4_DSP_CAP_SPEC_WAVE_MFD         (1u << 28)
+#endif
+#ifndef Q4_DFLY2_DRAFT_MFD_TREE
+#define Q4_DFLY2_DRAFT_MFD_TREE          (1ULL << 2) /* Opt-in M=3 MFD 1+3x5 tree draft in Q4_OP_DFLY2_DRAFT */
+#endif
+#ifndef Q4_CPL_FLAG_MFD_TREE
+#define Q4_CPL_FLAG_MFD_TREE             (1u << 3)   /* cpl->flags: MFD tree plan emitted (out_val[0..2] + aux) */
 #endif
 
 #define Q4_SPEC_WAVE_MAGIC               0x57533451u /* "Q4SW" little-endian */
@@ -398,15 +415,15 @@ Q4_WAVE_STATIC_ASSERT(offsetof(q4_wave_shm_t, result) == 4992u, "result 128B-ali
 
 static inline uint32_t q4_wave_spsc_available_read(const q4_wave_spsc_ring_t *r) {
     if (!r) return 0u;
-    const uint32_t w = atomic_load_explicit(&r->write_idx, memory_order_acquire);
-    const uint32_t rd = atomic_load_explicit(&r->read_idx, memory_order_relaxed);
+    const uint32_t w = Q4_WAVE_ATOMIC_LOAD(&r->write_idx, Q4_WAVE_MO_ACQUIRE);
+    const uint32_t rd = Q4_WAVE_ATOMIC_LOAD(&r->read_idx, Q4_WAVE_MO_RELAXED);
     return w - rd;
 }
 
 static inline uint32_t q4_wave_spsc_available_write(const q4_wave_spsc_ring_t *r) {
     if (!r || r->capacity == 0u) return 0u;
-    const uint32_t w = atomic_load_explicit(&r->write_idx, memory_order_relaxed);
-    const uint32_t rd = atomic_load_explicit(&r->read_idx, memory_order_acquire);
+    const uint32_t w = Q4_WAVE_ATOMIC_LOAD(&r->write_idx, Q4_WAVE_MO_RELAXED);
+    const uint32_t rd = Q4_WAVE_ATOMIC_LOAD(&r->read_idx, Q4_WAVE_MO_ACQUIRE);
     const uint32_t used = w - rd;
     return (used < r->capacity) ? (r->capacity - used) : 0u;
 }
@@ -596,6 +613,39 @@ int q4_wave_verify_tree_exact(uint32_t sample_mode,
                               q4_xoshiro128ss_t *rng,
                               float *work_p_res,
                               q4_wave_tree_verify_out_t *out_res);
+
+/* Pack/unpack Q4_OP_DFLY2_DRAFT arg[4] MFD parameters (arg[4]==0 defaults to canonical M=3, d=5, 16GB).
+ *   bits [0..7]   : n_branches M (0 -> default 3, clamped 1..4)
+ *   bits [8..15]  : branch_depth d (0 -> default 5, clamped 1..15, 1 + M*d <= 16)
+ *   bits [16..31] : recent_cold_misses (for BigMoMo 8GB UFS pruner)
+ *   bit  [32]     : 1 = 8GB UFS-streaming mode (0 = 16GB RAM-resident default) */
+static inline uint64_t q4_wave_mfd_pack_arg4(uint32_t n_branches,
+                                             uint32_t branch_depth,
+                                             uint32_t recent_cold_misses,
+                                             bool is_8gb_ufs) {
+    return ((uint64_t)(n_branches & 0xFFu))
+         | ((uint64_t)(branch_depth & 0xFFu) << 8)
+         | ((uint64_t)(recent_cold_misses & 0xFFFFu) << 16)
+         | ((uint64_t)(is_8gb_ufs ? 1u : 0u) << 32);
+}
+
+static inline void q4_wave_mfd_unpack_arg4(uint64_t arg4,
+                                           uint32_t *out_m,
+                                           uint32_t *out_d,
+                                           uint32_t *out_cold_misses,
+                                           bool *out_is_16gb) {
+    uint32_t m = (uint32_t)(arg4 & 0xFFu);
+    uint32_t d = (uint32_t)((arg4 >> 8) & 0xFFu);
+    if (m == 0u) m = Q4_WAVE_MFD_DEFAULT_BRANCHES;
+    if (m > Q4_WAVE_TREE_MAX_BRANCHES) m = Q4_WAVE_TREE_MAX_BRANCHES;
+    if (d == 0u) d = Q4_WAVE_MFD_DEFAULT_DEPTH;
+    if (d > Q4_SPEC_WAVE_MAX_DRAFT) d = Q4_SPEC_WAVE_MAX_DRAFT;
+    if (d > (Q4_SPEC_WAVE_MAX_K - 1u) / m) d = (Q4_SPEC_WAVE_MAX_K - 1u) / m;
+    if (out_m) *out_m = m;
+    if (out_d) *out_d = d;
+    if (out_cold_misses) *out_cold_misses = (uint32_t)((arg4 >> 16) & 0xFFFFu);
+    if (out_is_16gb) *out_is_16gb = (((arg4 >> 32) & 1ULL) == 0ULL);
+}
 
 #ifdef __cplusplus
 }

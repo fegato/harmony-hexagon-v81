@@ -67,6 +67,12 @@ extern "C" {
 #define Q4_TREEWY_ERR_INVALID_ARG     (-1)
 #define Q4_TREEWY_ERR_BAD_TREE        (-2)
 #define Q4_TREEWY_ERR_BAD_PATH        (-3)
+#define Q4_TREEWY_ERR_NONFINITE       (-4)
+
+/* Non-breaking Q4_OP_PING capability bit advertised by libq4_dsp_skel (disjoint from bits 0..26). */
+#ifndef Q4_DSP_CAP_TREEWY_GDN
+#define Q4_DSP_CAP_TREEWY_GDN         (1u << 27)
+#endif
 
 /* =========================================================================
  * 2. ABI-Fixed Tree Topology, Per-Worker Scratch & Telemetry Structures
@@ -126,6 +132,9 @@ int q4_treewy_build_topo(const uint8_t *parent, uint32_t k, q4_treewy_topo_t *ou
 /* Build a symmetric M-branch x depth-d MFD tree rooted at node 0 (K = 1 + M*d <= 16).
  * Canonical MFD layout: M=3, d=5 -> K=16 (node 0 = anchor; branch m = slots 1+m*d .. (m+1)*d). */
 int q4_treewy_build_mfd_topo(uint32_t n_branches, uint32_t branch_depth, q4_treewy_topo_t *out_topo);
+
+/* Build a linear-chain topology of length k in [1..16] (parent[0]=0xFF, parent[i]=i-1). */
+int q4_treewy_build_linear_topo(uint32_t k, q4_treewy_topo_t *out_topo);
 
 /* Extract exact root-to-node path [0, ..., node_idx] in root-first order. */
 int q4_treewy_extract_path(const q4_treewy_topo_t *topo,
@@ -214,6 +223,47 @@ int q4_treewy_ref_seq_verify_and_commit_f32(float *S_inout,
                                             uint32_t accept_len,
                                             float *o_out, uint32_t o_stride,
                                             float *state_work);
+
+/* =========================================================================
+ * 6. Live deltanet_hmx.c Multi-Head TreeWY Dispatch & Fail-Closed Diagnostics
+ * ========================================================================= */
+
+typedef struct q4_deltanet_treewy_diag_s {
+    uint32_t heads_treewy;    /* Heads executed via live TreeWY (1R/0W of S_0) */
+    uint32_t heads_fallback;  /* Heads failed closed to exact sequential deltanet_hmx */
+    uint32_t nonfinite_in;    /* Heads rejected pre-call on NaN/Inf or out-of-range decay */
+    uint32_t nonfinite_out;   /* Heads rejected post-call on NaN/Inf output or V_tilde */
+    uint32_t scratch_reject;  /* Calls rejected for NULL, unaligned (<128B), or undersized scratch */
+    uint32_t scratch_bytes;   /* Aligned scratch stride used per worker */
+} q4_deltanet_treewy_diag_t;
+
+Q4_TREEWY_STATIC_ASSERT(sizeof(q4_deltanet_treewy_diag_t) == 24u,
+                        "q4_deltanet_treewy_diag_t must be exact 24 bytes");
+
+/* Live multi-head GDN TreeWY verifier (implemented in dsp/deltanet_hmx.c):
+ *   - Non-mutating across all `n_heads_v` (1..32) value heads of `S_heads[n_heads_v, 128, 128]`.
+ *   - Enforces 128-byte scratch alignment, exact scratch byte budget, and pre/post NaN/Inf
+ *     finiteness checks; on ANY failure (or `use_ref != 0`), fails closed cleanly to exact
+ *     sequential `deltanet_hmx` recurrence so zero silent corruption is possible.
+ *   - `h_norm` has layout [K, tok_stride] with q at [0..2047], k at [2048..4095], v at [4096..8191].
+ *   - `g_exp` and `beta` have layout [K, g_stride] / [K, b_stride] (>= n_heads_v per token).
+ *   - `o_out` has layout [K, o_stride] (>= n_heads_v * 128 floats per token). */
+int q4_deltanet_treewy_verify_heads_f32(const float *S_heads,
+                                        uint32_t n_heads_v,
+                                        int grouped_heads,
+                                        const q4_treewy_topo_t *topo,
+                                        const float *h_norm,
+                                        uint32_t tok_stride,
+                                        const float *g_exp,
+                                        uint32_t g_stride,
+                                        const float *beta,
+                                        uint32_t b_stride,
+                                        float *o_out,
+                                        uint32_t o_stride,
+                                        q4_treewy_scratch_t *scratch,
+                                        size_t scratch_bytes,
+                                        int use_ref,
+                                        q4_deltanet_treewy_diag_t *out_diag);
 
 #ifdef __cplusplus
 }

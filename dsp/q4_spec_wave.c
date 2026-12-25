@@ -393,8 +393,8 @@ int q4_wave_logits_to_probs(const float *logits,
     if (!need_sort) {
         double sum_e = 0.0;
         for (uint32_t i = 0u; i < n_finite; ++i) {
-            const double d = (double)vals[i];
-            const double e = (d > -700.0) ? exp(d) : 0.0;
+            const float df = vals[i];
+            const double e = (df > -88.0f) ? (double)expf(df) : 0.0;
             vals[i] = (float)e;
             sum_e += e;
         }
@@ -417,10 +417,10 @@ int q4_wave_logits_to_probs(const float *logits,
     }
 
     double sum_e = 0.0;
-    const double top_scaled = (double)vals[0];
+    const float top_scaled = vals[0];
     for (uint32_t i = 0u; i < kept; ++i) {
-        const double d = (double)vals[i] - top_scaled;
-        const double e = (d > -700.0) ? exp(d) : 0.0;
+        const float df = vals[i] - top_scaled;
+        const double e = (df > -88.0f) ? (double)expf(df) : 0.0;
         vals[i] = (float)e;
         sum_e += e;
     }
@@ -498,6 +498,36 @@ int32_t q4_wave_sample_probs(const float *probs, uint32_t vocab, q4_xoshiro128ss
     return (last_nz >= 0) ? last_nz : q4_wave_argmax_f32(probs, vocab);
 }
 
+/* Exact self-contained FP64 -log(u) for u in (0, 1) (< 2e-14 rel err, bit-identical across
+ * Hexagon ILP32 & ARM64/x86-64 LP64, zero Dinkumware `_Log` UND symbol dependency on cDSP PD!). */
+static double wave_neg_log_open01(double u) {
+    if (!(u > 0.0)) return DBL_MAX;
+    if (u >= 1.0) return 0.0;
+    int exp2 = 0;
+    uint64_t bits = 0ULL;
+    memcpy(&bits, &u, sizeof(bits));
+    if (((bits >> 52) & 0x7FFULL) == 0ULL) {
+        u *= 4503599627370496.0; /* 2^52 normalize subnormals */
+        exp2 -= 52;
+        memcpy(&bits, &u, sizeof(bits));
+    }
+    exp2 += (int)((bits >> 52) & 0x7FFULL) - 1023;
+    const uint64_t mbits = (bits & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL;
+    double m = 0.0;
+    memcpy(&m, &mbits, sizeof(m));
+    if (m >= 1.4142135623730950488) {
+        m *= 0.5;
+        exp2 += 1;
+    }
+    const double t = (m - 1.0) / (m + 1.0);
+    const double s = t * t;
+    const double poly = 1.0 + s * ((1.0 / 3.0) + s * ((1.0 / 5.0) + s * ((1.0 / 7.0)
+                      + s * ((1.0 / 9.0) + s * ((1.0 / 11.0) + s * ((1.0 / 13.0)
+                      + s * (1.0 / 15.0)))))));
+    const double ln_u = 2.0 * t * poly + (double)exp2 * 0.693147180559945309417232121458176568;
+    return (ln_u < 0.0) ? -ln_u : 0.0;
+}
+
 int32_t q4_wave_coupled_gumbel_draw(const float *probs, uint32_t vocab, uint64_t slot_seed) {
     if (!probs || vocab == 0u) return 0;
     /* Exact Exponential-Race / Gumbel-Max identity:
@@ -511,7 +541,7 @@ int32_t q4_wave_coupled_gumbel_draw(const float *probs, uint32_t vocab, uint64_t
         const float p = probs[i];
         if (!(p > 0.0f) || !isfinite(p)) continue;
         const double u = q4_wave_coupled_u01_for_token(slot_seed, i);
-        const double exp1 = -log(u);
+        const double exp1 = wave_neg_log_open01(u);
         const double key = exp1 / (double)p;
         if (!found || key < best_key) {
             best_key = key;

@@ -84,6 +84,8 @@ if [[ "${MODE}" == "host-ref" ]]; then
         "${SCRIPT_DIR}/q4_matmul.c"
         "${SCRIPT_DIR}/q4_engine.c"
         "${SCRIPT_DIR}/deltanet_hmx.c"
+        "${SCRIPT_DIR}/q4_treewy_gdn.c"
+        "${SCRIPT_DIR}/q4_spec_wave.c"
         "${SCRIPT_DIR}/qsa_attn.c"
         "${SCRIPT_DIR}/moe_fused.c"
         "${SCRIPT_DIR}/spec_draft.c"
@@ -91,6 +93,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
         "${SCRIPT_DIR}/vision_vit.c"
     )
     "${HOST_CC}" -O3 -std=gnu11 -fPIC -shared -pthread \
+        -DQ4_TREEWY_LINKED=1 -DQ4_SPEC_WAVE_LINKED=1 \
         -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
         "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" \
         "${HOST_SRCS[@]}" -lm -o "${BUILD_DIR}/libq4_host_ref.so"
@@ -100,6 +103,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
         base="$(basename "${src}" .c)"
         hobj="${BUILD_DIR}/host_obj/${base}.o"
         "${HOST_CC}" -O3 -std=gnu11 -fPIC -pthread \
+            -DQ4_TREEWY_LINKED=1 -DQ4_SPEC_WAVE_LINKED=1 \
             -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
             "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" \
             -c "${src}" -o "${hobj}"
@@ -176,6 +180,8 @@ C_SRCS=(
     "${SCRIPT_DIR}/q4_dsp_main.c"
     "${SCRIPT_DIR}/moe_fused.c"
     "${SCRIPT_DIR}/deltanet_hmx.c"
+    "${SCRIPT_DIR}/q4_treewy_gdn.c"
+    "${SCRIPT_DIR}/q4_spec_wave.c"
     "${SCRIPT_DIR}/qsa_attn.c"
     "${SCRIPT_DIR}/spec_draft.c"
     "${SCRIPT_DIR}/spec_dfly2.c"
@@ -468,6 +474,8 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_decode_regression_s
         "${OBJ_DIR}/q4_engine.o"
         "${OBJ_DIR}/moe_fused.o"
         "${OBJ_DIR}/deltanet_hmx.o"
+        "${OBJ_DIR}/q4_treewy_gdn.o"
+        "${OBJ_DIR}/q4_spec_wave.o"
         "${OBJ_DIR}/qsa_attn.o"
         "${OBJ_DIR}/spec_draft.o"
         "${OBJ_DIR}/spec_dfly2.o"
@@ -489,4 +497,55 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_decode_regression_s
     REG_OUT="$(timeout 600 "${SIM}" "${SIM_MFLAG}" "${REG_ELF}" 2>&1)"
     echo "${REG_OUT}"
     echo "${REG_OUT}" | grep -q "DECODE REG SIM SUMMARY: fails=0"
+fi
+
+if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_treewy_sim.c" ]]; then
+    echo "[sim-treewy] Building & running Hexagon ${SIM_MFLAG} TreeWY + live deltanet_hmx parity suite..."
+    TW_ELF="${BUILD_DIR}/test_treewy_sim_${HEXAGON_ARCH}.elf"
+    TW_OBJS=(
+        "${OBJ_DIR}/q4_iq_tables.o"
+        "${OBJ_DIR}/q4_dequant_ref.o"
+        "${OBJ_DIR}/q4_fitq_ops.o"
+        "${OBJ_DIR}/q4_matmul.o"
+        "${OBJ_DIR}/q4_engine.o"
+        "${OBJ_DIR}/moe_fused.o"
+        "${OBJ_DIR}/deltanet_hmx.o"
+        "${OBJ_DIR}/q4_treewy_gdn.o"
+        "${OBJ_DIR}/q4_spec_wave.o"
+        "${OBJ_DIR}/qsa_attn.o"
+        "${OBJ_DIR}/spec_draft.o"
+        "${OBJ_DIR}/spec_dfly2.o"
+        "${OBJ_DIR}/vision_vit.o"
+        "${OBJ_DIR}/hvx_dequant_iq.o"
+        "${OBJ_DIR}/hmx_gemm_v81.o"
+        "${OBJ_DIR}/hvx_elem_v81.o"
+        "${OBJ_DIR}/hvx_fitq_v81.o"
+        "${OBJ_DIR}/hvx_fitq2_v81.o"
+        "${OBJ_DIR}/hvx_lmhead_w2_v81.o"
+    )
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 -DQ4_TEST_TREEWY_LIVE_DELTANET=1 \
+        -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+        "${INC_FLAGS[@]}" \
+        "${SCRIPT_DIR}/tests_sim/test_treewy_sim.c" \
+        "${TW_OBJS[@]}" \
+        -lhexagon -lm -o "${TW_ELF}"
+    TW_OUT="$(timeout 600 "${SIM}" "${SIM_MFLAG}" "${TW_ELF}" 2>&1)"
+    echo "${TW_OUT}"
+    echo "${TW_OUT}" | grep -q "TREEWY SIM SUMMARY: fails=0"
+fi
+
+if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_spec_wave_sim.c" ]]; then
+    echo "[sim-wave] Building & running Hexagon ${SIM_MFLAG} Spec-Wave + MFD 1+3x5 + TreeWY suite..."
+    SW_ELF="${BUILD_DIR}/test_spec_wave_sim_${HEXAGON_ARCH}.elf"
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 -DQ4_HEXAGON_SIM -DQ4_TEST_SPEC_WAVE_LIVE_TREEWY=1 \
+        -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+        "-I${SCRIPT_DIR}" \
+        "-I${ROOT_DIR}/include" \
+        "${SCRIPT_DIR}/tests_sim/test_spec_wave_sim.c" \
+        "${SCRIPT_DIR}/q4_spec_wave.c" \
+        "${SCRIPT_DIR}/q4_treewy_gdn.c" \
+        -lhexagon -lm -o "${SW_ELF}"
+    SW_OUT="$(timeout 600 "${SIM}" "${SIM_MFLAG}" "${SW_ELF}" 2>&1)"
+    echo "${SW_OUT}"
+    echo "${SW_OUT}" | grep -q "SPEC WAVE SIM SUMMARY: fails=0"
 fi

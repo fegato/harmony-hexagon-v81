@@ -21,11 +21,39 @@
  */
 #include "q4_dsp_internal.h"
 #include "q4_fitq_v81.h"
+#include "q4_spec_wave.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <float.h>
+
+/* Clean linkage bridge: strong on Hexagon cDSP & build_dsp.sh host-ref; weak on
+ * standalone CI host-ref/fuzz TUs that compile spec_dfly2.c without q4_spec_wave.c. */
+#if defined(__hexagon__) || defined(Q4_SPEC_WAVE_LINKED)
+#define DY_SPEC_WAVE_STRONG_LINK 1
+#elif defined(__GNUC__) || defined(__clang__)
+#define DY_SPEC_WAVE_STRONG_LINK 0
+extern int q4_wave_prune_tree_l0_lut(const q4_wave_dspark_cfg_t *cfg,
+                                     const q4_wave_l0_lut_t *l0_lut,
+                                     const uint64_t l0_hot_expert_bitmap[4],
+                                     int32_t anchor_token_id,
+                                     uint32_t n_branches,
+                                     const uint32_t *branch_lens,
+                                     const int32_t *branch_tokens,
+                                     const float *branch_confs,
+                                     uint32_t recent_cold_misses,
+                                     q4_wave_tree_plan_t *out_plan) __attribute__((weak));
+#else
+#define DY_SPEC_WAVE_STRONG_LINK 1
+#endif
+
+typedef struct {
+    uint32_t max_m;
+    uint32_t count;
+    uint32_t tok[Q4_WAVE_TREE_MAX_BRANCHES];
+    float    prob[Q4_WAVE_TREE_MAX_BRANCHES];
+} dy_root_topm_t;
 
 /* =========================================================================
  * 1. Small Utility Helpers (Aligned Alloc, Activations, IEEE CRC32)
@@ -1292,11 +1320,63 @@ static void dy_pick_top2_from_cands(const uint32_t *ids, const float *scores, ui
     *p2_out   = (b2_sc > -FLT_MAX && (b2_sc - b1_sc) > -88.0f) ? (expf(b2_sc - b1_sc) * inv_z) : 0.0f;
 }
 
-/* Exact full-vocab argmax/top2 for debug/A-B mode Q4_DFLY2_DRAFT_EXACT_LMHEAD */
-static int dy_exact_lm_head_1slot(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_full,
-                                  const float *z_row, uint32_t slot_idx, uint32_t step_flags,
-                                  uint32_t *tok1_out, float *p1_out,
-                                  uint32_t *tok2_out, float *p2_out) {
+/* Extract up to max_m <= 4 distinct top candidates + exact softmax probs for MFD root branching. */
+static void dy_pick_topm_from_cands(const uint32_t *ids, const float *scores, uint32_t cnt,
+                                    dy_root_topm_t *out) {
+    if (!out) return;
+    uint32_t m_lim = out->max_m;
+    if (m_lim == 0u || m_lim > Q4_WAVE_TREE_MAX_BRANCHES) m_lim = Q4_WAVE_MFD_DEFAULT_BRANCHES;
+    out->count = 0u;
+    if (!ids || !scores || cnt == 0u) return;
+
+    uint32_t best_id[Q4_WAVE_TREE_MAX_BRANCHES];
+    float    best_sc[Q4_WAVE_TREE_MAX_BRANCHES];
+    uint32_t n_found = 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const float sc = scores[i];
+        const uint32_t id = ids[i];
+        if (!isfinite(sc)) continue;
+        int dup = 0;
+        for (uint32_t k = 0u; k < n_found; ++k) {
+            if (best_id[k] == id) { dup = 1; break; }
+        }
+        if (dup) continue;
+        uint32_t pos = n_found;
+        while (pos > 0u &&
+               (sc > best_sc[pos - 1u] || (sc == best_sc[pos - 1u] && id < best_id[pos - 1u]))) {
+            if (pos < m_lim) {
+                best_sc[pos] = best_sc[pos - 1u];
+                best_id[pos] = best_id[pos - 1u];
+            }
+            pos--;
+        }
+        if (pos < m_lim) {
+            best_sc[pos] = sc;
+            best_id[pos] = id;
+            if (n_found < m_lim) n_found++;
+        }
+    }
+    if (n_found == 0u) return;
+    float z = 0.0f;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        float d = scores[i] - best_sc[0];
+        if (isfinite(d) && d > -88.0f) z += expf(d);
+    }
+    const float inv_z = (z > 0.0f && isfinite(z)) ? (1.0f / z) : 0.0f;
+    out->count = n_found;
+    for (uint32_t k = 0u; k < n_found; ++k) {
+        out->tok[k] = best_id[k];
+        float d = best_sc[k] - best_sc[0];
+        out->prob[k] = (d > -88.0f) ? (expf(d) * inv_z) : 0.0f;
+    }
+}
+
+/* Exact full-vocab argmax/top2 (+ optional top-M MFD root seeds) for Q4_DFLY2_DRAFT_EXACT_LMHEAD */
+static int dy_exact_lm_head_1slot_ex(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_full,
+                                     const float *z_row, uint32_t slot_idx, uint32_t step_flags,
+                                     uint32_t *tok1_out, float *p1_out,
+                                     uint32_t *tok2_out, float *p2_out,
+                                     dy_root_topm_t *topm_out) {
     if (!ctx || !w_full || !w_full->data || !z_row) return Q4_ERR_NOT_INIT;
     const uint32_t V = w_full->n_rows;
     const uint64_t *gmask = ctx->active_grammar_mask;
@@ -1304,8 +1384,12 @@ static int dy_exact_lm_head_1slot(q4_engine_ctx_t *ctx, const q4_tensor_view_t *
     float *chunk_y = (float *)dy_alloc128(256u * sizeof(float));
     if (!chunk_y) return Q4_ERR_INTERNAL;
 
-    uint32_t b1_id = 0u, b2_id = 0u;
-    float    b1_sc = -FLT_MAX, b2_sc = -FLT_MAX;
+    uint32_t m_lim = (topm_out && topm_out->max_m > 0u && topm_out->max_m <= Q4_WAVE_TREE_MAX_BRANCHES)
+                   ? topm_out->max_m : 2u;
+    if (m_lim < 2u) m_lim = 2u;
+    uint32_t best_id[Q4_WAVE_TREE_MAX_BRANCHES] = { 0u, 0u, 0u, 0u };
+    float    best_sc[Q4_WAVE_TREE_MAX_BRANCHES] = { -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
+    uint32_t n_found = 0u;
     uint32_t allowed_cnt = 0u;
 
     for (uint32_t v0 = 0u; v0 < V; v0 += 256u) {
@@ -1316,11 +1400,20 @@ static int dy_exact_lm_head_1slot(q4_engine_ctx_t *ctx, const q4_tensor_view_t *
             if (!q4_gmask_row_allow(gmask, gpos0, slot_idx, vid)) continue;
             allowed_cnt++;
             const float sc = chunk_y[j];
-            if (sc > b1_sc || (sc == b1_sc && vid < b1_id)) {
-                b2_sc = b1_sc; b2_id = b1_id;
-                b1_sc = sc;    b1_id = vid;
-            } else if (sc > b2_sc || (sc == b2_sc && vid < b2_id)) {
-                b2_sc = sc;    b2_id = vid;
+            if (!isfinite(sc)) continue;
+            uint32_t pos = n_found;
+            while (pos > 0u &&
+                   (sc > best_sc[pos - 1u] || (sc == best_sc[pos - 1u] && vid < best_id[pos - 1u]))) {
+                if (pos < m_lim) {
+                    best_sc[pos] = best_sc[pos - 1u];
+                    best_id[pos] = best_id[pos - 1u];
+                }
+                pos--;
+            }
+            if (pos < m_lim) {
+                best_sc[pos] = sc;
+                best_id[pos] = vid;
+                if (n_found < m_lim) n_found++;
             }
         }
     }
@@ -1333,11 +1426,20 @@ static int dy_exact_lm_head_1slot(q4_engine_ctx_t *ctx, const q4_tensor_view_t *
             for (uint32_t j = 0u; j < vn; j++) {
                 const uint32_t vid = v0 + j;
                 const float sc = chunk_y[j];
-                if (sc > b1_sc || (sc == b1_sc && vid < b1_id)) {
-                    b2_sc = b1_sc; b2_id = b1_id;
-                    b1_sc = sc;    b1_id = vid;
-                } else if (sc > b2_sc || (sc == b2_sc && vid < b2_id)) {
-                    b2_sc = sc;    b2_id = vid;
+                if (!isfinite(sc)) continue;
+                uint32_t pos = n_found;
+                while (pos > 0u &&
+                       (sc > best_sc[pos - 1u] || (sc == best_sc[pos - 1u] && vid < best_id[pos - 1u]))) {
+                    if (pos < m_lim) {
+                        best_sc[pos] = best_sc[pos - 1u];
+                        best_id[pos] = best_id[pos - 1u];
+                    }
+                    pos--;
+                }
+                if (pos < m_lim) {
+                    best_sc[pos] = sc;
+                    best_id[pos] = vid;
+                    if (n_found < m_lim) n_found++;
                 }
             }
         }
@@ -1345,6 +1447,7 @@ static int dy_exact_lm_head_1slot(q4_engine_ctx_t *ctx, const q4_tensor_view_t *
 
     /* Second pass for exact softmax normalizer over allowed tokens */
     double z = 0.0;
+    const float b1_sc = (n_found > 0u) ? best_sc[0] : -FLT_MAX;
     for (uint32_t v0 = 0u; v0 < V; v0 += 256u) {
         const uint32_t vn = (v0 + 256u <= V) ? 256u : (V - v0);
         q4_linear_f32(ctx, w_full, z_row, 1u, v0, vn, step_flags, chunk_y, 256u);
@@ -1358,10 +1461,20 @@ static int dy_exact_lm_head_1slot(q4_engine_ctx_t *ctx, const q4_tensor_view_t *
 
     free(chunk_y);
     float inv_z = (z > 0.0 && isfinite(z)) ? (float)(1.0 / z) : 0.0f;
-    *tok1_out = b1_id;
-    *p1_out   = inv_z;
-    *tok2_out = (b2_sc > -FLT_MAX) ? b2_id : b1_id;
-    *p2_out   = (b2_sc > -FLT_MAX && (b2_sc - b1_sc) > -88.0f) ? (expf(b2_sc - b1_sc) * inv_z) : 0.0f;
+    *tok1_out = (n_found > 0u) ? best_id[0] : 0u;
+    *p1_out   = (n_found > 0u) ? inv_z : 0.0f;
+    *tok2_out = (n_found > 1u) ? best_id[1] : *tok1_out;
+    *p2_out   = (n_found > 1u && (best_sc[1] - b1_sc) > -88.0f) ? (expf(best_sc[1] - b1_sc) * inv_z) : 0.0f;
+    if (topm_out) {
+        const uint32_t cap = (topm_out->max_m > 0u && topm_out->max_m <= Q4_WAVE_TREE_MAX_BRANCHES)
+                           ? topm_out->max_m : Q4_WAVE_MFD_DEFAULT_BRANCHES;
+        topm_out->count = (n_found < cap) ? n_found : cap;
+        for (uint32_t k = 0u; k < topm_out->count; ++k) {
+            topm_out->tok[k] = best_id[k];
+            float d = best_sc[k] - b1_sc;
+            topm_out->prob[k] = (d > -88.0f) ? (expf(d) * inv_z) : 0.0f;
+        }
+    }
     return Q4_OK;
 }
 
@@ -1609,6 +1722,7 @@ static int dy_forward_shisuiki(q4_engine_ctx_t *ctx,
                                uint32_t step_flags, uint64_t draft_flags,
                                uint32_t *draft_toks_out, float *draft_probs_out,
                                q4_df2_top2_out_t *top2_out,
+                               dy_root_topm_t *root_topm_out,
                                float *z_b_out, float *z_c_out) {
     q4_dfly2_rt_t *rt = &ctx->dfly2;
     const q4_dfly2_header_t *hdr = &rt->hdr;
@@ -1798,7 +1912,9 @@ static int dy_forward_shisuiki(q4_engine_ctx_t *ctx,
                 float    p1v = 0.0f, p2v = 0.0f;
                 const float *zs = ap->z_b + (size_t)(s + 1u) * H;
                 if (exact_lm) {
-                    int rce = dy_exact_lm_head_1slot(ctx, w_full, zs, s, step_flags, &t1, &p1v, &t2, &p2v);
+                    int rce = dy_exact_lm_head_1slot_ex(ctx, w_full, zs, s, step_flags,
+                                                        &t1, &p1v, &t2, &p2v,
+                                                        (s == 0u) ? root_topm_out : NULL);
                     if (rce != Q4_OK) return rce;
                 } else {
                     const uint32_t *cids = ap->cand_ids + (size_t)s * shortlist_m;
@@ -1806,6 +1922,9 @@ static int dy_forward_shisuiki(q4_engine_ctx_t *ctx,
                                                          step_flags, ap->rerank_scores);
                     if (rcr != Q4_OK) return rcr;
                     dy_pick_top2_from_cands(cids, ap->rerank_scores, cand_cnt[s], &t1, &p1v, &t2, &p2v);
+                    if (s == 0u && root_topm_out) {
+                        dy_pick_topm_from_cands(cids, ap->rerank_scores, cand_cnt[s], root_topm_out);
+                    }
                 }
                 draft_toks_out[s] = t1;
                 if (draft_probs_out) draft_probs_out[s] = p1v;
@@ -2010,8 +2129,9 @@ static int dy_forward_shisuiki(q4_engine_ctx_t *ctx,
             float    p1v = 0.0f, p2v = 0.0f;
             const uint32_t s_idx = slot - 1u;
             if (exact_lm) {
-                int rce = dy_exact_lm_head_1slot(ctx, w_full, ap->sc_z, s_idx, step_flags,
-                                                 &t1, &p1v, &t2, &p2v);
+                int rce = dy_exact_lm_head_1slot_ex(ctx, w_full, ap->sc_z, s_idx, step_flags,
+                                                    &t1, &p1v, &t2, &p2v,
+                                                    (s_idx == 0u) ? root_topm_out : NULL);
                 if (rce != Q4_OK) return rce;
             } else {
                 const uint32_t *cids = ap->cand_ids + (size_t)s_idx * shortlist_m;
@@ -2019,6 +2139,9 @@ static int dy_forward_shisuiki(q4_engine_ctx_t *ctx,
                                                      step_flags, ap->rerank_scores);
                 if (rcr != Q4_OK) return rcr;
                 dy_pick_top2_from_cands(cids, ap->rerank_scores, cand_cnt[s_idx], &t1, &p1v, &t2, &p2v);
+                if (s_idx == 0u && root_topm_out) {
+                    dy_pick_topm_from_cands(cids, ap->rerank_scores, cand_cnt[s_idx], root_topm_out);
+                }
             }
             if (draft_toks_out)  draft_toks_out[s_idx]  = t1;
             if (draft_probs_out) draft_probs_out[s_idx] = p1v;
@@ -2040,6 +2163,7 @@ static int dy_forward_aktor(q4_engine_ctx_t *ctx,
                             uint32_t step_flags, uint64_t draft_flags,
                             uint32_t *draft_toks_out, float *draft_probs_out,
                             q4_df2_top2_out_t *top2_out,
+                            dy_root_topm_t *root_topm_out,
                             float *z_b_out, float *z_c_out) {
     q4_dfly2_rt_t *rt = &ctx->dfly2;
     const q4_dfly2_header_t *hdr = &rt->hdr;
@@ -2216,7 +2340,9 @@ static int dy_forward_aktor(q4_engine_ctx_t *ctx,
                 uint32_t t1 = 0u, t2 = 0u;
                 float    p1v = 0.0f, p2v = 0.0f;
                 if (exact_lm) {
-                    int rce = dy_exact_lm_head_1slot(ctx, w_full, hs, s, step_flags, &t1, &p1v, &t2, &p2v);
+                    int rce = dy_exact_lm_head_1slot_ex(ctx, w_full, hs, s, step_flags,
+                                                        &t1, &p1v, &t2, &p2v,
+                                                        (s == 0u) ? root_topm_out : NULL);
                     if (rce != Q4_OK) return rce;
                 } else {
                     const uint32_t *cids = ap->cand_ids + (size_t)s * shortlist_m;
@@ -2224,6 +2350,9 @@ static int dy_forward_aktor(q4_engine_ctx_t *ctx,
                                                          step_flags, ap->rerank_scores);
                     if (rcr != Q4_OK) return rcr;
                     dy_pick_top2_from_cands(cids, ap->rerank_scores, cand_cnt[s], &t1, &p1v, &t2, &p2v);
+                    if (s == 0u && root_topm_out) {
+                        dy_pick_topm_from_cands(cids, ap->rerank_scores, cand_cnt[s], root_topm_out);
+                    }
                 }
                 draft_toks_out[s] = t1;
                 if (draft_probs_out) draft_probs_out[s] = p1v;
@@ -2356,8 +2485,9 @@ static int dy_forward_aktor(q4_engine_ctx_t *ctx,
             uint32_t t1 = 0u, t2 = 0u;
             float    p1v = 0.0f, p2v = 0.0f;
             if (exact_lm) {
-                int rce = dy_exact_lm_head_1slot(ctx, w_full, ap->sc_z, s_idx, step_flags,
-                                                 &t1, &p1v, &t2, &p2v);
+                int rce = dy_exact_lm_head_1slot_ex(ctx, w_full, ap->sc_z, s_idx, step_flags,
+                                                    &t1, &p1v, &t2, &p2v,
+                                                    (s_idx == 0u) ? root_topm_out : NULL);
                 if (rce != Q4_OK) return rce;
             } else {
                 const uint32_t *cids = ap->cand_ids + (size_t)s_idx * shortlist_m;
@@ -2365,6 +2495,9 @@ static int dy_forward_aktor(q4_engine_ctx_t *ctx,
                                                      step_flags, ap->rerank_scores);
                 if (rcr != Q4_OK) return rcr;
                 dy_pick_top2_from_cands(cids, ap->rerank_scores, cand_cnt[s_idx], &t1, &p1v, &t2, &p2v);
+                if (s_idx == 0u && root_topm_out) {
+                    dy_pick_topm_from_cands(cids, ap->rerank_scores, cand_cnt[s_idx], root_topm_out);
+                }
             }
             if (draft_toks_out)  draft_toks_out[s_idx]  = t1;
             if (draft_probs_out) draft_probs_out[s_idx] = p1v;
@@ -2380,14 +2513,15 @@ static int dy_forward_aktor(q4_engine_ctx_t *ctx,
  * 8. Public Block Reference & IPC Command Entrypoints
  * ========================================================================= */
 
-int q4_dfly2_draft_block_ref(q4_engine_ctx_t *ctx,
-                             uint32_t anchor_tok, uint32_t anchor_pos,
-                             const float *anchor_emb_opt, const float *prev_h_opt,
-                             uint32_t ndraft, uint32_t shortlist_m,
-                             uint32_t step_flags, uint64_t draft_flags,
-                             uint32_t *draft_toks_out, float *draft_probs_out,
-                             q4_df2_top2_out_t *top2_out,
-                             float *z_b_out, float *z_c_out, q4_prof_t *prof) {
+static int dy_draft_block_internal(q4_engine_ctx_t *ctx,
+                                   uint32_t anchor_tok, uint32_t anchor_pos,
+                                   const float *anchor_emb_opt, const float *prev_h_opt,
+                                   uint32_t ndraft, uint32_t shortlist_m,
+                                   uint32_t step_flags, uint64_t draft_flags,
+                                   uint32_t *draft_toks_out, float *draft_probs_out,
+                                   q4_df2_top2_out_t *top2_out,
+                                   dy_root_topm_t *root_topm_out,
+                                   float *z_b_out, float *z_c_out, q4_prof_t *prof) {
     if (!ctx || !ctx->dfly2.loaded || !ctx->dfly2.arena) return Q4_ERR_NOT_INIT;
     const q4_dfly2_rt_t *rt = &ctx->dfly2;
     const q4_dfly2_header_t *hdr = &rt->hdr;
@@ -2426,7 +2560,7 @@ int q4_dfly2_draft_block_ref(q4_engine_ctx_t *ctx,
         rc = dy_forward_shisuiki(ctx, &ap, anchor_tok, anchor_pos, anchor_emb, ph4,
                                  ndraft, shortlist_m, step_flags, draft_flags,
                                  draft_toks_out, draft_probs_out, top2_out,
-                                 z_b_out, z_c_out);
+                                 root_topm_out, z_b_out, z_c_out);
     } else if (hdr->variant_id == Q4_DFLY2_VARIANT_AKTOR_5L) {
         const float *ph1 = prev_h_opt;
         if (!ph1) {
@@ -2440,11 +2574,182 @@ int q4_dfly2_draft_block_ref(q4_engine_ctx_t *ctx,
         rc = dy_forward_aktor(ctx, &ap, anchor_tok, anchor_pos, anchor_emb, ph1, NULL,
                               ndraft, shortlist_m, step_flags, draft_flags,
                               draft_toks_out, draft_probs_out, top2_out,
-                              z_b_out, z_c_out);
+                              root_topm_out, z_b_out, z_c_out);
     }
 
     if (prof) prof->dflash2_pcycles += q4_read_pcycles() - c0;
     return rc;
+}
+
+int q4_dfly2_draft_block_ref(q4_engine_ctx_t *ctx,
+                             uint32_t anchor_tok, uint32_t anchor_pos,
+                             const float *anchor_emb_opt, const float *prev_h_opt,
+                             uint32_t ndraft, uint32_t shortlist_m,
+                             uint32_t step_flags, uint64_t draft_flags,
+                             uint32_t *draft_toks_out, float *draft_probs_out,
+                             q4_df2_top2_out_t *top2_out,
+                             float *z_b_out, float *z_c_out, q4_prof_t *prof) {
+    return dy_draft_block_internal(ctx, anchor_tok, anchor_pos, anchor_emb_opt, prev_h_opt,
+                                   ndraft, shortlist_m, step_flags, draft_flags,
+                                   draft_toks_out, draft_probs_out, top2_out, NULL,
+                                   z_b_out, z_c_out, prof);
+}
+
+static int dy_prune_tree_l0_safe(const q4_wave_dspark_cfg_t *cfg,
+                                 const q4_wave_l0_lut_t *l0_lut,
+                                 const uint64_t l0_hot_bm[4],
+                                 int32_t anchor_tok,
+                                 uint32_t n_branches,
+                                 const uint32_t *branch_lens,
+                                 const int32_t *branch_tokens,
+                                 const float *branch_confs,
+                                 uint32_t recent_cold_misses,
+                                 q4_wave_tree_plan_t *out_plan) {
+#if DY_SPEC_WAVE_STRONG_LINK
+    return q4_wave_prune_tree_l0_lut(cfg, l0_lut, l0_hot_bm, anchor_tok,
+                                     n_branches, branch_lens, branch_tokens,
+                                     branch_confs, recent_cold_misses, out_plan);
+#else
+    typedef int (*prune_fn_t)(const q4_wave_dspark_cfg_t *, const q4_wave_l0_lut_t *,
+                              const uint64_t[4], int32_t, uint32_t, const uint32_t *,
+                              const int32_t *, const float *, uint32_t, q4_wave_tree_plan_t *);
+    prune_fn_t fn = q4_wave_prune_tree_l0_lut;
+    if (fn != NULL) {
+        return fn(cfg, l0_lut, l0_hot_bm, anchor_tok, n_branches, branch_lens,
+                  branch_tokens, branch_confs, recent_cold_misses, out_plan);
+    }
+    /* Minimal standalone fallback packing when linked without q4_spec_wave.c in CI fuzz */
+    memset(out_plan, 0, sizeof(*out_plan));
+    out_plan->tokens[0] = anchor_tok;
+    out_plan->parent[0] = Q4_WAVE_TREE_NO_PARENT;
+    out_plan->branch_id[0] = Q4_WAVE_TREE_NO_PARENT;
+    uint32_t idx = 1u;
+    uint32_t max_d = 0u;
+    uint32_t act_m = 0u;
+    for (uint32_t m = 0u; m < n_branches && m < Q4_WAVE_TREE_MAX_BRANCHES; ++m) {
+        uint32_t bl = branch_lens[m];
+        if (bl > Q4_SPEC_WAVE_MAX_DRAFT) bl = Q4_SPEC_WAVE_MAX_DRAFT;
+        uint32_t kept = 0u;
+        for (uint32_t r = 0u; r < bl && idx < Q4_SPEC_WAVE_MAX_K; ++r) {
+            out_plan->tokens[idx] = branch_tokens[(size_t)m * Q4_SPEC_WAVE_MAX_DRAFT + r];
+            out_plan->parent[idx] = (r == 0u) ? 0u : (uint8_t)(idx - 1u);
+            out_plan->branch_id[idx] = (uint8_t)m;
+            idx++;
+            kept++;
+        }
+        out_plan->kept_lens[m] = kept;
+        if (kept > 0u) act_m++;
+        if (kept > max_d) max_d = kept;
+    }
+    out_plan->chosen_m = act_m;
+    out_plan->chosen_depth = max_d;
+    out_plan->chosen_k = idx;
+    return Q4_WAVE_OK;
+#endif
+}
+
+/* V8 Live M=3 Multi-Future Drafting (1+3x5 -> K=16) Helper on top of DFly2 Zero-KV QSA:
+ *   1. Runs primary DFly2 pass for anchor_tok to obtain branch 0 [d tokens] + top-M distinct
+ *      root future seeds (r_0..r_{M-1}) with exact softmax probabilities.
+ *   2. For each sibling root seed r_m (m = 1..M-1), drafts d-1 continuation tokens from
+ *      position anchor_pos + 1 via DFly2 (0 extra KV RAM!).
+ *   3. Invokes 2D Expert-Activation Footprint + optional 48 KiB L0 LUT cold-miss pruner
+ *      (`q4_wave_prune_tree_l0_lut`) to emit a compact parent-indexed K <= 16 tree ready
+ *      for TreeWY GDN verification and exact 0.000% TVD `q4_wave_verify_tree_exact`! */
+static __attribute__((noinline)) int dy_draft_mfd_tree_impl(
+        q4_engine_ctx_t *ctx,
+        uint32_t anchor_tok, uint32_t anchor_pos,
+        const float *anchor_emb_opt, const float *prev_h_opt,
+        uint32_t n_branches, uint32_t branch_depth,
+        uint32_t shortlist_m, uint32_t step_flags, uint64_t draft_flags,
+        const q4_wave_dspark_cfg_t *dspark_cfg_opt,
+        const q4_wave_l0_lut_t *l0_lut_opt,
+        const uint64_t l0_hot_bm_opt[4],
+        uint32_t recent_cold_misses,
+        q4_wave_tree_plan_t *out_plan,
+        q4_prof_t *prof) {
+    if (!ctx || !ctx->dfly2.loaded || !ctx->dfly2.arena || !out_plan) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (n_branches == 0u) n_branches = Q4_WAVE_MFD_DEFAULT_BRANCHES;
+    if (n_branches > Q4_WAVE_TREE_MAX_BRANCHES) n_branches = Q4_WAVE_TREE_MAX_BRANCHES;
+    if (branch_depth == 0u) branch_depth = Q4_WAVE_MFD_DEFAULT_DEPTH;
+    if (branch_depth > Q4_DFLY2_MAX_DRAFT) branch_depth = Q4_DFLY2_MAX_DRAFT;
+    if (branch_depth > (Q4_SPEC_WAVE_MAX_K - 1u) / n_branches) {
+        branch_depth = (Q4_SPEC_WAVE_MAX_K - 1u) / n_branches;
+    }
+    if (branch_depth == 0u) branch_depth = 1u;
+
+    uint32_t b0_toks[Q4_DFLY2_MAX_DRAFT];
+    float    b0_probs[Q4_DFLY2_MAX_DRAFT];
+    memset(b0_toks, 0, sizeof(b0_toks));
+    memset(b0_probs, 0, sizeof(b0_probs));
+
+    dy_root_topm_t root_topm;
+    memset(&root_topm, 0, sizeof(root_topm));
+    root_topm.max_m = n_branches;
+
+    const uint64_t base_dflags = draft_flags & ~Q4_DFLY2_DRAFT_MFD_TREE;
+    int rc = dy_draft_block_internal(ctx, anchor_tok, anchor_pos, anchor_emb_opt, prev_h_opt,
+                                     branch_depth, shortlist_m, step_flags, base_dflags,
+                                     b0_toks, b0_probs, NULL, &root_topm, NULL, NULL, prof);
+    if (rc != Q4_OK) return rc;
+
+    uint32_t active_m = (root_topm.count > 0u) ? root_topm.count : 1u;
+    if (active_m > n_branches) active_m = n_branches;
+
+    uint32_t branch_lens[Q4_WAVE_TREE_MAX_BRANCHES];
+    int32_t  branch_tokens[Q4_WAVE_TREE_MAX_BRANCHES * Q4_SPEC_WAVE_MAX_DRAFT];
+    float    branch_confs[Q4_WAVE_TREE_MAX_BRANCHES * Q4_SPEC_WAVE_MAX_DRAFT];
+    memset(branch_lens, 0, sizeof(branch_lens));
+    memset(branch_tokens, 0, sizeof(branch_tokens));
+    memset(branch_confs, 0, sizeof(branch_confs));
+
+    /* Branch 0: primary future straight from Pass 0 */
+    branch_lens[0] = branch_depth;
+    for (uint32_t r = 0u; r < branch_depth; ++r) {
+        branch_tokens[r] = (int32_t)b0_toks[r];
+        branch_confs[r]  = (r == 0u && root_topm.count > 0u) ? root_topm.prob[0] : b0_probs[r];
+    }
+
+    /* Sibling futures m = 1..active_m-1: seed from distinct top-M root token r_m */
+    for (uint32_t m = 1u; m < active_m; ++m) {
+        const size_t base = (size_t)m * Q4_SPEC_WAVE_MAX_DRAFT;
+        const uint32_t seed_tok = root_topm.tok[m];
+        branch_tokens[base + 0u] = (int32_t)seed_tok;
+        branch_confs[base + 0u]  = root_topm.prob[m];
+        branch_lens[m]           = 1u;
+
+        if (branch_depth > 1u) {
+            uint32_t cont_toks[Q4_DFLY2_MAX_DRAFT];
+            float    cont_probs[Q4_DFLY2_MAX_DRAFT];
+            memset(cont_toks, 0, sizeof(cont_toks));
+            memset(cont_probs, 0, sizeof(cont_probs));
+            const uint32_t cont_n = branch_depth - 1u;
+            int crc = dy_draft_block_internal(ctx, seed_tok, anchor_pos + 1u, NULL, prev_h_opt,
+                                              cont_n, shortlist_m, step_flags, base_dflags,
+                                              cont_toks, cont_probs, NULL, NULL, NULL, NULL, prof);
+            if (crc == Q4_OK) {
+                for (uint32_t r = 0u; r < cont_n; ++r) {
+                    branch_tokens[base + 1u + r] = (int32_t)cont_toks[r];
+                    branch_confs[base + 1u + r]  = cont_probs[r];
+                }
+                branch_lens[m] = branch_depth;
+            }
+        }
+    }
+
+    q4_wave_dspark_cfg_t dcfg;
+    if (dspark_cfg_opt) {
+        dcfg = *dspark_cfg_opt;
+    } else {
+        q4_wave_dspark_cfg_default(&dcfg, true);
+    }
+
+    int prc = dy_prune_tree_l0_safe(&dcfg, l0_lut_opt, l0_hot_bm_opt, (int32_t)anchor_tok,
+                                    active_m, branch_lens, branch_tokens, branch_confs,
+                                    recent_cold_misses, out_plan);
+    return (prc == Q4_WAVE_OK) ? Q4_OK : Q4_ERR_INVALID_ARG;
 }
 
 int q4_dfly2_draft_cmd(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) {
@@ -2510,6 +2815,68 @@ int q4_dfly2_draft_cmd(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl)
     ctx->active_grammar_mask = (!gpu_lm && cmd->grammar_mask_vaddr != 0ULL)
                              ? (const uint64_t *)(uintptr_t)cmd->grammar_mask_vaddr : NULL;
     ctx->active_grammar_mask_pos0_only = ((cmd->arg[7] & Q4_DF2_ARG7_GMASK_POS0_ONLY) != 0ULL) ? 1u : 0u;
+
+    /* V8 Opt-in M=3 Multi-Future Drafting (1+3x5 -> K=16) path.
+     * Legacy V6/V7 single-chain callers leave Q4_DFLY2_DRAFT_MFD_TREE == 0 -> 100% unchanged! */
+    if (!gpu_lm && (draft_flags & Q4_DFLY2_DRAFT_MFD_TREE) != 0ULL) {
+        uint32_t m_br = 0u, d_br = 0u, cold_m = 0u;
+        bool is_16gb = true;
+        q4_wave_mfd_unpack_arg4(cmd->arg[4], &m_br, &d_br, &cold_m, &is_16gb);
+        q4_wave_dspark_cfg_t dcfg;
+        q4_wave_dspark_cfg_default(&dcfg, is_16gb);
+        if (!is_16gb) dcfg.max_k = Q4_SPEC_WAVE_MAX_K;
+        const q4_wave_l0_lut_t *l0_lut = NULL;
+        const uint64_t *l0_bm = NULL;
+        if (cmd->arg[6] != 0ULL) {
+            l0_lut = (const q4_wave_l0_lut_t *)(uintptr_t)cmd->arg[6];
+            l0_bm  = (const uint64_t *)((const uint8_t *)l0_lut + sizeof(q4_wave_l0_lut_t));
+        }
+        q4_wave_tree_plan_t plan;
+        memset(&plan, 0, sizeof(plan));
+        int mrc = dy_draft_mfd_tree_impl(ctx, cmd->anchor_token_id, cmd->pos_start,
+                                         anchor_emb, prev_h_opt, m_br, d_br, shortlist_m,
+                                         cmd->flags, draft_flags, &dcfg, l0_lut, l0_bm,
+                                         cold_m, &plan, cpl ? &cpl->prof : NULL);
+        ctx->active_grammar_mask           = prev_gmask;
+        ctx->active_grammar_mask_pos0_only = prev_gpos0;
+        if (mrc != Q4_OK) return mrc;
+
+        const uint32_t n_draft_out = (plan.chosen_k > 1u) ? (plan.chosen_k - 1u) : 0u;
+        if (cmd->out_tokens_vaddr != 0ULL && n_draft_out > 0u) {
+            uint32_t *dst_t = (uint32_t *)(uintptr_t)cmd->out_tokens_vaddr;
+            for (uint32_t i = 0u; i < n_draft_out && i < Q4_SPEC_WAVE_MAX_DRAFT; ++i) {
+                dst_t[i] = (uint32_t)plan.tokens[1u + i];
+            }
+        }
+        if (cmd->aux_vaddr != 0ULL && cmd->arg[5] >= (uint64_t)sizeof(q4_wave_tree_plan_t)) {
+            memcpy((void *)(uintptr_t)cmd->aux_vaddr, &plan, sizeof(plan));
+        }
+        if (cpl) {
+            cpl->n_out           = n_draft_out;
+            cpl->out_seq_len     = ctx->state->seq_len;
+            cpl->out_mtp_seq_len = ctx->state->mtp_seq_len;
+            cpl->out_df_ctx_len  = ctx->state->df_ctx_len;
+            cpl->flags          |= Q4_CPL_FLAG_MFD_TREE | Q4_CPL_FLAG_GREEDY_INLINE;
+            cpl->out_val[0]      = (uint64_t)(plan.chosen_k & 0xFFu)
+                                 | ((uint64_t)(plan.chosen_m & 0xFFu) << 8)
+                                 | ((uint64_t)(plan.chosen_depth & 0xFFu) << 16)
+                                 | ((uint64_t)(plan.pruned_nodes & 0xFFu) << 24)
+                                 | ((uint64_t)hdr->variant_id << 32)
+                                 | ((uint64_t)ctx->dfly2.last_used_w2 << 40);
+            uint64_t p_lo = 0ULL, p_hi = 0ULL;
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                p_lo |= ((uint64_t)plan.parent[i]) << (8u * i);
+                p_hi |= ((uint64_t)plan.parent[8u + i]) << (8u * i);
+            }
+            cpl->out_val[1] = p_lo;
+            cpl->out_val[2] = p_hi;
+            cpl->out_val[3] = (n_draft_out > 0u) ? (uint64_t)(uint32_t)plan.tokens[n_draft_out] : 0ULL;
+            for (uint32_t i = 0u; i < 8u && i < n_draft_out; ++i) {
+                cpl->greedy_toks[i] = (uint32_t)plan.tokens[1u + i];
+            }
+        }
+        return Q4_OK;
+    }
 
     int rc = q4_dfly2_draft_block_ref(ctx, cmd->anchor_token_id, cmd->pos_start,
                                       anchor_emb, prev_h_opt, ndraft, shortlist_m,

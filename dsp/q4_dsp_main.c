@@ -12,6 +12,8 @@
 #include "q4_smmu_quarantine.h"
 #include "q4_dcvs.h"
 #include "q4_dsp.h"
+#include "q4_treewy_gdn.h"
+#include "q4_spec_wave.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -1495,6 +1497,224 @@ static inline void q4_sync_ring_state(q4_ipc_ring_t *ring, const q4_state_desc_t
     q4_dcache_clean(&ring->state, sizeof(ring->state));
 }
 
+/* ---- V8 Persistent Autonomous Multi-Step Spec-Wave Live Backend (Q4_OP_AUTONOMOUS_SPEC_WAVE) ---- */
+typedef struct {
+    q4_dsp_session_t *sess;
+    q4_ipc_ring_t    *ring;
+    const q4_cmd_t   *orig_cmd;
+    uint32_t          step_flags;
+} q4_dsp_wave_ctx_t;
+
+static int q4_dsp_wave_draft_common(q4_dsp_wave_ctx_t *wc,
+                                    int32_t anchor_tok, uint32_t seq_pos,
+                                    uint32_t max_draft, uint32_t vocab_size,
+                                    int32_t *out_draft_toks, float *out_confs,
+                                    int *out_has_q_probs) {
+    if (out_has_q_probs) *out_has_q_probs = 0;
+    if (!wc || !wc->sess || !out_draft_toks || !out_confs || max_draft == 0u || anchor_tok < 0) {
+        return 0;
+    }
+    q4_engine_ctx_t *eng = &wc->sess->engine;
+    uint32_t nd = max_draft;
+    if (nd > Q4_DFLY2_MAX_DRAFT) nd = Q4_DFLY2_MAX_DRAFT;
+    uint32_t u32_toks[Q4_DFLY2_MAX_DRAFT];
+    memset(u32_toks, 0, sizeof(u32_toks));
+
+    if (eng->dfly2.loaded) {
+        int rc = q4_dfly2_draft_block_ref(eng, (uint32_t)anchor_tok, seq_pos,
+                                          NULL, NULL, nd, Q4_DFLY2_DEFAULT_SHORTLIST_M,
+                                          wc->step_flags, 0ULL, u32_toks, out_confs,
+                                          NULL, NULL, NULL, NULL);
+        if (rc != Q4_OK) return 0;
+        for (uint32_t i = 0u; i < nd; ++i) {
+            if (u32_toks[i] >= vocab_size) return (int)i;
+            out_draft_toks[i] = (int32_t)u32_toks[i];
+        }
+        return (int)nd;
+    }
+
+    if (eng->df_hdr != NULL && eng->state && eng->state->df_kv_ring_vaddr != 0ULL) {
+        q4_cmd_t dcmd;
+        q4_cpl_t dcpl;
+        memset(&dcmd, 0, sizeof(dcmd));
+        memset(&dcpl, 0, sizeof(dcpl));
+        dcmd.opcode           = Q4_OP_DFLASH2_DRAFT;
+        dcmd.flags            = wc->step_flags;
+        dcmd.pos_start        = seq_pos;
+        dcmd.anchor_token_id  = (uint32_t)anchor_tok;
+        dcmd.draft_steps      = nd;
+        dcmd.out_tokens_vaddr = (uint64_t)(uintptr_t)u32_toks;
+        dcmd.top16_vals_vaddr = (uint64_t)(uintptr_t)out_confs;
+        int rc = q4_spec_dflash2_draft(eng, &dcmd, &dcpl);
+        if (rc != Q4_OK) return 0;
+        for (uint32_t i = 0u; i < nd; ++i) {
+            if (u32_toks[i] >= vocab_size) return (int)i;
+            out_draft_toks[i] = (int32_t)u32_toks[i];
+        }
+        return (int)nd;
+    }
+
+    /* No drafter loaded -> clean K=1 anchor-only step (100% backwards compatible). */
+    return 0;
+}
+
+static int q4_dsp_wave_draft_s1(void *user, int32_t anchor_tok, uint32_t seq_pos,
+                                uint32_t max_draft, uint32_t vocab_size, uint64_t step_seed,
+                                int32_t *out_draft_toks, float *out_confs,
+                                float *out_q_probs, int *out_has_q_probs) {
+    (void)step_seed;
+    (void)out_q_probs;
+    return q4_dsp_wave_draft_common((q4_dsp_wave_ctx_t *)user, anchor_tok, seq_pos,
+                                    max_draft, vocab_size, out_draft_toks, out_confs,
+                                    out_has_q_probs);
+}
+
+static int q4_dsp_wave_draft_s2(void *user, int32_t s1_last_tok, uint32_t seq_pos_s2,
+                                uint32_t max_draft_s2, uint32_t vocab_size, uint64_t step_seed,
+                                int32_t *out_draft_toks, float *out_confs,
+                                float *out_q_probs, int *out_has_q_probs) {
+    (void)step_seed;
+    (void)out_q_probs;
+    return q4_dsp_wave_draft_common((q4_dsp_wave_ctx_t *)user, s1_last_tok, seq_pos_s2,
+                                    max_draft_s2, vocab_size, out_draft_toks, out_confs,
+                                    out_has_q_probs);
+}
+
+static int q4_dsp_wave_verify_trunk(void *user, const int32_t *tokens_k, uint32_t k,
+                                    uint32_t seq_pos, uint32_t vocab_size, float *out_logits_k,
+                                    uint32_t *out_miss_layer, uint32_t *out_miss_expert,
+                                    uint32_t *out_cold_misses) {
+    q4_dsp_wave_ctx_t *wc = (q4_dsp_wave_ctx_t *)user;
+    if (!wc || !wc->sess || !tokens_k || !out_logits_k || k == 0u || k > Q4_SPEC_WAVE_MAX_K) {
+        return Q4_WAVE_ERR_INVALID_ARG;
+    }
+    if (out_miss_layer)  *out_miss_layer  = 0u;
+    if (out_miss_expert) *out_miss_expert = 0u;
+    if (out_cold_misses) *out_cold_misses = 0u;
+
+    uint32_t u32_toks[Q4_SPEC_WAVE_MAX_K];
+    for (uint32_t i = 0u; i < k; ++i) {
+        if (tokens_k[i] < 0 || (uint32_t)tokens_k[i] >= vocab_size) {
+            return Q4_WAVE_ERR_INVALID_ARG;
+        }
+        u32_toks[i] = (uint32_t)tokens_k[i];
+    }
+
+    q4_cmd_t vcmd;
+    q4_cpl_t vcpl;
+    memset(&vcmd, 0, sizeof(vcmd));
+    memset(&vcpl, 0, sizeof(vcpl));
+    vcmd.opcode           = Q4_OP_FORWARD_TRUNK;
+    vcmd.batch_k          = k;
+    vcmd.pos_start        = seq_pos;
+    vcmd.flags            = wc->step_flags | Q4_STEP_FLAG_VERIFY_NOMUT |
+                            Q4_STEP_FLAG_COMPUTE_LOGITS | Q4_STEP_FLAG_ALL_LOGITS |
+                            Q4_STEP_FLAG_SYNC_ONLY_MISS;
+    vcmd.tokens_vaddr     = (uint64_t)(uintptr_t)u32_toks;
+    vcmd.logits_out_vaddr = (uint64_t)(uintptr_t)out_logits_k;
+
+    int rc = q4_engine_forward_trunk(&wc->sess->engine, &vcmd, &vcpl);
+    if (out_cold_misses) *out_cold_misses = vcpl.prof.exp_misses;
+    if (rc == Q4_OK) return Q4_WAVE_VERIFY_OK;
+    if (vcpl.prof.exp_misses > 0u) {
+        if (wc->ring && wc->ring->miss_mb.n_misses > 0u) {
+            if (out_miss_layer)  *out_miss_layer  = wc->ring->miss_mb.entries[0].layer_id;
+            if (out_miss_expert) *out_miss_expert = wc->ring->miss_mb.entries[0].expert_id;
+        }
+        return Q4_WAVE_VERIFY_COLD_MISS;
+    }
+    return Q4_WAVE_ERR_INTERNAL;
+}
+
+static int q4_dsp_wave_commit(void *user, uint32_t seq_pos, uint32_t n_keep, int32_t next_anchor) {
+    (void)seq_pos;
+    (void)next_anchor;
+    q4_dsp_wave_ctx_t *wc = (q4_dsp_wave_ctx_t *)user;
+    if (!wc || !wc->sess) return Q4_WAVE_ERR_INVALID_ARG;
+    int rc = q4_engine_commit_state(&wc->sess->engine, n_keep);
+    return (rc == Q4_OK) ? Q4_WAVE_OK : Q4_WAVE_ERR_INTERNAL;
+}
+
+static uint64_t q4_dsp_wave_now_us(void *user) {
+    (void)user;
+    return HAP_perf_get_time_us();
+}
+
+static uint64_t q4_dsp_wave_read_pcycles(void *user) {
+    (void)user;
+    return HAP_perf_get_pcycles();
+}
+
+static __attribute__((noinline)) int32_t q4_dsp_exec_spec_wave(
+        q4_dsp_session_t *s, q4_ipc_ring_t *ring,
+        const q4_cmd_t *cmd, q4_cpl_t *cpl) {
+    if (!s || !s->initialized || !s->engine.ready) return Q4_ERR_NOT_INIT;
+    if (!cmd || cmd->aux_vaddr == 0ULL || cmd->logits_out_vaddr == 0ULL) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    q4_wave_shm_t *shm = (q4_wave_shm_t *)(uintptr_t)cmd->aux_vaddr;
+    q4_dcache_invalidate(shm, sizeof(*shm));
+    if (shm->ctrl.magic != Q4_SPEC_WAVE_MAGIC ||
+        shm->ctrl.version != Q4_SPEC_WAVE_ABI_VERSION ||
+        shm->ctrl.opcode != Q4_OP_AUTONOMOUS_SPEC_WAVE) {
+        return Q4_ERR_BAD_MAGIC;
+    }
+    const uint32_t vocab = shm->sample_cfg.vocab_size;
+    const uint32_t lm_v  = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+    if (vocab == 0u || (lm_v > 0u && vocab != lm_v) || vocab > 524288u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    float    *p_probs = (float *)memalign(128u, (size_t)vocab * sizeof(float));
+    float    *w_vals  = (vocab > 256u) ? (float *)memalign(128u, (size_t)vocab * sizeof(float)) : NULL;
+    uint32_t *w_ids   = (vocab > 256u) ? (uint32_t *)memalign(128u, (size_t)vocab * sizeof(uint32_t)) : NULL;
+    if (!p_probs || (vocab > 256u && (!w_vals || !w_ids))) {
+        free(p_probs);
+        free(w_vals);
+        free(w_ids);
+        return Q4_ERR_INTERNAL;
+    }
+
+    q4_wave_scratch_t wscratch;
+    memset(&wscratch, 0, sizeof(wscratch));
+    wscratch.vocab_cap     = vocab;
+    wscratch.target_logits = (float *)(uintptr_t)cmd->logits_out_vaddr;
+    wscratch.p_probs_tmp   = p_probs;
+    wscratch.work_vals     = w_vals;
+    wscratch.work_ids      = w_ids;
+
+    q4_dsp_wave_ctx_t wctx;
+    wctx.sess       = s;
+    wctx.ring       = ring;
+    wctx.orig_cmd   = cmd;
+    wctx.step_flags = cmd->flags & (Q4_STEP_FLAG_USE_HMX | Q4_STEP_FLAG_REF_C_KERNELS |
+                                    Q4_STEP_FLAG_NOP_PERTURB | Q4_STEP_FLAG_TAPS_DSP_LOCAL);
+
+    q4_spec_wave_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.draft_stage1    = q4_dsp_wave_draft_s1;
+    ops.draft_stage2    = q4_dsp_wave_draft_s2;
+    ops.verify_trunk    = q4_dsp_wave_verify_trunk;
+    ops.commit_rollback = q4_dsp_wave_commit;
+    ops.now_us          = q4_dsp_wave_now_us;
+    ops.read_pcycles    = q4_dsp_wave_read_pcycles;
+
+    int wrc = q4_spec_wave_execute(shm, &ops, &wctx, &wscratch);
+    q4_dcache_clean(shm, sizeof(*shm));
+    free(p_probs);
+    free(w_vals);
+    free(w_ids);
+
+    if (cpl) {
+        cpl->n_out      = shm->result.total_emitted;
+        cpl->out_val[0] = (uint64_t)shm->result.exit_reason;
+        cpl->out_val[1] = (uint64_t)shm->result.steps_executed;
+        cpl->out_val[2] = (uint64_t)shm->result.rtt_saved_count;
+        cpl->out_val[3] = (uint64_t)(uint32_t)shm->result.final_anchor_token;
+    }
+    return (wrc == Q4_WAVE_OK) ? Q4_OK : wrc;
+}
+
 /* ---- Atomic command dispatcher for q4_ipc_ring_t (caller holds HVX 128B lock!) ---- */
 static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                             const q4_cmd_t *cmd, q4_cpl_t *cpl, int have_hvx_lock) {
@@ -1521,6 +1741,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 break;
             case Q4_OP_DFLASH2_DRAFT:
             case Q4_OP_SPEC_COMMIT_AND_DRAFT:
+            case Q4_OP_AUTONOMOUS_SPEC_WAVE:
                 pace_tok = (cmd->batch_k > 0u) ? cmd->batch_k : 1u;
                 break;
             default:
@@ -1551,6 +1772,8 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                               Q4_DSP_CAP_HC_FFN_PREFETCH |
                               Q4_DSP_CAP_DFLY2 |
                               Q4_DSP_CAP_IDLE_DEEP_SLEEP |
+                              Q4_DSP_CAP_TREEWY_GDN |
+                              Q4_DSP_CAP_SPEC_WAVE_MFD |
                               (s->vtcm.is_v85_12mb ? Q4_DSP_CAP_V85_12MB_VTCM : 0u);
             break;
         case Q4_OP_INIT: {
@@ -2503,14 +2726,24 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                                              (size_t)Q4_GRAMMAR_MASK_BYTES(Vg));
                     }
                 }
+                if ((cmd->arg[3] & Q4_DFLY2_DRAFT_MFD_TREE) != 0ULL && cmd->arg[6] != 0ULL) {
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->arg[6],
+                                         sizeof(q4_wave_l0_lut_t) + 32u);
+                }
                 st = q4_dfly2_draft_cmd(&s->engine, cmd, cpl);
                 if (st == Q4_OK) {
+                    const int is_mfd = ((cpl->flags & Q4_CPL_FLAG_MFD_TREE) != 0u) ? 1 : 0;
                     uint32_t nd = cpl->n_out ? cpl->n_out : Q4_DFLY2_MAX_DRAFT;
-                    if (nd > Q4_DFLY2_MAX_DRAFT) nd = Q4_DFLY2_MAX_DRAFT;
-                    if ((cpl->flags & Q4_CPL_FLAG_DRAFT_TOP2) && cmd->aux_vaddr != 0ULL) {
+                    const uint32_t nd_lim = is_mfd ? Q4_SPEC_WAVE_MAX_DRAFT : Q4_DFLY2_MAX_DRAFT;
+                    if (nd > nd_lim) nd = nd_lim;
+                    if (is_mfd && cmd->aux_vaddr != 0ULL &&
+                        cmd->arg[5] >= (uint64_t)sizeof(q4_wave_tree_plan_t)) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->aux_vaddr,
+                                        sizeof(q4_wave_tree_plan_t));
+                    } else if ((cpl->flags & Q4_CPL_FLAG_DRAFT_TOP2) && cmd->aux_vaddr != 0ULL) {
                         q4_dcache_clean((const uint8_t *)(uintptr_t)cmd->aux_vaddr + 384u, 128u);
                     }
-                    if (cmd->hidden_out_vaddr != 0ULL) {
+                    if (!is_mfd && cmd->hidden_out_vaddr != 0ULL) {
                         q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
                                         (size_t)nd * H * sizeof(float));
                     }
@@ -2518,12 +2751,16 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                         q4_dcache_clean((const void *)(uintptr_t)cmd->out_tokens_vaddr,
                                         (size_t)nd * sizeof(uint32_t));
                     }
-                    if (cmd->top16_vals_vaddr != 0ULL) {
+                    if (!is_mfd && cmd->top16_vals_vaddr != 0ULL) {
                         q4_dcache_clean((const void *)(uintptr_t)cmd->top16_vals_vaddr,
                                         (size_t)nd * sizeof(float));
                     }
                 }
             }
+            q4_sync_ring_state(ring, &s->state);
+            break;
+        case Q4_OP_AUTONOMOUS_SPEC_WAVE:
+            st = q4_dsp_exec_spec_wave(s, ring, cmd, cpl);
             q4_sync_ring_state(ring, &s->state);
             break;
         case Q4_OP_SET_POWER_MODE: {

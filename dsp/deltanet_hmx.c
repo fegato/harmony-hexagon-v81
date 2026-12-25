@@ -16,6 +16,7 @@
  */
 #include "q4_dsp_internal.h"
 #include "q4_fitq_v81.h"
+#include "q4_treewy_gdn.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -26,6 +27,107 @@
 #include <HAP_perf.h>
 #endif
 #endif
+
+/* Clean linkage bridge: strong on Hexagon cDSP and full host-ref builds; weak on
+ * standalone CI host-ref/fuzz TUs that link deltanet_hmx.c without q4_treewy_gdn.c. */
+#if defined(__hexagon__) || defined(Q4_TREEWY_LINKED)
+#define DN_TREEWY_STRONG_LINK 1
+#elif defined(__GNUC__) || defined(__clang__)
+#define DN_TREEWY_STRONG_LINK 0
+extern int q4_treewy_build_topo(const uint8_t *parent, uint32_t k,
+                                q4_treewy_topo_t *out_topo) __attribute__((weak));
+extern int q4_treewy_build_linear_topo(uint32_t k,
+                                       q4_treewy_topo_t *out_topo) __attribute__((weak));
+extern int q4_treewy_verify_head_f32(const float *S0, const q4_treewy_topo_t *topo,
+                                     const float *q, uint32_t q_stride,
+                                     const float *k, uint32_t k_stride,
+                                     const float *v, uint32_t v_stride,
+                                     const float *g_exp, uint32_t g_stride,
+                                     const float *beta, uint32_t b_stride,
+                                     float out_scale, float *o_out, uint32_t o_stride,
+                                     float *v_tilde_out, q4_treewy_scratch_t *scratch,
+                                     q4_treewy_stats_t *out_stats) __attribute__((weak));
+#else
+#define DN_TREEWY_STRONG_LINK 1
+#endif
+
+static inline int dn_treewy_is_linked(void) {
+#if DN_TREEWY_STRONG_LINK
+    return 1;
+#else
+    typedef int (*tw_verify_fn_t)(const float *, const q4_treewy_topo_t *,
+                                  const float *, uint32_t, const float *, uint32_t,
+                                  const float *, uint32_t, const float *, uint32_t,
+                                  const float *, uint32_t, float, float *, uint32_t,
+                                  float *, q4_treewy_scratch_t *, q4_treewy_stats_t *);
+    tw_verify_fn_t fn_v = q4_treewy_verify_head_f32;
+    return (fn_v != NULL) ? 1 : 0;
+#endif
+}
+
+static int dn_treewy_build_topo_safe(const uint8_t *parent, uint32_t k,
+                                     q4_treewy_topo_t *out_topo) {
+#if DN_TREEWY_STRONG_LINK
+    return q4_treewy_build_topo(parent, k, out_topo);
+#else
+    typedef int (*tw_topo_fn_t)(const uint8_t *, uint32_t, q4_treewy_topo_t *);
+    tw_topo_fn_t fn_t = q4_treewy_build_topo;
+    return fn_t ? fn_t(parent, k, out_topo) : Q4_TREEWY_ERR_BAD_TREE;
+#endif
+}
+
+static int dn_treewy_build_linear_safe(uint32_t k, q4_treewy_topo_t *out_topo) {
+#if DN_TREEWY_STRONG_LINK
+    return q4_treewy_build_linear_topo(k, out_topo);
+#else
+    typedef int (*tw_lin_fn_t)(uint32_t, q4_treewy_topo_t *);
+    tw_lin_fn_t fn_l = q4_treewy_build_linear_topo;
+    return fn_l ? fn_l(k, out_topo) : Q4_TREEWY_ERR_BAD_TREE;
+#endif
+}
+
+static int dn_treewy_verify_head_safe(const float *S0, const q4_treewy_topo_t *topo,
+                                      const float *q, uint32_t q_stride,
+                                      const float *k, uint32_t k_stride,
+                                      const float *v, uint32_t v_stride,
+                                      const float *g_exp, uint32_t g_stride,
+                                      const float *beta, uint32_t b_stride,
+                                      float out_scale, float *o_out, uint32_t o_stride,
+                                      float *v_tilde_out, q4_treewy_scratch_t *scratch,
+                                      q4_treewy_stats_t *out_stats) {
+#if DN_TREEWY_STRONG_LINK
+    return q4_treewy_verify_head_f32(S0, topo, q, q_stride, k, k_stride, v, v_stride,
+                                     g_exp, g_stride, beta, b_stride, out_scale,
+                                     o_out, o_stride, v_tilde_out, scratch, out_stats);
+#else
+    typedef int (*tw_verify_fn_t)(const float *, const q4_treewy_topo_t *,
+                                  const float *, uint32_t, const float *, uint32_t,
+                                  const float *, uint32_t, const float *, uint32_t,
+                                  const float *, uint32_t, float, float *, uint32_t,
+                                  float *, q4_treewy_scratch_t *, q4_treewy_stats_t *);
+    tw_verify_fn_t fn_v = q4_treewy_verify_head_f32;
+    return fn_v ? fn_v(S0, topo, q, q_stride, k, k_stride, v, v_stride,
+                       g_exp, g_stride, beta, b_stride, out_scale,
+                       o_out, o_stride, v_tilde_out, scratch, out_stats)
+                : Q4_TREEWY_ERR_INVALID_ARG;
+#endif
+}
+
+static void *dn_alloc_aligned_128(size_t bytes) {
+    if (bytes == 0u) bytes = 128u;
+    size_t sz = (bytes + 127u) & ~(size_t)127u;
+#ifdef __hexagon__
+    return memalign(128u, sz);
+#else
+    void *p = NULL;
+    if (posix_memalign(&p, 128u, sz) != 0) return NULL;
+    return p;
+#endif
+}
+
+static size_t dn_treewy_scratch_stride_bytes(void) {
+    return (sizeof(q4_treewy_scratch_t) + 127u) & ~(size_t)127u;
+}
 
 static inline uint64_t dn_read_time_us(void) {
 #if defined(__hexagon__) && !defined(Q4_SIM_BENCH)
@@ -314,6 +416,10 @@ typedef struct {
     float           *wy_hvx_pool; /* [nw, Q4_DN_WY_HVX_FLOATS] VTCM wy_scratch (or DDR fallback; HVX vmem only when VTCM!) */
     float           *s_override;  /* Wave-6 P1: optional read-only FP32 Core GDN snapshot S */
     const q4_tree_verify_t *tree; /* Wave-14C-2: non-NULL during K<=8 spine-tree verify */
+    const q4_treewy_topo_t *tw_topo;       /* V8 TreeWY: non-NULL during K=2..16 non-mutating verify */
+    uint8_t                *tw_scratch_pool;/* [tw_scratch_slots, tw_scratch_stride] 128B-aligned */
+    uint32_t                tw_scratch_stride;
+    uint32_t                tw_scratch_slots;
 } dn_rec_job_t;
 
 static void dn_head_step_f32(float *S, const float *q, const float *k, const float *v,
@@ -625,6 +731,266 @@ static void dn_head_step_path_f32(float *S, uint32_t n_keep, const uint8_t *win_
                          beta[(size_t)ti * b_stride + b_off],
                          NULL, use_ref);
     }
+}
+
+/* V8 TreeWY Fail-Closed Sequential Fallback:
+ * Exact non-mutating sequential GDN replay for ANY valid rooted tree topology K in [1..16]
+ * (linear chain OR branching MFD 1+3x5 tree). Uses at most ONE 64 KiB temporary state copy
+ * `S_cur` (never mutates `S0`, requires 0 fork_slot VTCM, and uses 128B HVX copy on Hexagon
+ * so VTCM->DDR staging incurs 0 scalar-VTCM stalls!). */
+static __attribute__((noinline)) int dn_head_verify_topo_seq_fallback_f32(
+        const float *S0, float *S_cur_opt,
+        const q4_treewy_topo_t *topo,
+        const float *h_norm, size_t tok_stride,
+        uint32_t q_off, uint32_t k_off, uint32_t v_off,
+        const float *g_exp, uint32_t g_stride, uint32_t g_off,
+        const float *beta, uint32_t b_stride, uint32_t b_off,
+        float *o_out, size_t o_stride, uint32_t o_off,
+        int use_ref) {
+    if (!S0 || !topo || topo->k == 0u || topo->k > Q4_TREEWY_MAX_K) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint32_t K = (uint32_t)topo->k;
+    float *S_cur = S_cur_opt;
+    int owns_s = 0;
+    if (!S_cur) {
+        S_cur = (float *)dn_alloc_aligned_128(128u * 128u * sizeof(float));
+        if (!S_cur) return Q4_ERR_INTERNAL;
+        owns_s = 1;
+    }
+
+    if (topo->n_forks == 0u) {
+#ifdef __hexagon__
+        if ((((uintptr_t)S_cur | (uintptr_t)S0) & 127u) == 0u) {
+            q4_hvx_copy_64k_v81(S_cur, S0);
+        } else
+#endif
+        {
+            memcpy(S_cur, S0, 128u * 128u * sizeof(float));
+        }
+        dn_head_step_seq_f32(S_cur, K, h_norm, tok_stride, q_off, k_off, v_off,
+                             g_exp, g_stride, g_off, beta, b_stride, b_off,
+                             o_out, o_stride, o_off, use_ref);
+        if (owns_s) free(S_cur);
+        return Q4_OK;
+    }
+
+    uint8_t computed[Q4_TREEWY_MAX_K];
+    uint8_t rev_path[Q4_TREEWY_MAX_K];
+    memset(computed, 0, sizeof(computed));
+    for (uint32_t leaf = 0u; leaf < K; ++leaf) {
+        if (topo->out_deg[leaf] != 0u) continue;
+        uint32_t plen = 0u;
+        uint8_t cur = (uint8_t)leaf;
+        while (cur != Q4_TREEWY_NO_PARENT && plen < Q4_TREEWY_MAX_K) {
+            rev_path[plen++] = cur;
+            if (cur == 0u) break;
+            if (topo->parent[cur] >= cur) {
+                if (owns_s) free(S_cur);
+                return Q4_ERR_INVALID_ARG;
+            }
+            cur = topo->parent[cur];
+        }
+        if (plen == 0u || rev_path[plen - 1u] != 0u) {
+            if (owns_s) free(S_cur);
+            return Q4_ERR_INVALID_ARG;
+        }
+#ifdef __hexagon__
+        if ((((uintptr_t)S_cur | (uintptr_t)S0) & 127u) == 0u) {
+            q4_hvx_copy_64k_v81(S_cur, S0);
+        } else
+#endif
+        {
+            memcpy(S_cur, S0, 128u * 128u * sizeof(float));
+        }
+        for (uint32_t s = 0u; s < plen; ++s) {
+            const uint32_t t = (uint32_t)rev_path[plen - 1u - s];
+            const float *ht = h_norm + (size_t)t * tok_stride;
+            const int need_o = (o_out != NULL && computed[t] == 0u) ? 1 : 0;
+            float *ot = need_o ? (o_out + (size_t)t * o_stride + o_off) : NULL;
+            dn_head_step_f32(S_cur, need_o ? (ht + q_off) : NULL, ht + k_off, ht + v_off,
+                             g_exp[(size_t)t * g_stride + g_off],
+                             beta[(size_t)t * b_stride + b_off],
+                             ot, use_ref);
+            computed[t] = 1u;
+        }
+    }
+    if (owns_s) free(S_cur);
+    return Q4_OK;
+}
+
+/* V8 Live TreeWY Single-Head Verifier with Strict Alignment, Budget & NaN/Inf Fail-Closed Guard:
+ *   1. Verifies scratch != NULL, 128B-aligned, and scratch_bytes >= sizeof(q4_treewy_scratch_t).
+ *   2. Verifies pre-call finiteness of q, k, v, beta and exact decay domain g in [0, 1]
+ *      (prevents silent NaN/Inf clamping in TreeWY and matches dn_head_step_f32 verbatim).
+ *   3. Calls q4_treewy_verify_head_f32 (1 read / 0 writes of S0, <= 8 KiB/head V_tilde).
+ *   4. Verifies post-call finiteness of ALL outputs and V_tilde (catches NaN/Inf in S0 or
+ *      triangular solve overflow).
+ *   5. On ANY check failure (or use_ref != 0), fails closed cleanly to exact sequential
+ *      deltanet_hmx (`dn_head_verify_topo_seq_fallback_f32`) with S0 100% untouched. */
+static __attribute__((noinline)) int dn_head_verify_treewy_checked_f32(
+        const float *S0, float *S_cur_opt,
+        const q4_treewy_topo_t *topo,
+        const float *h_norm, size_t tok_stride,
+        uint32_t q_off, uint32_t k_off, uint32_t v_off,
+        const float *g_exp, uint32_t g_stride, uint32_t g_off,
+        const float *beta, uint32_t b_stride, uint32_t b_off,
+        float *o_out, size_t o_stride, uint32_t o_off,
+        q4_treewy_scratch_t *scratch, size_t scratch_bytes,
+        int use_ref, q4_deltanet_treewy_diag_t *diag) {
+    if (!S0 || !topo || !h_norm || !g_exp || !beta ||
+        topo->k == 0u || topo->k > Q4_TREEWY_MAX_K) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint32_t K = (uint32_t)topo->k;
+
+    if (use_ref || K < 2u || !dn_treewy_is_linked()) {
+        if (diag) diag->heads_fallback++;
+        return dn_head_verify_topo_seq_fallback_f32(
+            S0, S_cur_opt, topo, h_norm, tok_stride, q_off, k_off, v_off,
+            g_exp, g_stride, g_off, beta, b_stride, b_off,
+            o_out, o_stride, o_off, use_ref);
+    }
+
+    /* Strict scratch alignment & byte budget check (fail-closed, never risk HVX vmem masking!). */
+    if (!scratch || scratch_bytes < sizeof(q4_treewy_scratch_t) ||
+        (((uintptr_t)scratch & 127u) != 0u)) {
+        if (diag) {
+            diag->scratch_reject++;
+            diag->heads_fallback++;
+        }
+        return dn_head_verify_topo_seq_fallback_f32(
+            S0, S_cur_opt, topo, h_norm, tok_stride, q_off, k_off, v_off,
+            g_exp, g_stride, g_off, beta, b_stride, b_off,
+            o_out, o_stride, o_off, use_ref);
+    }
+
+    /* Pre-call fail-closed NaN/Inf & decay-domain validation (zero silent NaN->0 clamping!). */
+    int inputs_ok = 1;
+    for (uint32_t t = 0u; t < K && inputs_ok; ++t) {
+        const float gt = g_exp[(size_t)t * g_stride + g_off];
+        const float bt = beta[(size_t)t * b_stride + b_off];
+        if (!isfinite(gt) || gt < 0.0f || gt > 1.0f || !isfinite(bt)) {
+            inputs_ok = 0;
+            break;
+        }
+        const float *ht = h_norm + (size_t)t * tok_stride;
+        const float *qt = o_out ? (ht + q_off) : NULL;
+        const float *kt = ht + k_off;
+        const float *vt = ht + v_off;
+        for (uint32_t d = 0u; d < 128u; ++d) {
+            if (!isfinite(kt[d]) || !isfinite(vt[d]) || (qt && !isfinite(qt[d]))) {
+                inputs_ok = 0;
+                break;
+            }
+        }
+    }
+    if (!inputs_ok) {
+        if (diag) {
+            diag->nonfinite_in++;
+            diag->heads_fallback++;
+        }
+        return dn_head_verify_topo_seq_fallback_f32(
+            S0, S_cur_opt, topo, h_norm, tok_stride, q_off, k_off, v_off,
+            g_exp, g_stride, g_off, beta, b_stride, b_off,
+            o_out, o_stride, o_off, 1);
+    }
+
+    int tw_rc = dn_treewy_verify_head_safe(
+        S0, topo,
+        o_out ? (h_norm + q_off) : NULL, (uint32_t)tok_stride,
+        h_norm + k_off, (uint32_t)tok_stride,
+        h_norm + v_off, (uint32_t)tok_stride,
+        g_exp + g_off, g_stride,
+        beta + b_off, b_stride,
+        0.0f,
+        o_out ? (o_out + o_off) : NULL, o_out ? (uint32_t)o_stride : 0u,
+        NULL, scratch, NULL);
+
+    int outputs_ok = (tw_rc == Q4_TREEWY_OK) ? 1 : 0;
+    if (outputs_ok) {
+        for (uint32_t t = 0u; t < K && outputs_ok; ++t) {
+            const float *vtr = scratch->v_tilde[t];
+            const float *otr = o_out ? (o_out + (size_t)t * o_stride + o_off) : NULL;
+            for (uint32_t d = 0u; d < 128u; ++d) {
+                if (!isfinite(vtr[d]) || (otr && !isfinite(otr[d]))) {
+                    outputs_ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+    if (!outputs_ok) {
+        if (diag) {
+            if (tw_rc == Q4_TREEWY_OK) diag->nonfinite_out++;
+            diag->heads_fallback++;
+        }
+        return dn_head_verify_topo_seq_fallback_f32(
+            S0, S_cur_opt, topo, h_norm, tok_stride, q_off, k_off, v_off,
+            g_exp, g_stride, g_off, beta, b_stride, b_off,
+            o_out, o_stride, o_off, 1);
+    }
+
+    if (diag) {
+        diag->heads_treewy++;
+        diag->scratch_bytes = (uint32_t)dn_treewy_scratch_stride_bytes();
+    }
+    return Q4_OK;
+}
+
+int q4_deltanet_treewy_verify_heads_f32(const float *S_heads,
+                                        uint32_t n_heads_v,
+                                        int grouped_heads,
+                                        const q4_treewy_topo_t *topo,
+                                        const float *h_norm,
+                                        uint32_t tok_stride,
+                                        const float *g_exp,
+                                        uint32_t g_stride,
+                                        const float *beta,
+                                        uint32_t b_stride,
+                                        float *o_out,
+                                        uint32_t o_stride,
+                                        q4_treewy_scratch_t *scratch,
+                                        size_t scratch_bytes,
+                                        int use_ref,
+                                        q4_deltanet_treewy_diag_t *out_diag) {
+    if (out_diag) memset(out_diag, 0, sizeof(*out_diag));
+    if (!S_heads || !topo || !h_norm || !g_exp || !beta ||
+        n_heads_v == 0u || n_heads_v > Q4_GDN_HEADS_V ||
+        topo->k == 0u || topo->k > Q4_TREEWY_MAX_K ||
+        tok_stride < 4096u + n_heads_v * 128u ||
+        g_stride < n_heads_v || b_stride < n_heads_v ||
+        (o_out != NULL && o_stride < n_heads_v * 128u)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    q4_deltanet_treewy_diag_t local_diag;
+    memset(&local_diag, 0, sizeof(local_diag));
+    float *s_fallback_tmp = NULL;
+    int rc = Q4_OK;
+    for (uint32_t vh = 0u; vh < n_heads_v; ++vh) {
+        const uint32_t qh = grouped_heads ? (vh >> 1) : (vh & 15u);
+        const float *S0 = S_heads + (size_t)vh * (128u * 128u);
+        /* Lazily allocate ONE reusable 64 KiB fallback buffer only if needed. */
+        if ((use_ref || !scratch || scratch_bytes < sizeof(q4_treewy_scratch_t) ||
+             (((uintptr_t)scratch & 127u) != 0u)) && !s_fallback_tmp) {
+            s_fallback_tmp = (float *)dn_alloc_aligned_128(128u * 128u * sizeof(float));
+        }
+        int hrc = dn_head_verify_treewy_checked_f32(
+            S0, s_fallback_tmp, topo,
+            h_norm, tok_stride,
+            qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+            g_exp, g_stride, vh,
+            beta, b_stride, vh,
+            o_out, o_stride, vh * 128u,
+            scratch, scratch_bytes, use_ref, &local_diag);
+        if (hrc != Q4_OK) {
+            rc = hrc;
+            break;
+        }
+    }
+    free(s_fallback_tmp);
+    if (out_diag) *out_diag = local_diag;
+    return rc;
 }
 
 /* Arm 12 (GDN_FAST=1): Exact closed-form 3-step factored Neumann inverse for an 8x8
@@ -1189,6 +1555,38 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t h0 = wid * per;
     if (h0 >= Q4_GDN_HEADS_V) return;
     const uint32_t h1 = (h0 + per < Q4_GDN_HEADS_V) ? (h0 + per) : Q4_GDN_HEADS_V;
+
+    /* V8 Live TreeWY path (non-mutating K=2..16 tree or linear chain): reads S0 directly
+     * with 0 writes and 0 fork_slot copies; fails closed cleanly on NaN/Inf/bad scratch. */
+    if (j->tw_topo != NULL && j->nomut) {
+        q4_treewy_scratch_t *tw_sc = (j->tw_scratch_pool && wid < j->tw_scratch_slots)
+                                   ? (q4_treewy_scratch_t *)(void *)(j->tw_scratch_pool
+                                         + (size_t)wid * j->tw_scratch_stride)
+                                   : NULL;
+        float *s_dec = j->s_tmp_pool ? (j->s_tmp_pool + (size_t)wid * (128u * 128u)) : NULL;
+        for (uint32_t vh = h0; vh < h1; vh++) {
+            const uint32_t qh = j->grouped ? (vh >> 1) : (vh & 15u);
+            const float *S0 = NULL;
+            if (j->s_override) {
+                S0 = j->s_override + (size_t)vh * (128u * 128u);
+            } else if (st->gdn_state_dtype == 0u) {
+                S0 = (const float *)(uintptr_t)st->gdn_s_vaddr
+                     + ((size_t)j->gslot * Q4_GDN_HEADS_V + vh) * (128u * 128u);
+            } else {
+                if (!s_dec) return;
+                dn_load_head_s(st, j->gslot, vh, s_dec);
+                S0 = s_dec;
+            }
+            (void)dn_head_verify_treewy_checked_f32(
+                S0, NULL, j->tw_topo,
+                j->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                j->g_exp, 32u, vh, j->beta, 32u, vh,
+                j->o_out, 4096u, vh * 128u,
+                tw_sc, tw_sc ? j->tw_scratch_stride : 0u, j->use_ref, NULL);
+        }
+        return;
+    }
+
     const size_t s_stride_w = (j->tree != NULL) ? (3u * 128u * 128u) : (128u * 128u);
     float *s_local = j->s_tmp_pool ? (j->s_tmp_pool + (size_t)wid * s_stride_w) : NULL;
     if ((!in_place || j->tree != NULL) && !s_local) return;
@@ -1270,6 +1668,11 @@ typedef struct __attribute__((aligned(64))) {
     const float            *beta;
     float                  *o_out;
     const q4_tree_verify_t *tree;
+    const q4_treewy_topo_t *tw_topo;
+    uint8_t                *tw_scratch_pool; /* 128B-aligned L1D/L2-hot DDR (0 scalar VTCM!) */
+    uint32_t                tw_scratch_stride;
+    uint32_t                tw_scratch_slots;
+    int                     use_treewy;
     int                     grouped;
     int                     nomut;
     int                     in_f16;
@@ -1308,7 +1711,8 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     (void)dn_rec_wave_worker;
 
     const int is_tree = (p->tree != NULL);
-    const int use_2slot = (is_tree || (!p->in_f16 && p->out_f16 && !p->nomut)) ? 1 : 0;
+    const int is_tw   = (p->use_treewy != 0 && p->tw_topo != NULL);
+    const int use_2slot = (is_tw || is_tree || (!p->in_f16 && p->out_f16 && !p->nomut)) ? 1 : 0;
     for (uint32_t w = 0u; w < Q4_DN_N_WAVES; w++) {
         const uint32_t seq      = w + 1u;
         const uint32_t cur_slot = use_2slot ? (w & 1u) : (w % 3u);
@@ -1318,7 +1722,7 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             (void)q4_dma_wait_all(p->dma);
             p->dma_wait_cyc += q4_read_pcycles() - dw0;
 
-            const int do_wr = (w > 0u && !p->nomut && !is_tree);
+            const int do_wr = (w > 0u && !p->nomut && !is_tree && !is_tw);
             const int do_rd = (w + 1u < Q4_DN_N_WAVES);
             const uint32_t prev_slot = use_2slot ? ((w - 1u) & 1u) : ((w - 1u) % 3u);
             const uint32_t wr_b = do_wr ? (dn_wave_heads(w - 1u) * out_hb) : 0u;
@@ -1363,7 +1767,18 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             } else {
                 S = (float *)p->vslot_rd[cur_slot] + (size_t)hi * (128u * 128u);
             }
-            if (is_tree) {
+            if (is_tw) {
+                q4_treewy_scratch_t *tw_sc = (p->tw_scratch_pool && wid < p->tw_scratch_slots)
+                                           ? (q4_treewy_scratch_t *)(void *)(p->tw_scratch_pool
+                                                 + (size_t)wid * p->tw_scratch_stride)
+                                           : NULL;
+                (void)dn_head_verify_treewy_checked_f32(
+                    S, NULL, p->tw_topo,
+                    p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                    p->g_exp, 32u, vh, p->beta, 32u, vh,
+                    p->o_out, 4096u, vh * 128u,
+                    tw_sc, tw_sc ? p->tw_scratch_stride : 0u, 0, NULL);
+            } else if (is_tree) {
                 float *fs0 = (float *)p->fork_slot[0] + (size_t)hi * (128u * 128u);
                 float *fs1 = (float *)p->fork_slot[1] + (size_t)hi * (128u * 128u);
                 dn_head_step_tree_f32(S, fs0, fs1, p->tree,
@@ -1537,7 +1952,7 @@ typedef struct {
     uint32_t                batch_k;
     float                   eps;
     int                     do_l2_norm;
-    const q4_tree_verify_t *tree;
+    const int8_t          (*tree_anc3)[3];   /* K<=16 ancestor lags (0..2) for tree-causal conv1d */
     float                  *shadow_qkv;      /* Wave 3C-2 (D1c): optional [batch_k, 8192] */
     float                  *shadow_kv_norm;  /* Wave 3C-2 (D1c): optional [batch_k, 6144] */
 } dn_conv_job_t;
@@ -1554,10 +1969,10 @@ static void dn_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t c1  = (c0 + cpw < 8192u) ? (c0 + cpw) : 8192u;
     for (uint32_t t = 0u; t < j->batch_k; t++) {
         const float *t0, *t1, *t2;
-        if (j->tree != NULL) {
-            const int8_t a2 = j->tree->anc[t][2];
-            const int8_t a1 = j->tree->anc[t][1];
-            const int8_t a0 = j->tree->anc[t][0];
+        if (j->tree_anc3 != NULL) {
+            const int8_t a2 = j->tree_anc3[t][2];
+            const int8_t a1 = j->tree_anc3[t][1];
+            const int8_t a0 = j->tree_anc3[t][0];
             t0 = (a2 >= 0) ? (j->qkv + (size_t)a2 * 8192u) : (j->chist + (size_t)(3 + a2) * 8192u);
             t1 = (a1 >= 0) ? (j->qkv + (size_t)a1 * 8192u) : (j->chist + (size_t)(3 + a1) * 8192u);
             t2 = (a0 >= 0) ? (j->qkv + (size_t)a0 * 8192u) : (j->chist + (size_t)(3 + a0) * 8192u);
@@ -4903,6 +5318,7 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                   const float *x_in,
                                   const float *pre_qkv, const float *pre_aux_4160,
                                   uint32_t batch_k, uint32_t step_flags,
+                                  const q4_treewy_topo_t *ext_topo,
                                   float *y_out, float *o_gated_out, q4_prof_t *prof) {
     if (!ctx || !ctx->state || layer_id >= Q4_TRUNK_LAYERS || batch_k == 0u) {
         return Q4_ERR_INVALID_ARG;
@@ -4986,9 +5402,68 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     float *gate_log = ba_buf   + (size_t)batch_k * 64u;
     float *g_exp    = gate_log + (size_t)batch_k * 32u;
     float *beta_v   = g_exp    + (size_t)batch_k * 32u;
-    /* Arm 21b (§3.1) + Wave 3C-2 (D1a): Pre-compute S-wave-0 descriptor state so we can kick
-     * 256 KiB (FP16) or 512 KiB (FP32) uDMA ABOVE dn_ba_f16_worker! */
-    const int want_wy_early = (!use_ref && (step_flags & Q4_STEP_FLAG_USE_HMX) && batch_k >= 16u) ? 1 : 0;
+    /* Arm 21b (§3.1) + Wave 3C-2 (D1a) + V8 TreeWY:
+     * Build TreeWY K=2..16 topology for non-mutating speculative verify (external K<=16 tree,
+     * ctx->tree K<=8 tree, or linear chain K=2..16). TreeWY eliminates fork_slot[0..1]
+     * (saving 1.0 MiB VTCM!) and performs 1R/0W of S_0 with fail-closed sequential fallback. */
+    const int tree_early = (ext_topo == NULL && ctx->tree.active && eff_nomut && !loop_ro &&
+                            batch_k == (uint32_t)ctx->tree.k && batch_k <= 8u) ? 1 : 0;
+    q4_treewy_topo_t tw_topo_local;
+    memset(&tw_topo_local, 0, sizeof(tw_topo_local));
+    int has_tw_topo = 0;
+    int has_branch_conv_anc = 0;
+    int8_t tree_anc3[Q4_TREEWY_MAX_K][3];
+#ifdef __hexagon__
+    const int allow_implicit_treewy = (!use_ref) ? 1 : 0;
+#else
+    /* On host-ref (#ifndef __hexagon__), legacy test_golden_host.c asserts strict 0-ULP
+     * memcmp equality against M=1 serial when Q4_STEP_FLAG_USE_HMX is unset (matching
+     * want_wy_early below). Explicit q4_deltanet_layer_verify_treewy() (ext_topo != NULL),
+     * q4_deltanet_treewy_verify_heads_f32(), and HMX-flagged host calls always dispatch TreeWY. */
+    const int allow_implicit_treewy = (!use_ref && (step_flags & Q4_STEP_FLAG_USE_HMX)) ? 1 : 0;
+#endif
+    if (ext_topo != NULL) {
+        if (!eff_nomut || loop_ro || batch_k != (uint32_t)ext_topo->k ||
+            batch_k < 2u || batch_k > Q4_TREEWY_MAX_K ||
+            dn_treewy_build_topo_safe(ext_topo->parent, batch_k, &tw_topo_local) != Q4_TREEWY_OK) {
+            if (gb_owned) free(gb_alloc);
+            return Q4_ERR_INVALID_ARG;
+        }
+        has_tw_topo = 1;
+        has_branch_conv_anc = 1;
+        for (uint32_t t = 0u; t < batch_k; ++t) {
+            uint8_t cur_a = tw_topo_local.parent[t];
+            int8_t hlag = -1;
+            for (uint32_t d = 0u; d < 3u; ++d) {
+                if (cur_a != Q4_TREEWY_NO_PARENT) {
+                    tree_anc3[t][d] = (int8_t)cur_a;
+                    cur_a = tw_topo_local.parent[cur_a];
+                } else {
+                    tree_anc3[t][d] = hlag--;
+                }
+            }
+        }
+    } else if (tree_early) {
+        has_branch_conv_anc = 1;
+        for (uint32_t t = 0u; t < batch_k; ++t) {
+            tree_anc3[t][0] = ctx->tree.anc[t][0];
+            tree_anc3[t][1] = ctx->tree.anc[t][1];
+            tree_anc3[t][2] = ctx->tree.anc[t][2];
+        }
+        if (allow_implicit_treewy && batch_k >= 2u && dn_treewy_is_linked() &&
+            dn_treewy_build_topo_safe(ctx->tree.parent, batch_k, &tw_topo_local) == Q4_TREEWY_OK) {
+            has_tw_topo = 1;
+        }
+    } else if (allow_implicit_treewy && eff_nomut && !loop_ro &&
+               batch_k >= 2u && batch_k <= Q4_TREEWY_MAX_K && dn_treewy_is_linked()) {
+        if (dn_treewy_build_linear_safe(batch_k, &tw_topo_local) == Q4_TREEWY_OK) {
+            has_tw_topo = 1;
+        }
+    }
+    const int use_treewy_early = (!use_ref && has_tw_topo && eff_nomut && !loop_ro &&
+                                  batch_k >= 2u && batch_k <= Q4_TREEWY_MAX_K) ? 1 : 0;
+    const int want_wy_early = (!use_ref && !use_treewy_early && !ext_topo &&
+                               (step_flags & Q4_STEP_FLAG_USE_HMX) && batch_k >= 16u) ? 1 : 0;
     const uint32_t gbit_early = (gslot < 32u) ? (1u << gslot) : 0u;
     if (!loop_ro && (use_ref || ctx->dbg.on_tensor || ctx->dbg.buf) &&
         (ctx->gdn_s_f16_packed & gbit_early)) {
@@ -5007,8 +5482,6 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     uint8_t *layer_s_ptr = loop_ro
                          ? (uint8_t *)ctx->loop_core_s_override
                          : ((uint8_t *)(uintptr_t)ctx->state->gdn_s_vaddr + (size_t)gslot * layer_stride_b);
-    const int tree_early = (ctx->tree.active && eff_nomut && !loop_ro &&
-                            batch_k == (uint32_t)ctx->tree.k && batch_k <= 8u) ? 1 : 0;
     int s_wave0_primed = 0;
 
     if (pre_qkv) {
@@ -5037,11 +5510,13 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 const uint32_t f32_wb_e = Q4_DN_WAVE_HEADS * 128u * 128u * 4u;
                 const uint32_t in_wb_e  = Q4_DN_WAVE_HEADS * 128u * 128u * (in_f16_early ? 2u : 4u);
                 const uint32_t out_wb_e = Q4_DN_WAVE_HEADS * 128u * 128u * ((!eff_nomut && out_f16_early) ? 2u : 4u);
-                const uint32_t need_b_e = tree_early
-                                        ? (in_f16_early ? (2u * in_wb_e + 3u * f32_wb_e) : (4u * f32_wb_e))
-                                        : ((!in_f16_early && !eff_nomut && out_f16_early)
-                                           ? (2u * in_wb_e + 2u * out_wb_e)
-                                           : (in_f16_early ? (3u * in_wb_e + f32_wb_e) : (3u * f32_wb_e)));
+                const uint32_t need_b_e = use_treewy_early
+                                        ? (in_f16_early ? (2u * in_wb_e + f32_wb_e) : (2u * f32_wb_e))
+                                        : (tree_early
+                                           ? (in_f16_early ? (2u * in_wb_e + 3u * f32_wb_e) : (4u * f32_wb_e))
+                                           : ((!in_f16_early && !eff_nomut && out_f16_early)
+                                              ? (2u * in_wb_e + 2u * out_wb_e)
+                                              : (in_f16_early ? (3u * in_wb_e + f32_wb_e) : (3u * f32_wb_e))));
                 const uintptr_t s_align_mask = (in_f16_early || out_f16_early) ? 127u : 63u;
                 if (vtcm_e && dma_e && dma_e->udma_enabled && vtcm_e->gdn.s_tile &&
                     vtcm_e->gdn.s_tile_bytes >= need_b_e &&
@@ -5135,11 +5610,13 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         const uint32_t f32_wb_e = Q4_DN_WAVE_HEADS * 128u * 128u * 4u;
         const uint32_t in_wb_e  = Q4_DN_WAVE_HEADS * 128u * 128u * (in_f16_early ? 2u : 4u);
         const uint32_t out_wb_e = Q4_DN_WAVE_HEADS * 128u * 128u * ((!eff_nomut && out_f16_early) ? 2u : 4u);
-        const uint32_t need_b_e = tree_early
-                                ? (in_f16_early ? (2u * in_wb_e + 3u * f32_wb_e) : (4u * f32_wb_e))
-                                : ((!in_f16_early && !eff_nomut && out_f16_early)
-                                   ? (2u * in_wb_e + 2u * out_wb_e)
-                                   : (in_f16_early ? (3u * in_wb_e + f32_wb_e) : (3u * f32_wb_e)));
+        const uint32_t need_b_e = use_treewy_early
+                                ? (in_f16_early ? (2u * in_wb_e + f32_wb_e) : (2u * f32_wb_e))
+                                : (tree_early
+                                   ? (in_f16_early ? (2u * in_wb_e + 3u * f32_wb_e) : (4u * f32_wb_e))
+                                   : ((!in_f16_early && !eff_nomut && out_f16_early)
+                                      ? (2u * in_wb_e + 2u * out_wb_e)
+                                      : (in_f16_early ? (3u * in_wb_e + f32_wb_e) : (3u * f32_wb_e))));
         const uintptr_t s_align_mask = (in_f16_early || out_f16_early) ? 127u : 63u;
         if (vtcm_e && dma_e && dma_e->udma_enabled && vtcm_e->gdn.s_tile &&
             vtcm_e->gdn.s_tile_bytes >= need_b_e &&
@@ -5194,7 +5671,7 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         q4_dma_ctx_t    *dma_c  = q4_session_dma(ctx->sess);
         const uint32_t cw_bytes = 4u * Q4_GDN_QKV_DIM * (uint32_t)sizeof(float); /* 128 KiB */
         const uint32_t ch_bytes = 3u * Q4_GDN_QKV_DIM * (uint32_t)sizeof(float); /*  96 KiB */
-        const int use_vtcm_conv = (!tree_active && !pre_qkv && !s_wave0_primed && !ctx->dma_busy_moe &&
+        const int use_vtcm_conv = (!has_branch_conv_anc && !pre_qkv && !s_wave0_primed && !ctx->dma_busy_moe &&
                                    batch_k >= 8u && can_l2 &&
                                    vtcm_c && dma_c && dma_c->udma_enabled &&
                                    vtcm_c->gdn.act_scratch &&
@@ -5260,7 +5737,7 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         }
         if (!ran_vtcm_conv) {
             dn_conv_job_t cj = { chist, qkv_rd, cw, h, batch_k, eps, can_l2,
-                                 tree_active ? &ctx->tree : NULL,
+                                 has_branch_conv_anc ? (const int8_t (*)[3])tree_anc3 : NULL,
                                  sh_qkv_base, sh_kv_base };
             q4_pool_dispatch(ctx->sess, dn_conv_worker, &cj);
             did_fused_l2 = can_l2;
@@ -5272,10 +5749,10 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         for (uint32_t t = 0u; t < batch_k; t++) {
             const float *t0, *t1, *t2;
             const float *t3 = qkv_rd + (size_t)t * 8192u;
-            if (tree_active) {
-                const int8_t a2 = ctx->tree.anc[t][2];
-                const int8_t a1 = ctx->tree.anc[t][1];
-                const int8_t a0 = ctx->tree.anc[t][0];
+            if (has_branch_conv_anc) {
+                const int8_t a2 = tree_anc3[t][2];
+                const int8_t a1 = tree_anc3[t][1];
+                const int8_t a0 = tree_anc3[t][0];
                 t0 = (a2 >= 0) ? (qkv_rd + (size_t)a2 * 8192u) : (chist + (size_t)(3 + a2) * 8192u);
                 t1 = (a1 >= 0) ? (qkv_rd + (size_t)a1 * 8192u) : (chist + (size_t)(3 + a1) * 8192u);
                 t2 = (a0 >= 0) ? (qkv_rd + (size_t)a0 * 8192u) : (chist + (size_t)(3 + a0) * 8192u);
@@ -5358,6 +5835,29 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     int wb3_inflight = 0;
     q4_dma_ctx_t *dma_wb3 = NULL;
 
+    /* Prepare persistent 128B-aligned L1D/L2-hot DDR TreeWY per-worker scratch pool
+     * (reuses ctx->buf_gdn_wy_scalar -> 0 per-layer malloc/free, 0 scalar-VTCM stalls,
+     * and eliminates 1.0 MiB fork_slot[0..1] VTCM!). */
+    const uint32_t tw_stride = (uint32_t)dn_treewy_scratch_stride_bytes();
+    uint32_t tw_slots = (nw > 0u) ? nw : 1u;
+    uint8_t *tw_scratch_pool = NULL;
+    if (use_treewy_early) {
+        const size_t need_tw = (size_t)tw_slots * tw_stride;
+        if (!ctx->buf_gdn_wy_scalar ||
+            ctx->buf_gdn_wy_scalar_bytes < need_tw ||
+            (((uintptr_t)ctx->buf_gdn_wy_scalar & 127u) != 0u)) {
+            free(ctx->buf_gdn_wy_scalar);
+            ctx->buf_gdn_wy_scalar = (float *)dn_alloc_aligned_128(need_tw);
+            ctx->buf_gdn_wy_scalar_bytes = ctx->buf_gdn_wy_scalar ? need_tw : 0u;
+        }
+        if (ctx->buf_gdn_wy_scalar &&
+            ctx->buf_gdn_wy_scalar_bytes >= need_tw &&
+            (((uintptr_t)ctx->buf_gdn_wy_scalar & 127u) == 0u)) {
+            tw_scratch_pool = (uint8_t *)ctx->buf_gdn_wy_scalar;
+        }
+    }
+    const int use_treewy_now = (use_treewy_early && tw_scratch_pool != NULL) ? 1 : 0;
+
 #ifdef __hexagon__
     if (!use_ref && !want_wy && (loop_ro || ctx->state->gdn_state_dtype <= 1u)) {
         q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
@@ -5367,21 +5867,44 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         const uint32_t out_hb = (!eff_nomut && out_f16_early) ? (128u * 128u * 2u) : (128u * 128u * 4u);
         const uint32_t in_wb  = Q4_DN_WAVE_HEADS * in_hb;
         const uint32_t out_wb = Q4_DN_WAVE_HEADS * out_hb;
-        const int is_migrate  = (!tree_active && !in_f16_early && !eff_nomut && out_f16_early) ? 1 : 0;
-        const uint32_t need_b = tree_active
-                              ? (in_f16_early ? (2u * in_wb + 3u * f32_wb) : (4u * f32_wb))
-                              : (is_migrate ? (2u * in_wb + 2u * out_wb)
-                                            : (in_f16_early ? (3u * in_wb + f32_wb) : (3u * f32_wb)));
+        const int is_migrate  = (!use_treewy_now && !tree_active && !in_f16_early && !eff_nomut && out_f16_early) ? 1 : 0;
+        const uint32_t need_b = use_treewy_now
+                              ? (in_f16_early ? (2u * in_wb + f32_wb) : (2u * f32_wb))
+                              : (tree_active
+                                 ? (in_f16_early ? (2u * in_wb + 3u * f32_wb) : (4u * f32_wb))
+                                 : (is_migrate ? (2u * in_wb + 2u * out_wb)
+                                               : (in_f16_early ? (3u * in_wb + f32_wb) : (3u * f32_wb))));
         const uintptr_t s_align_mask = (in_f16_early || out_f16_early) ? 127u : 63u;
         if (vtcm && dma && dma->udma_enabled && vtcm->gdn.s_tile &&
             vtcm->gdn.s_tile_bytes >= need_b &&
             ((uintptr_t)vtcm->gdn.s_tile & 127u) == 0u &&
-            ((uintptr_t)layer_s_ptr & s_align_mask) == 0u) {
+            ((uintptr_t)layer_s_ptr & s_align_mask) == 0u &&
+            (use_treewy_now || ext_topo == NULL)) {
             uint8_t *st_base = vtcm->gdn.s_tile;
             dn_wave_pipe_t wp;
             memset(&wp, 0, sizeof(wp));
             wp.dma = dma;
-            if (tree_active && in_f16_early) {
+            if (use_treewy_now && in_f16_early) {
+                wp.vslot_rd[0]       = st_base;
+                wp.vslot_rd[1]       = st_base + in_wb;
+                wp.vslot_rd[2]       = st_base;
+                wp.s_f32_work        = st_base + 2u * in_wb;
+                wp.use_treewy        = 1;
+                wp.tw_topo           = &tw_topo_local;
+                wp.tw_scratch_pool   = tw_scratch_pool;
+                wp.tw_scratch_stride = tw_stride;
+                wp.tw_scratch_slots  = tw_slots;
+            } else if (use_treewy_now) {
+                /* TreeWY saves 1.0 MiB VTCM: 0 fork_slot[0..1] buffers needed! */
+                wp.vslot_rd[0]       = st_base;
+                wp.vslot_rd[1]       = st_base + f32_wb;
+                wp.vslot_rd[2]       = st_base;
+                wp.use_treewy        = 1;
+                wp.tw_topo           = &tw_topo_local;
+                wp.tw_scratch_pool   = tw_scratch_pool;
+                wp.tw_scratch_stride = tw_stride;
+                wp.tw_scratch_slots  = tw_slots;
+            } else if (tree_active && in_f16_early) {
                 wp.vslot_rd[0]  = st_base;
                 wp.vslot_rd[1]  = st_base + in_wb;
                 wp.vslot_rd[2]  = st_base;
@@ -5506,13 +6029,11 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
             const size_t scalar_b = (size_t)nw * Q4_DN_WY_SCALAR_FLOATS * sizeof(float);
             const size_t hvx_b    = (size_t)nw * Q4_DN_WY_HVX_FLOATS    * sizeof(float);
             const size_t need_ddr = scalar_b + hvx_b;
-            if (!ctx->buf_gdn_wy_scalar || ctx->buf_gdn_wy_scalar_bytes < need_ddr) {
+            if (!ctx->buf_gdn_wy_scalar ||
+                ctx->buf_gdn_wy_scalar_bytes < need_ddr ||
+                (((uintptr_t)ctx->buf_gdn_wy_scalar & 127u) != 0u)) {
                 free(ctx->buf_gdn_wy_scalar);
-#ifdef __hexagon__
-                ctx->buf_gdn_wy_scalar = (float *)memalign(128u, need_ddr);
-#else
-                ctx->buf_gdn_wy_scalar = (float *)malloc(need_ddr);
-#endif
+                ctx->buf_gdn_wy_scalar = (float *)dn_alloc_aligned_128(need_ddr);
                 ctx->buf_gdn_wy_scalar_bytes = ctx->buf_gdn_wy_scalar ? need_ddr : 0u;
             }
             wy_pool = ctx->buf_gdn_wy_scalar;
@@ -5540,8 +6061,15 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
             }
             /* If OOM on WY scratch, gracefully fall back to exact step recurrence. */
         }
-        const int use_wy_now = (!tree_active && want_wy && wy_pool != NULL && wy_hvx_pool != NULL) ? 1 : 0;
-        if (eff_nomut || ctx->state->gdn_state_dtype == 1u) {
+        const int use_wy_now = (!tree_active && !has_tw_topo && want_wy && wy_pool != NULL && wy_hvx_pool != NULL) ? 1 : 0;
+        const int rjob_tw_active = (has_tw_topo && eff_nomut && !loop_ro) ? 1 : 0;
+        if (rjob_tw_active) {
+            /* TreeWY reads FP32 S0 directly (0 copy!); only FP16 state needs 1 head/worker decode buf. */
+            if (ctx->state->gdn_state_dtype == 1u) {
+                s_tmp_pool = (float *)dn_alloc_aligned_128((size_t)nw * 128u * 128u * sizeof(float));
+                if (!s_tmp_pool) { if (gb_owned) free(gb_alloc); return Q4_ERR_INTERNAL; }
+            }
+        } else if (eff_nomut || ctx->state->gdn_state_dtype == 1u) {
             const size_t heads_per_w = tree_active ? 3u : (use_wy_now ? 2u : 1u);
 #ifdef __hexagon__
             if (!s_vtcm_pool) {
@@ -5555,24 +6083,29 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         }
 
         dn_rec_job_t rjob;
-        rjob.ctx         = ctx;
-        rjob.gslot       = gslot;
-        rjob.batch_k     = batch_k;
-        rjob.h_norm      = h;
-        rjob.gate_log    = gate_log;
-        rjob.g_exp       = g_exp;
-        rjob.beta        = beta_v;
-        rjob.o_out       = o_buf;
-        rjob.grouped     = grouped;
-        rjob.nomut       = eff_nomut;
-        rjob.use_wy      = use_wy_now;
-        rjob.use_ref     = use_ref;
-        rjob.s_tmp_pool  = s_tmp_pool;
-        rjob.s_vtcm_pool = s_vtcm_pool;
-        rjob.wy_pool     = wy_pool;
-        rjob.wy_hvx_pool = wy_hvx_pool;
-        rjob.s_override  = loop_ro ? ctx->loop_core_s_override : NULL;
-        rjob.tree        = tree_active ? &ctx->tree : NULL;
+        memset(&rjob, 0, sizeof(rjob));
+        rjob.ctx               = ctx;
+        rjob.gslot             = gslot;
+        rjob.batch_k           = batch_k;
+        rjob.h_norm            = h;
+        rjob.gate_log          = gate_log;
+        rjob.g_exp             = g_exp;
+        rjob.beta              = beta_v;
+        rjob.o_out             = o_buf;
+        rjob.grouped           = grouped;
+        rjob.nomut             = eff_nomut;
+        rjob.use_wy            = use_wy_now;
+        rjob.use_ref           = use_ref;
+        rjob.s_tmp_pool        = s_tmp_pool;
+        rjob.s_vtcm_pool       = s_vtcm_pool;
+        rjob.wy_pool           = wy_pool;
+        rjob.wy_hvx_pool       = wy_hvx_pool;
+        rjob.s_override        = loop_ro ? ctx->loop_core_s_override : NULL;
+        rjob.tree              = tree_active ? &ctx->tree : NULL;
+        rjob.tw_topo           = rjob_tw_active ? &tw_topo_local : NULL;
+        rjob.tw_scratch_pool   = use_treewy_now ? tw_scratch_pool : NULL;
+        rjob.tw_scratch_stride = tw_stride;
+        rjob.tw_scratch_slots  = tw_slots;
         q4_pool_dispatch(ctx->sess, dn_rec_worker, &rjob);
         free(s_tmp_pool);
         if (!eff_nomut && ctx->state->gdn_state_dtype <= 1u) {
@@ -5714,7 +6247,20 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                               const float *x_in, uint32_t batch_k,
                               uint32_t step_flags, float *y_out, q4_prof_t *prof) {
     return q4_deltanet_layer_impl(ctx, layer_id, x_in, NULL, NULL,
-                                  batch_k, step_flags, y_out, NULL, prof);
+                                  batch_k, step_flags, NULL, y_out, NULL, prof);
+}
+
+/* V8 TreeWY Full-Layer K<=16 Non-Mutating Tree Verification Entrypoint (supports 1+3x5 MFD!). */
+int q4_deltanet_layer_verify_treewy(q4_engine_ctx_t *ctx, uint32_t layer_id,
+                                    const float *x_in, const q4_treewy_topo_t *topo,
+                                    uint32_t step_flags, float *y_out, q4_prof_t *prof) {
+    if (!topo || topo->k < 2u || topo->k > Q4_TREEWY_MAX_K) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    return q4_deltanet_layer_impl(ctx, layer_id, x_in, NULL, NULL,
+                                  (uint32_t)topo->k,
+                                  step_flags | Q4_STEP_FLAG_VERIFY_NOMUT,
+                                  topo, y_out, NULL, prof);
 }
 
 int q4_deltanet_layer_causal_batched_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
@@ -5801,7 +6347,7 @@ int q4_deltanet_layer_causal_batched_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
             aux_in = pre_aux_4160 + (size_t)off * 4160u;
         }
         int rc = q4_deltanet_layer_impl(ctx, layer_id, NULL, qkv_in, aux_in,
-                                        cur_k, step_flags, NULL,
+                                        cur_k, step_flags, NULL, NULL,
                                         o_gated_out + (size_t)off * 4096u, prof);
         if (rc != Q4_OK) { rc_out = rc; break; }
     }
