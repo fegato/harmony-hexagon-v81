@@ -101,7 +101,7 @@ typedef struct q4_ocr_profile {
 } q4_ocr_profile_t;
 
 typedef struct q4_ocr_stats {
-    const char *read_backend;     /* "hexagon_v81_hmx", "hexagon_v79_hmx", "arm64_i8mm", "arm64_sdot", "cpu_scalar" */
+    const char *read_backend;     /* "hexagon_v85_hmx", "hexagon_v81_hmx", "hexagon_v79_hmx", "arm64_i8mm", "arm64_sdot", "cpu_scalar" */
     uint64_t    dsp_pcycles;      /* Hexagon cDSP pcycles across Reader buckets (0 if CPU) */
     double      detect_ms;        /* DBNet + post-processing ms */
     double      read_ms;          /* Reader (stem + Transformer + CTC) ms */

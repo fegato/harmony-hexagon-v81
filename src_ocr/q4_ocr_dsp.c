@@ -463,8 +463,138 @@ void q4_ocr_resolve_jni_opts(int32_t num_threads,
 }
 
 /* =========================================================================
- * 3. Play-Store-Compliant Runtime dlopen("libcdsprpc.so") FastRPC Shim
+ * 3. Hexagon Arch Policy, Non-Latching DSP Library Path & FastRPC dlopen Shim
  * ========================================================================= */
+
+static pthread_mutex_t g_ocr_dsp_env_mu      = PTHREAD_MUTEX_INITIALIZER;
+static bool            g_ocr_dsp_has_sys_dir = false;
+static bool            g_ocr_dsp_has_app_dir = false;
+static char            g_ocr_dsp_app_dir[512];
+
+static bool ocr_dsp_path_contains_entry(const char *list, const char *entry) {
+    if (!list || !list[0] || !entry || !entry[0]) return false;
+    const size_t elen = strlen(entry);
+    const char *p = list;
+    while (*p) {
+        const char *sep = strchr(p, ';');
+        const size_t tlen = sep ? (size_t)(sep - p) : strlen(p);
+        if (tlen == elen && memcmp(p, entry, elen) == 0) return true;
+        if (!sep) break;
+        p = sep + 1;
+    }
+    return false;
+}
+
+static void ocr_prepend_dsp_env_var(const char *var, const char *dir, const char *fallback) {
+    const char *cur = getenv(var);
+    char buf[1024];
+    if (dir && dir[0]) {
+        if (cur && cur[0]) {
+            if (ocr_dsp_path_contains_entry(cur, dir)) return; /* already present; avoid mutating environ */
+            snprintf(buf, sizeof(buf), "%s;%s", dir, cur);
+        } else {
+            snprintf(buf, sizeof(buf), "%s;%s", dir, fallback);
+        }
+        (void)setenv(var, buf, 1);
+    } else if (!cur || !cur[0]) {
+        (void)setenv(var, fallback, 0);
+    }
+}
+
+void q4_ocr_dsp_configure_paths(const char *dsp_lib_dir) {
+    const char *sys_paths = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
+    const bool has_new_app = (dsp_lib_dir && dsp_lib_dir[0] != '\0');
+    pthread_mutex_lock(&g_ocr_dsp_env_mu);
+    const bool need_sys = !g_ocr_dsp_has_sys_dir;
+    const bool need_app = has_new_app &&
+                          (!g_ocr_dsp_has_app_dir || strcmp(g_ocr_dsp_app_dir, dsp_lib_dir) != 0);
+    if (need_sys || need_app) {
+        char saved_cdsp[1024];
+        char saved_adsp[1024];
+        saved_cdsp[0] = '\0';
+        saved_adsp[0] = '\0';
+        const char *cur_cdsp = getenv("CDSP_LIBRARY_PATH");
+        if (cur_cdsp && cur_cdsp[0]) snprintf(saved_cdsp, sizeof(saved_cdsp), "%s", cur_cdsp);
+        const char *cur_adsp = getenv("ADSP_LIBRARY_PATH");
+        if (cur_adsp && cur_adsp[0]) snprintf(saved_adsp, sizeof(saved_adsp), "%s", cur_adsp);
+        const char *fb_cdsp = saved_adsp[0] ? saved_adsp : sys_paths;
+        const char *fb_adsp = saved_cdsp[0] ? saved_cdsp : sys_paths;
+        const char *dir = has_new_app ? dsp_lib_dir : NULL;
+        ocr_prepend_dsp_env_var("CDSP_LIBRARY_PATH", dir, fb_cdsp);
+        ocr_prepend_dsp_env_var("ADSP_LIBRARY_PATH", dir, fb_adsp);
+        g_ocr_dsp_has_sys_dir = true;
+        if (has_new_app) {
+            snprintf(g_ocr_dsp_app_dir, sizeof(g_ocr_dsp_app_dir), "%s", dsp_lib_dir);
+            g_ocr_dsp_has_app_dir = true;
+        }
+    }
+    pthread_mutex_unlock(&g_ocr_dsp_env_mu);
+}
+
+uint32_t q4_ocr_dsp_normalize_arch_hex(uint32_t arch_raw) {
+    if (arch_raw == 0u) return 0u;
+    if (arch_raw < 96u) {
+        /* Plain decimal Hexagon arch revision (e.g. 73, 75, 79, 81, 83, 85) -> BCD hex */
+        return ((arch_raw / 10u) << 4u) | (arch_raw % 10u);
+    }
+    /* FastRPC BCD/hex ARCH_VER (e.g. 0x60, 0x73/0x8073, 0x79/0x8079, 0x81/0x8081, 0x85/0x8085) */
+    return arch_raw & 0xFFu;
+}
+
+bool q4_ocr_dsp_arch_supported(uint32_t arch_raw) {
+    if (arch_raw == 0u) return true; /* unknown pre-probe: defer to skel get_caps */
+    const uint32_t hex = q4_ocr_dsp_normalize_arch_hex(arch_raw);
+    return (hex >= 0x79u);
+}
+
+const char *q4_ocr_dsp_arch_backend_label(uint32_t arch_raw) {
+    const uint32_t hex = q4_ocr_dsp_normalize_arch_hex(arch_raw);
+    if (hex >= 0x85u) return "hexagon_v85_hmx";
+    if (hex >= 0x81u) return "hexagon_v81_hmx";
+    return "hexagon_v79_hmx";
+}
+
+size_t q4_ocr_dsp_select_uris(uint32_t probed_arch, const char *out_uris[4]) {
+    static const char k_uri_v85[] =
+        "file:///libq4_img_skel_v85.so?q4_img_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+    static const char k_uri_v81[] =
+        "file:///libq4_img_skel.so?q4_img_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+    static const char k_uri_v79[] =
+        "file:///libq4_img_skel_v79.so?q4_img_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+#if defined(__ANDROID__) && defined(Q4_OCR_HAVE_DSP_STUB)
+    static const char k_uri_def[] = q4_img_dsp_URI "&_dom=cdsp";
+#else
+    static const char k_uri_def[] =
+        "file:///libq4_img_skel.so?q4_img_dsp_skel_handle_invoke&_dom=cdsp";
+#endif
+    if (!out_uris) return 0u;
+    const uint32_t hex = q4_ocr_dsp_normalize_arch_hex(probed_arch);
+    if (hex != 0u && hex < 0x79u) return 0u;
+
+    if (hex >= 0x85u) {
+        out_uris[0] = k_uri_v85;
+        out_uris[1] = k_uri_v81;
+        out_uris[2] = k_uri_def;
+        return 3u;
+    }
+    if (hex == 0x79u) {
+        out_uris[0] = k_uri_v79;
+        out_uris[1] = k_uri_v81;
+        out_uris[2] = k_uri_def;
+        return 3u;
+    }
+    if (hex >= 0x81u) {
+        out_uris[0] = k_uri_v81;
+        out_uris[1] = k_uri_v79;
+        out_uris[2] = k_uri_def;
+        return 3u;
+    }
+    out_uris[0] = k_uri_v81;
+    out_uris[1] = k_uri_v79;
+    out_uris[2] = k_uri_v85;
+    out_uris[3] = k_uri_def;
+    return 4u;
+}
 
 #if defined(__ANDROID__) && defined(Q4_OCR_HAVE_DSP_STUB)
 
@@ -594,51 +724,6 @@ static void ocr_dmabuf_sync(int32_t fd, uint64_t flags) {
     (void)fd;
     (void)flags;
 #endif
-}
-
-static pthread_mutex_t g_ocr_dsp_env_mu   = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t  g_ocr_dsp_env_once = PTHREAD_ONCE_INIT;
-static char            g_ocr_dsp_env_dir[512];
-
-static void ocr_prepend_dsp_env_var(const char *var, const char *dir, const char *fallback) {
-    const char *cur = getenv(var);
-    char buf[1024];
-    if (dir && dir[0]) {
-        if (cur && cur[0]) {
-            if (strstr(cur, dir) != NULL) return; /* already present; avoid mutating environ */
-            snprintf(buf, sizeof(buf), "%s;%s", dir, cur);
-        } else {
-            snprintf(buf, sizeof(buf), "%s;%s", dir, fallback);
-        }
-        (void)setenv(var, buf, 1);
-    } else if (!cur || !cur[0]) {
-        (void)setenv(var, fallback, 0);
-    }
-}
-
-static void configure_ocr_dsp_paths_once(void) {
-    const char *sys_paths = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
-    char saved_cdsp[1024];
-    char saved_adsp[1024];
-    saved_cdsp[0] = '\0';
-    saved_adsp[0] = '\0';
-    const char *cur_cdsp = getenv("CDSP_LIBRARY_PATH");
-    if (cur_cdsp && cur_cdsp[0]) snprintf(saved_cdsp, sizeof(saved_cdsp), "%s", cur_cdsp);
-    const char *cur_adsp = getenv("ADSP_LIBRARY_PATH");
-    if (cur_adsp && cur_adsp[0]) snprintf(saved_adsp, sizeof(saved_adsp), "%s", cur_adsp);
-    const char *fb_cdsp = saved_adsp[0] ? saved_adsp : sys_paths;
-    const char *fb_adsp = saved_cdsp[0] ? saved_cdsp : sys_paths;
-    ocr_prepend_dsp_env_var("CDSP_LIBRARY_PATH", g_ocr_dsp_env_dir, fb_cdsp);
-    ocr_prepend_dsp_env_var("ADSP_LIBRARY_PATH", g_ocr_dsp_env_dir, fb_adsp);
-}
-
-static void configure_ocr_dsp_paths(const char *dsp_lib_dir) {
-    pthread_mutex_lock(&g_ocr_dsp_env_mu);
-    if (g_ocr_dsp_env_dir[0] == '\0' && dsp_lib_dir && dsp_lib_dir[0]) {
-        snprintf(g_ocr_dsp_env_dir, sizeof(g_ocr_dsp_env_dir), "%s", dsp_lib_dir);
-    }
-    pthread_once(&g_ocr_dsp_env_once, configure_ocr_dsp_paths_once);
-    pthread_mutex_unlock(&g_ocr_dsp_env_mu);
 }
 
 #endif /* __ANDROID__ && Q4_OCR_HAVE_DSP_STUB */
@@ -967,7 +1052,25 @@ bool q4_ocr_dsp_prepare(q4_ocr_dsp_ctx_t *dsp, const q4_ocr_dsp_model_view_t *mo
 
 #if defined(__ANDROID__) && defined(Q4_OCR_HAVE_DSP_STUB)
     if (!ocr_fastrpc_dl_available()) return false;
-    configure_ocr_dsp_paths(dsp->opts.dsp_lib_dir);
+    q4_ocr_dsp_configure_paths(dsp->opts.dsp_lib_dir);
+
+    /* Probe real CDSP ARCH_VER before opening any skeleton; fail closed on < v79! */
+    uint32_t probed_arch = 0u;
+#if defined(DSPRPC_GET_DSP_INFO) && defined(ARCH_VER)
+    {
+        fastrpc_capability cap;
+        memset(&cap, 0, sizeof(cap));
+        cap.domain       = CDSP_DOMAIN_ID;
+        cap.attribute_ID = ARCH_VER;
+        if (remote_handle_control(DSPRPC_GET_DSP_INFO, &cap, sizeof(cap)) == 0 &&
+            cap.capability != 0u) {
+            probed_arch = cap.capability;
+        }
+    }
+#endif
+    if (probed_arch != 0u && !q4_ocr_dsp_arch_supported(probed_arch)) {
+        return false;
+    }
 
     struct remote_rpc_control_unsigned_module um;
     memset(&um, 0, sizeof(um));
@@ -975,23 +1078,28 @@ bool q4_ocr_dsp_prepare(q4_ocr_dsp_ctx_t *dsp, const q4_ocr_dsp_model_view_t *mo
     um.enable = 1;
     (void)remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof(um));
 
-    static const char *const k_uris[3] = {
-        "file:///libq4_img_skel.so?q4_img_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp",
-        "file:///libq4_img_skel_v79.so?q4_img_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp",
-        q4_img_dsp_URI "&_dom=cdsp"
-    };
-    for (size_t i = 0u; i < 3u; i++) {
+    const char *uris[4];
+    const size_t n_uris = q4_ocr_dsp_select_uris(probed_arch, uris);
+    for (size_t i = 0u; i < n_uris; i++) {
         remote_handle64 h = (remote_handle64)-1;
-        if (q4_img_dsp_open(k_uris[i], &h) == 0 && h != (remote_handle64)-1) {
+        if (q4_img_dsp_open(uris[i], &h) == 0 && h != (remote_handle64)-1) {
             uint32 abi = 0u, arch = 0u, hwt = 0u, hvx = 0u, hmx = 0u, vtcm = 0u, clk = 0u;
             int32  prc = 0, hrc = 0;
             if (q4_img_dsp_get_caps(h, &abi, &arch, &hwt, &hvx, &hmx, &vtcm, &clk, &prc, &hrc) == 0 &&
                 hmx > 0u && vtcm > 0u) {
+                const uint32_t probe_hex = q4_ocr_dsp_normalize_arch_hex(probed_arch);
+                const uint32_t caps_hex  = q4_ocr_dsp_normalize_arch_hex(arch);
+                /* Preserve real probed v85 silicon arch even if forward-compat v81 skel reports 0x81 */
+                const uint32_t eff_hex   = (probe_hex > caps_hex) ? probe_hex : caps_hex;
+                if (eff_hex != 0u && eff_hex < 0x79u) {
+                    (void)q4_img_dsp_close(h);
+                    continue;
+                }
                 dsp->handle      = h;
                 dsp->handle_open = true;
-                dsp->arch_rev    = arch;
-                snprintf(dsp->backend_name, sizeof(dsp->backend_name),
-                         (arch >= 0x81u) ? "hexagon_v81_hmx" : "hexagon_v79_hmx");
+                dsp->arch_rev    = (eff_hex != 0u) ? eff_hex : arch;
+                snprintf(dsp->backend_name, sizeof(dsp->backend_name), "%s",
+                         q4_ocr_dsp_arch_backend_label(dsp->arch_rev));
                 break;
             }
             (void)q4_img_dsp_close(h);

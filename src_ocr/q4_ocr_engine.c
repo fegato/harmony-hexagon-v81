@@ -26,6 +26,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -384,11 +394,12 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
     const char   *ext_charlm_path = opts.charlm_path;
     const int32_t num_threads     = opts.num_threads;
 
-    int fd = open(q4ocr_path, O_RDONLY);
+    int fd = open(q4ocr_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return Q4_OCR_ERR_IO;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)(sizeof(q4ocr_header_t) + Q4OCR_SHA256_BYTES)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)(sizeof(q4ocr_header_t) + Q4OCR_SHA256_BYTES)) {
         close(fd);
         return Q4_OCR_ERR_FORMAT;
     }
@@ -2442,6 +2453,7 @@ int q4_ocr_recognize_page_rgba(q4_ocr_engine_t *eng,
                                             &lines, &n_lines, &mean_conf, &med_conf);
                 rotation = 90;
                 free(b90);
+                b90 = NULL;
                 if (rc == Q4_OCR_OK && (med_conf < 0.72f || mean_conf < 0.72f)) {
                     uint8_t *g270 = (uint8_t *)malloc((size_t)width * height);
                     if (g270) {
@@ -2467,6 +2479,7 @@ int q4_ocr_recognize_page_rgba(q4_ocr_engine_t *eng,
                     }
                 }
             }
+            free(b90);
             free(g90);
         }
     }

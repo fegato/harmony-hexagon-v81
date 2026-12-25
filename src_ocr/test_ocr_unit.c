@@ -18,14 +18,22 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#define Q4_OCR_JNI_MOCK_HEADER "test_ocr_jni_mock.h"
+
 #include "q4_ocr.h"
 #include "q4_ocr_dsp.h"
 #include "q4_img_ocr.h"
+#include "harmony_ocr_jni.c"
+#include "test_vlocr_builder.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -3868,6 +3876,520 @@ static void test_r4_charlm6_trailer_and_beam(void) {
     }
 }
 
+/* =========================================================================
+ * 4h. Community Audit Hardening (#209, #200, #175, #172):
+ *     - #175 [OCR-1] & #172: Hexagon v85/v81/v79 arch normalization, fail-closed <v79,
+ *       arch-ordered URIs & "hexagon_v85_hmx" label
+ *     - #175 [OCR-2]: Non-latching DSP library path configuration (NULL then app dir)
+ *     - #175 [OCR-5]: DBNet zero-box NULL return (0 heap leak)
+ *     - #209 [PR203-5]: Searchable PDF raw RGBA/RGB with #FFD8xx parchment pixels
+ *     - #209 [PR203-3]: FIFO / symlink rejection in legacy q4_ocr_init_ex
+ *     - #209 [PR203-2] & #175 [OCR-3, OCR-4]: Strict ART CheckJNI OOM pending-exception
+ *       guard/clear across ALL JNI entry points + concurrent destroy stress
+ * ========================================================================= */
+
+typedef struct chk_mock_jstr {
+    jchar *chars;
+    jsize  len;
+} chk_mock_jstr_t;
+
+typedef struct chk_mock_jbarr {
+    jbyte *bytes;
+    jsize  len;
+} chk_mock_jbarr_t;
+
+typedef struct chk_jni_env_state {
+    struct JNIInvokeInterface_        vm_if;
+    const struct JNIInvokeInterface_ *vm_ptr;
+    struct JNINativeInterface_        env_if;
+    const struct JNINativeInterface_ *env_ptr;
+    atomic_int pending_exception;
+    atomic_int checkjni_violations;
+    atomic_int fail_next_get_bytes;
+    atomic_int fail_next_get_str;
+    atomic_int skip_get_str_before_fail;
+    atomic_int byte_pins_live;
+    atomic_int str_pins_live;
+    atomic_int global_refs_live;
+    int        dummy_cls;
+} chk_jni_env_state_t;
+
+static chk_jni_env_state_t g_chk_jni;
+
+static jint JNICALL chk_get_env(JavaVM *vm, void **penv, jint version) {
+    (void)vm;
+    if (version != JNI_VERSION_1_6 || !penv) return JNI_ERR;
+    *penv = (void *)&g_chk_jni.env_ptr;
+    return JNI_OK;
+}
+
+static jclass JNICALL chk_find_class(JNIEnv *env, const char *name) {
+    (void)env;
+    if (atomic_load(&g_chk_jni.pending_exception) != 0) {
+        atomic_fetch_add(&g_chk_jni.checkjni_violations, 1);
+    }
+    if (name && strcmp(name, "com/harmony/qwen4/ocr/WaraqaNativeBridge") == 0) {
+        return (jclass)&g_chk_jni.dummy_cls;
+    }
+    return NULL;
+}
+
+static jobject JNICALL chk_new_global_ref(JNIEnv *env, jobject lobj) {
+    (void)env;
+    if (!lobj) return NULL;
+    atomic_fetch_add(&g_chk_jni.global_refs_live, 1);
+    return lobj;
+}
+
+static void JNICALL chk_delete_global_ref(JNIEnv *env, jobject gref) {
+    (void)env;
+    if (!gref) return;
+    atomic_fetch_sub(&g_chk_jni.global_refs_live, 1);
+}
+
+static void JNICALL chk_delete_local_ref(JNIEnv *env, jobject obj) {
+    (void)env;
+    (void)obj;
+}
+
+static jboolean JNICALL chk_exception_check(JNIEnv *env) {
+    (void)env;
+    return (atomic_load(&g_chk_jni.pending_exception) != 0) ? JNI_TRUE : JNI_FALSE;
+}
+
+static void JNICALL chk_exception_clear(JNIEnv *env) {
+    (void)env;
+    atomic_store(&g_chk_jni.pending_exception, 0);
+}
+
+static jstring JNICALL chk_new_string(JNIEnv *env, const jchar *unicode, jsize len) {
+    (void)env;
+    if (atomic_load(&g_chk_jni.pending_exception) != 0) {
+        atomic_fetch_add(&g_chk_jni.checkjni_violations, 1);
+    }
+    if (len < 0) return NULL;
+    chk_mock_jstr_t *ms = (chk_mock_jstr_t *)calloc(1u, sizeof(*ms));
+    if (!ms) return NULL;
+    ms->len = len;
+    if (len > 0) {
+        ms->chars = (jchar *)malloc((size_t)len * sizeof(jchar));
+        if (!ms->chars) { free(ms); return NULL; }
+        memcpy(ms->chars, unicode, (size_t)len * sizeof(jchar));
+    }
+    return (jstring)ms;
+}
+
+static jsize JNICALL chk_get_string_length(JNIEnv *env, jstring str) {
+    (void)env;
+    if (atomic_load(&g_chk_jni.pending_exception) != 0) {
+        atomic_fetch_add(&g_chk_jni.checkjni_violations, 1);
+    }
+    const chk_mock_jstr_t *ms = (const chk_mock_jstr_t *)str;
+    return ms ? ms->len : 0;
+}
+
+static const jchar *JNICALL chk_get_string_chars(JNIEnv *env, jstring str, jboolean *isCopy) {
+    (void)env;
+    if (isCopy) *isCopy = JNI_FALSE;
+    if (atomic_load(&g_chk_jni.pending_exception) != 0) {
+        atomic_fetch_add(&g_chk_jni.checkjni_violations, 1);
+    }
+    if (atomic_load(&g_chk_jni.fail_next_get_str) != 0) {
+        int sk = atomic_load(&g_chk_jni.skip_get_str_before_fail);
+        if (sk > 0) {
+            atomic_fetch_sub(&g_chk_jni.skip_get_str_before_fail, 1);
+        } else {
+            atomic_store(&g_chk_jni.fail_next_get_str, 0);
+            atomic_store(&g_chk_jni.pending_exception, 1); /* ART throws OutOfMemoryError */
+            return NULL;
+        }
+    }
+    const chk_mock_jstr_t *ms = (const chk_mock_jstr_t *)str;
+    if (!ms) return NULL;
+    atomic_fetch_add(&g_chk_jni.str_pins_live, 1);
+    static const jchar k_nul = 0u;
+    return ms->chars ? ms->chars : &k_nul;
+}
+
+static void JNICALL chk_release_string_chars(JNIEnv *env, jstring str, const jchar *chars) {
+    (void)env; (void)str; (void)chars;
+    atomic_fetch_sub(&g_chk_jni.str_pins_live, 1);
+}
+
+static jsize JNICALL chk_get_array_length(JNIEnv *env, jarray arr) {
+    (void)env;
+    if (atomic_load(&g_chk_jni.pending_exception) != 0) {
+        atomic_fetch_add(&g_chk_jni.checkjni_violations, 1);
+    }
+    const chk_mock_jbarr_t *ma = (const chk_mock_jbarr_t *)arr;
+    return ma ? ma->len : 0;
+}
+
+static jbyte *JNICALL chk_get_byte_array_elements(JNIEnv *env, jbyteArray arr, jboolean *isCopy) {
+    (void)env;
+    if (isCopy) *isCopy = JNI_FALSE;
+    if (atomic_load(&g_chk_jni.pending_exception) != 0) {
+        atomic_fetch_add(&g_chk_jni.checkjni_violations, 1);
+    }
+    if (atomic_exchange(&g_chk_jni.fail_next_get_bytes, 0) != 0) {
+        atomic_store(&g_chk_jni.pending_exception, 1); /* ART leaves pending OutOfMemoryError */
+        return NULL;
+    }
+    chk_mock_jbarr_t *ma = (chk_mock_jbarr_t *)arr;
+    if (!ma || !ma->bytes) return NULL;
+    atomic_fetch_add(&g_chk_jni.byte_pins_live, 1);
+    return ma->bytes;
+}
+
+static void JNICALL chk_release_byte_array_elements(JNIEnv *env, jbyteArray arr,
+                                                    jbyte *elems, jint mode) {
+    (void)env; (void)arr; (void)elems; (void)mode;
+    atomic_fetch_sub(&g_chk_jni.byte_pins_live, 1);
+}
+
+static void chk_jni_init(void) {
+    memset(&g_chk_jni, 0, sizeof(g_chk_jni));
+    g_chk_jni.vm_if.GetEnv                    = chk_get_env;
+    g_chk_jni.vm_ptr                          = &g_chk_jni.vm_if;
+    g_chk_jni.env_if.FindClass                = chk_find_class;
+    g_chk_jni.env_if.NewGlobalRef             = chk_new_global_ref;
+    g_chk_jni.env_if.DeleteGlobalRef          = chk_delete_global_ref;
+    g_chk_jni.env_if.DeleteLocalRef           = chk_delete_local_ref;
+    g_chk_jni.env_if.ExceptionCheck           = chk_exception_check;
+    g_chk_jni.env_if.ExceptionClear           = chk_exception_clear;
+    g_chk_jni.env_if.NewString                = chk_new_string;
+    g_chk_jni.env_if.GetStringLength          = chk_get_string_length;
+    g_chk_jni.env_if.GetStringChars           = chk_get_string_chars;
+    g_chk_jni.env_if.ReleaseStringChars       = chk_release_string_chars;
+    g_chk_jni.env_if.GetArrayLength           = chk_get_array_length;
+    g_chk_jni.env_if.GetByteArrayElements     = chk_get_byte_array_elements;
+    g_chk_jni.env_if.ReleaseByteArrayElements = chk_release_byte_array_elements;
+    g_chk_jni.env_ptr                         = &g_chk_jni.env_if;
+}
+
+static jstring chk_make_jstr(const char *utf8) {
+    return jni_new_string_utf8(&g_chk_jni.env_ptr, utf8);
+}
+
+static char *chk_take_jstr(jstring js) {
+    if (!js) return NULL;
+    char *s = jni_get_string_utf8(&g_chk_jni.env_ptr, js);
+    chk_mock_jstr_t *ms = (chk_mock_jstr_t *)js;
+    free(ms->chars);
+    free(ms);
+    return s;
+}
+
+static void chk_free_jstr(jstring js) {
+    if (!js) return;
+    chk_mock_jstr_t *ms = (chk_mock_jstr_t *)js;
+    free(ms->chars);
+    free(ms);
+}
+
+typedef struct chk_race_arg {
+    jlong    handle;
+    uint8_t *rgba;
+    int      calls_done;
+} chk_race_arg_t;
+
+static void *chk_jni_race_worker(void *arg) {
+    chk_race_arg_t *ra = (chk_race_arg_t *)arg;
+    JNIEnv *env = &g_chk_jni.env_ptr;
+    chk_mock_jbarr_t arr = { (jbyte *)ra->rgba, (jsize)(16u * 16u * 4u) };
+    for (int i = 0; i < 4; i++) {
+        jstring js = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeRgba(
+            env, NULL, ra->handle, (jbyteArray)&arr, 16, 16, 2);
+        char *s = chk_take_jstr(js);
+        if (s) ra->calls_done++;
+        free(s);
+    }
+    return NULL;
+}
+
+static void test_community_209_175_172_hardening(void) {
+    printf("[test] 4h. Community Hardening (#209, #200, #175, #172: CheckJNI OOM, DSP v85/v79, DBNet/PDF)...\n");
+
+    /* 1. #175 [OCR-1] & #172: Hexagon arch normalization, fail-closed <v79, v85 label & URI order */
+    CHECK(q4_ocr_dsp_normalize_arch_hex(0u) == 0u &&
+          q4_ocr_dsp_normalize_arch_hex(73u) == 0x73u &&
+          q4_ocr_dsp_normalize_arch_hex(0x73u) == 0x73u &&
+          q4_ocr_dsp_normalize_arch_hex(0x8073u) == 0x73u &&
+          q4_ocr_dsp_normalize_arch_hex(75u) == 0x75u &&
+          q4_ocr_dsp_normalize_arch_hex(0x60u) == 0x60u &&
+          q4_ocr_dsp_normalize_arch_hex(79u) == 0x79u &&
+          q4_ocr_dsp_normalize_arch_hex(0x79u) == 0x79u &&
+          q4_ocr_dsp_normalize_arch_hex(0x8079u) == 0x79u &&
+          q4_ocr_dsp_normalize_arch_hex(81u) == 0x81u &&
+          q4_ocr_dsp_normalize_arch_hex(0x8081u) == 0x81u &&
+          q4_ocr_dsp_normalize_arch_hex(85u) == 0x85u &&
+          q4_ocr_dsp_normalize_arch_hex(0x85u) == 0x85u &&
+          q4_ocr_dsp_normalize_arch_hex(0x8085u) == 0x85u,
+          "#175/#172 arch normalization handles decimal, hex, and 0x80xx ARCH_VER cleanly");
+
+    CHECK(!q4_ocr_dsp_arch_supported(73u) &&
+          !q4_ocr_dsp_arch_supported(0x73u) &&
+          !q4_ocr_dsp_arch_supported(0x8075u) &&
+          !q4_ocr_dsp_arch_supported(0x60u) &&
+           q4_ocr_dsp_arch_supported(0u) &&
+           q4_ocr_dsp_arch_supported(79u) &&
+           q4_ocr_dsp_arch_supported(0x8079u) &&
+           q4_ocr_dsp_arch_supported(0x8081u) &&
+           q4_ocr_dsp_arch_supported(0x8085u),
+          "#175 [OCR-1] arch pre-probe fails closed on < 0x79 and accepts v79/v81/v85");
+
+    CHECK(strcmp(q4_ocr_dsp_arch_backend_label(0x8085u), "hexagon_v85_hmx") == 0 &&
+          strcmp(q4_ocr_dsp_arch_backend_label(85u), "hexagon_v85_hmx") == 0 &&
+          strcmp(q4_ocr_dsp_arch_backend_label(0x8081u), "hexagon_v81_hmx") == 0 &&
+          strcmp(q4_ocr_dsp_arch_backend_label(0x8079u), "hexagon_v79_hmx") == 0,
+          "#175/#172 accurately reports hexagon_v85_hmx, hexagon_v81_hmx, hexagon_v79_hmx");
+
+    {
+        const char *uris[4];
+        CHECK(q4_ocr_dsp_select_uris(0x75u, uris) == 0u,
+              "#175 [OCR-1] select_uris returns 0 URIs on pre-v79");
+        size_t n85 = q4_ocr_dsp_select_uris(0x8085u, uris);
+        CHECK(n85 == 3u && strstr(uris[0], "libq4_img_skel_v85.so") != NULL &&
+              strstr(uris[1], "libq4_img_skel.so") != NULL,
+              "#175 [OCR-1] v85 arch orders libq4_img_skel_v85.so before v81 fallback");
+        size_t n79 = q4_ocr_dsp_select_uris(0x8079u, uris);
+        CHECK(n79 == 3u && strstr(uris[0], "libq4_img_skel_v79.so") != NULL,
+              "#175 [OCR-1] v79 arch orders libq4_img_skel_v79.so first");
+        size_t n81 = q4_ocr_dsp_select_uris(0x8081u, uris);
+        CHECK(n81 == 3u && strstr(uris[0], "libq4_img_skel.so?") != NULL,
+              "#175 [OCR-1] v81 arch orders libq4_img_skel.so first");
+    }
+
+    /* 2. #175 [OCR-2]: Non-latching DSP path configuration (early NULL never blocks later app dir) */
+    {
+        const char *orig_cdsp = getenv("CDSP_LIBRARY_PATH");
+        const char *orig_adsp = getenv("ADSP_LIBRARY_PATH");
+        char *save_cdsp = orig_cdsp ? strdup(orig_cdsp) : NULL;
+        char *save_adsp = orig_adsp ? strdup(orig_adsp) : NULL;
+        unsetenv("CDSP_LIBRARY_PATH");
+        unsetenv("ADSP_LIBRARY_PATH");
+
+        q4_ocr_dsp_configure_paths(NULL);
+        const char *c1 = getenv("CDSP_LIBRARY_PATH");
+        const char *a1 = getenv("ADSP_LIBRARY_PATH");
+        CHECK(c1 != NULL && strstr(c1, "/vendor/dsp/cdsp") != NULL &&
+              a1 != NULL && strstr(a1, "/vendor/dsp/cdsp") != NULL,
+              "#175 [OCR-2] early NULL dsp_lib_dir populates system DSP search paths");
+
+        q4_ocr_dsp_configure_paths("/data/app/harmony_ocr_dsp_test");
+        const char *c2 = getenv("CDSP_LIBRARY_PATH");
+        const char *a2 = getenv("ADSP_LIBRARY_PATH");
+        CHECK(c2 != NULL && strstr(c2, "/data/app/harmony_ocr_dsp_test") != NULL &&
+              a2 != NULL && strstr(a2, "/data/app/harmony_ocr_dsp_test") != NULL,
+              "#175 [OCR-2] subsequent non-NULL app dir still prepends after early NULL call");
+
+        if (save_cdsp) { setenv("CDSP_LIBRARY_PATH", save_cdsp, 1); free(save_cdsp); }
+        else unsetenv("CDSP_LIBRARY_PATH");
+        if (save_adsp) { setenv("ADSP_LIBRARY_PATH", save_adsp, 1); free(save_adsp); }
+        else unsetenv("ADSP_LIBRARY_PATH");
+    }
+
+    /* 3. #175 [OCR-5]: DBNet zero-box probability map frees boxes and sets *out_boxes == NULL */
+    {
+        float zeros[32u * 32u];
+        memset(zeros, 0, sizeof(zeros));
+        q4_ocr_db_settings_t st;
+        q4_ocr_db_settings_default(&st);
+        q4_ocr_box_t *boxes = (q4_ocr_box_t *)(uintptr_t)0x1;
+        uint32_t nb = 99u;
+        int rc = q4_ocr_db_boxes_from_map_ex(zeros, 32u, 32u, 32u, 32u, &st, &boxes, &nb, NULL);
+        CHECK(rc == Q4_OCR_OK && nb == 0u && boxes == NULL,
+              "#175 [OCR-5] DBNet post-processing returns boxes==NULL on nb==0 (0 heap leak!)");
+    }
+
+    /* 4. #209 [PR203-5]: Raw RGBA & RGB with warm parchment #FFD8xx top-left pixel in Searchable PDF */
+    {
+        const uint32_t pw = 16u, ph = 16u;
+        uint8_t rgba_parch[16u * 16u * 4u];
+        uint8_t rgb_parch[16u * 16u * 3u];
+        for (size_t i = 0u; i < (size_t)pw * ph; i++) {
+            rgba_parch[i * 4u + 0u] = 0xFFu;
+            rgba_parch[i * 4u + 1u] = 0xD8u;
+            rgba_parch[i * 4u + 2u] = 0xC0u;
+            rgba_parch[i * 4u + 3u] = 0xFFu;
+            rgb_parch[i * 3u + 0u]  = 0xFFu;
+            rgb_parch[i * 3u + 1u]  = 0xD8u;
+            rgb_parch[i * 3u + 2u]  = 0xC0u;
+        }
+        q4_ocr_line_result_t ln;
+        memset(&ln, 0, sizeof(ln));
+        ln.text = "Arabic";
+        ln.conf = 0.99f;
+        ln.box  = (q4_ocr_box_t){ 2.0f, 4.0f, 14.0f, 12.0f };
+        q4_ocr_page_result_t pg;
+        memset(&pg, 0, sizeof(pg));
+        pg.text    = "Arabic";
+        pg.lines   = &ln;
+        pg.n_lines = 1u;
+
+        char p_rgba[160], p_rgb[160];
+        snprintf(p_rgba, sizeof(p_rgba), "/tmp/test_ocr_parch_rgba_%ld.pdf", (long)getpid());
+        snprintf(p_rgb,  sizeof(p_rgb),  "/tmp/test_ocr_parch_rgb_%ld.pdf",  (long)getpid());
+        CHECK(q4_ocr_export_searchable_pdf(&pg, rgba_parch, sizeof(rgba_parch),
+                                           (int)pw, (int)ph, p_rgba) == Q4_OCR_OK &&
+              q4_ocr_export_searchable_pdf(&pg, rgb_parch, sizeof(rgb_parch),
+                                           (int)pw, (int)ph, p_rgb) == Q4_OCR_OK,
+              "#209 [PR203-5] raw RGBA & RGB starting with 0xFF 0xD8 export cleanly to Searchable PDF");
+        FILE *fp = fopen(p_rgba, "rb");
+        CHECK(fp != NULL, "#209 [PR203-5] open parchment RGBA PDF");
+        if (fp) {
+            fseek(fp, 0, SEEK_END);
+            long sz = ftell(fp);
+            fseek(fp, 0, SEEK_SET);
+            char *buf = (sz > 0) ? (char *)calloc(1u, (size_t)sz + 1u) : NULL;
+            if (buf && fread(buf, 1u, (size_t)sz, fp) == (size_t)sz) {
+                CHECK(memcmp(buf, "%PDF-1.4\n", 9u) == 0 &&
+                      strstr(buf, "/FlateDecode") != NULL &&
+                      strstr(buf, "/DCTDecode") == NULL,
+                      "#209 [PR203-5] parchment #FFD8xx raw RGBA uses /FlateDecode (NOT corrupt /DCTDecode!)");
+            }
+            free(buf);
+            fclose(fp);
+        }
+        (void)remove(p_rgba);
+        (void)remove(p_rgb);
+    }
+
+    /* 5. #209 [PR203-3]: Legacy q4_ocr_init_ex rejects named FIFO immediately (no hang!) */
+    {
+        char fifo_p[160];
+        snprintf(fifo_p, sizeof(fifo_p), "/tmp/test_ocr_fifo_%ld.q4ocr", (long)getpid());
+        (void)remove(fifo_p);
+        if (mkfifo(fifo_p, 0600) == 0) {
+            q4_ocr_engine_t *eng = NULL;
+            int frc = q4_ocr_init_ex(fifo_p, NULL, &eng);
+            CHECK(frc == Q4_OCR_ERR_FORMAT && eng == NULL,
+                  "#209 [PR203-3] q4_ocr_init_ex rejects FIFO immediately with O_NONBLOCK");
+            (void)remove(fifo_p);
+        }
+    }
+
+    /* 6. #209 [PR203-2] & #175 [OCR-3, OCR-4]: Strict ART CheckJNI OOM pending-exception checks */
+    {
+        chk_jni_init();
+        JavaVM *vm  = &g_chk_jni.vm_ptr;
+        JNIEnv *env = &g_chk_jni.env_ptr;
+        CHECK(JNI_OnLoad(vm, NULL) == JNI_VERSION_1_6, "CheckJNI mock JNI_OnLoad");
+
+        /* 6a. Guard jni_new_string_utf8 when exception is already pending */
+        atomic_store(&g_chk_jni.pending_exception, 1);
+        jstring jguard = jni_new_string_utf8(env, "must-not-call-NewString");
+        CHECK(jguard == NULL && atomic_load(&g_chk_jni.checkjni_violations) == 0,
+              "#209 [PR203-2] jni_new_string_utf8 refuses NewString while exception pending (0 CheckJNI SIGABRT)");
+        atomic_store(&g_chk_jni.pending_exception, 0);
+
+        char mp[160];
+        snprintf(mp, sizeof(mp), "/tmp/test_ocr_chkjni_%ld.q4vlocr", (long)getpid());
+        CHECK(write_synthetic_q4vo_ex(mp, 24u, Q4_VLOCR_OVISOCR3_GQA_MASK,
+                                      Q4_VLOCR_QT_W4_G64, true, false, 9911u) == 0,
+              "write synthetic .q4vlocr for CheckJNI OOM suite");
+
+        jstring jmp = chk_make_jstr(mp);
+        jstring jdp = chk_make_jstr("/vendor/dsp/cdsp");
+        jstring jpd = chk_make_jstr("/tmp/never_written.pdf");
+
+        /* 6b. GetStringChars OOM across nativeInit, nativeInitEx (arg1 & arg2), nativeVlocrOpen */
+        atomic_store(&g_chk_jni.fail_next_get_str, 1);
+        jlong h_bad1 = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInit(env, NULL, jmp, 2);
+        CHECK(h_bad1 == 0 && atomic_load(&g_chk_jni.pending_exception) == 0 &&
+              atomic_load(&g_chk_jni.checkjni_violations) == 0,
+              "#175 [OCR-4] nativeInit clears pending OOM exception on GetStringChars failure");
+
+        atomic_store(&g_chk_jni.skip_get_str_before_fail, 1);
+        atomic_store(&g_chk_jni.fail_next_get_str, 1);
+        jlong h_bad2 = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInitEx(env, NULL, jmp, 2, jdp);
+        CHECK(h_bad2 == 0 && atomic_load(&g_chk_jni.pending_exception) == 0 &&
+              atomic_load(&g_chk_jni.checkjni_violations) == 0,
+              "#175 [OCR-4] nativeInitEx clears pending OOM exception on dspLibDir GetStringChars failure");
+
+        atomic_store(&g_chk_jni.fail_next_get_str, 1);
+        jlong h_bad3 = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrOpen(env, NULL, jmp, 2, JNI_FALSE);
+        CHECK(h_bad3 == 0 && atomic_load(&g_chk_jni.pending_exception) == 0 &&
+              atomic_load(&g_chk_jni.checkjni_violations) == 0,
+              "#175 [OCR-4] nativeVlocrOpen clears pending OOM exception on GetStringChars failure");
+
+        /* Open live handle and inject GetByteArrayElements OOM across ALL 5 entry points! */
+        jlong hv = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrOpen(env, NULL, jmp, 2, JNI_FALSE);
+        CHECK(hv > 0, "open live VLOCR JNI handle for CheckJNI OOM injection");
+
+        uint8_t rgba16[16u * 16u * 4u];
+        memset(rgba16, 240, sizeof(rgba16));
+        chk_mock_jbarr_t arr16 = { (jbyte *)rgba16, (jsize)sizeof(rgba16) };
+
+        if (hv > 0) {
+            atomic_store(&g_chk_jni.fail_next_get_bytes, 1);
+            char *o1 = chk_take_jstr(Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizePageRgba(
+                env, NULL, hv, (jbyteArray)&arr16, 16, 16, JNI_TRUE));
+            CHECK(o1 != NULL && strstr(o1, "\"oom\"") != NULL &&
+                  atomic_load(&g_chk_jni.pending_exception) == 0 &&
+                  atomic_load(&g_chk_jni.checkjni_violations) == 0,
+                  "#209 [PR203-2] nativeRecognizePageRgba clears OOM exception before NewString");
+            free(o1);
+
+            atomic_store(&g_chk_jni.fail_next_get_bytes, 1);
+            char *o2 = chk_take_jstr(Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizeLineRgba(
+                env, NULL, hv, (jbyteArray)&arr16, 16, 16));
+            CHECK(o2 != NULL && strstr(o2, "\"oom\"") != NULL &&
+                  atomic_load(&g_chk_jni.pending_exception) == 0 &&
+                  atomic_load(&g_chk_jni.checkjni_violations) == 0,
+                  "#209 [PR203-2] nativeRecognizeLineRgba clears OOM exception before NewString");
+            free(o2);
+
+            atomic_store(&g_chk_jni.fail_next_get_bytes, 1);
+            char *o3 = chk_take_jstr(Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeRgba(
+                env, NULL, hv, (jbyteArray)&arr16, 16, 16, 4));
+            CHECK(o3 != NULL && strstr(o3, "\"oom\"") != NULL &&
+                  atomic_load(&g_chk_jni.pending_exception) == 0 &&
+                  atomic_load(&g_chk_jni.checkjni_violations) == 0,
+                  "#209 [PR203-2] nativeVlocrRecognizeRgba clears OOM exception before NewString");
+            free(o3);
+
+            atomic_store(&g_chk_jni.fail_next_get_bytes, 1);
+            char *o4 = chk_take_jstr(Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeTiledRgba(
+                env, NULL, hv, (jbyteArray)&arr16, 16, 16, 4, 2));
+            CHECK(o4 != NULL && strstr(o4, "\"oom\"") != NULL &&
+                  atomic_load(&g_chk_jni.pending_exception) == 0 &&
+                  atomic_load(&g_chk_jni.checkjni_violations) == 0,
+                  "#209 [PR203-2] nativeVlocrRecognizeTiledRgba clears OOM exception before NewString");
+            free(o4);
+
+            atomic_store(&g_chk_jni.fail_next_get_bytes, 1);
+            jint prc = Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeExportSearchablePdf(
+                env, NULL, hv, (jbyteArray)&arr16, jpd);
+            CHECK(prc == Q4_OCR_ERR_OOM &&
+                  atomic_load(&g_chk_jni.pending_exception) == 0 &&
+                  atomic_load(&g_chk_jni.checkjni_violations) == 0,
+                  "#209 [PR203-2] nativeExportSearchablePdf clears OOM exception before returning Q4_OCR_ERR_OOM");
+
+            /* 6c. #175 [OCR-3]: Concurrent recognize + nativeDestroy race stress (0 UAF / 0 TSan races!) */
+            pthread_t rth;
+            chk_race_arg_t rarg = { hv, rgba16, 0 };
+            CHECK(pthread_create(&rth, NULL, chk_jni_race_worker, &rarg) == 0,
+                  "#175 [OCR-3] spawn concurrent recognize thread racing nativeDestroy");
+            Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeDestroy(env, NULL, hv);
+            (void)pthread_join(rth, NULL);
+            CHECK(rarg.calls_done == 4 && atomic_load(&g_chk_jni.checkjni_violations) == 0,
+                  "#175 [OCR-3] concurrent nativeDestroy drains active JNI calls with 0 UAF/races");
+        }
+
+        chk_free_jstr(jmp);
+        chk_free_jstr(jdp);
+        chk_free_jstr(jpd);
+        JNI_OnUnload(vm, NULL);
+        CHECK(atomic_load(&g_chk_jni.global_refs_live) == 0 &&
+              atomic_load(&g_chk_jni.byte_pins_live) == 0 &&
+              atomic_load(&g_chk_jni.str_pins_live) == 0 &&
+              atomic_load(&g_chk_jni.checkjni_violations) == 0,
+              "#209/#175 CheckJNI suite ends with 0 leaked refs, 0 pins, 0 CheckJNI violations");
+        (void)remove(mp);
+    }
+}
+
 int main(void) {
     printf("=== q4-ocr bare-metal Waraqa v1 Arabic OCR unit tests ===\n");
     test_gemm_and_ops();
@@ -3880,6 +4402,7 @@ int main(void) {
     test_ocr04_searchable_arabic_pdf();
     test_v301_hardening_and_fixes();
     test_r4_charlm6_trailer_and_beam();
+    test_community_209_175_172_hardening();
     test_real_golden_arabic_page();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
