@@ -2277,11 +2277,20 @@ static inline HVX_Vector dn_vsub_sf_hf_wqf32_mul_b_f16(HVX_Vector va_e_f32, HVX_
                                                        HVX_Vector b_hf, HVX_Vector v_neg1_hf,
                                                        HVX_Vector vb_e_f32, HVX_Vector vb_o_f32,
                                                        HVX_Vector vmin_hf, HVX_Vector vmax_hf) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 79)
+    /* v73/v75 fallback: V6_vmpy_sf_hf_acc_128B (Q6_Wsf_vmpyacc_WsfVhfVhf) requires Hexagon v79+. */
+    const HVX_VectorPair pb = Q6_Wqf32_vmpy_VhfVhf(b_hf, v_neg1_hf);
+    const HVX_Vector de     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(pb), va_e_f32));
+    const HVX_Vector do_    = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(pb), va_o_f32));
+    const HVX_Vector pe     = Q6_Vqf32_vmpy_VsfVsf(de, vb_e_f32);
+    const HVX_Vector po     = Q6_Vqf32_vmpy_VsfVsf(do_, vb_o_f32);
+#else
     /* Wave 2B-1 (llama.cpp#34660): Native v79+ Q6_Wsf_vmpyacc_WsfVhfVhf fused subtract! */
     const HVX_VectorPair diff = Q6_Wsf_vmpyacc_WsfVhfVhf(
         Q6_W_vcombine_VV(va_o_f32, va_e_f32), b_hf, v_neg1_hf);
     const HVX_Vector pe = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(diff), vb_e_f32);
     const HVX_Vector po = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(diff), vb_o_f32);
+#endif
     const HVX_Vector r  = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(po, pe));
     return Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(r, vmax_hf), vmin_hf);
 }

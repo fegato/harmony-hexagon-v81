@@ -636,7 +636,11 @@ static int q4_pool_start(q4_dsp_session_t *s, uint32_t n_workers) {
     if (n_workers > Q4_DSP_MAX_WORKERS) n_workers = Q4_DSP_MAX_WORKERS;
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
     {
+#if (__HEXAGON_ARCH__ <= 75)
+        uint32_t max_hvx = s->hvx_128b_units ? s->hvx_128b_units : 4u;
+#else
         uint32_t max_hvx = s->hvx_128b_units ? s->hvx_128b_units : 6u;
+#endif
         if (n_workers > max_hvx) n_workers = max_hvx;
     }
 #endif
@@ -2591,7 +2595,9 @@ int q4_dsp_init_session(
     atomic_store_explicit(&s->ring_stop,    0u, memory_order_release);
     atomic_store_explicit(&s->ring_closing, 0u, memory_order_release);
     if (n_workers == 0u) {
-#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ <= 75)
+        n_workers = s->hvx_128b_units ? s->hvx_128b_units : 4u; /* 4x 128B HVX on SM8650 v75 / SM8550 v73 */
+#elif defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
         n_workers = s->hvx_128b_units ? s->hvx_128b_units : 6u; /* 6x 128B HVX on SM8750 v79 */
 #else
         n_workers = s->hvx_128b_units ? s->hvx_128b_units : 8u; /* 8x 128B HVX on SM8850 */
@@ -2605,6 +2611,10 @@ int q4_dsp_init_session(
     if (s->ring) {
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 85)
         s->ring->dsp_arch_rev  = 0x85u;
+#elif defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ == 75)
+        s->ring->dsp_arch_rev  = 0x75u;
+#elif defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ == 73)
+        s->ring->dsp_arch_rev  = 0x73u;
 #elif defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
         s->ring->dsp_arch_rev  = 0x79u;
 #else

@@ -4881,7 +4881,10 @@ bool      q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_
 /* #245: auto-select dma40 on TRELLIS32 FNT-i8 packs unless --tier2-mode explicit */
 q4_tier2_mode_t q4_select_default_tier2_mode(bool explicit_mode, q4_tier2_mode_t requested,
                                              bool has_trellis32);
-/* Wave-9 Pillar 2 (#549 P0-1) + #1316 + #1509: Hexagon v79/v81/v83/v85+ arch probe & skel selector */
+/* Wave-9 Pillar 2 (#549 P0-1) + #1316 + #1509 + Multi-SoC v73/v75 readiness:
+ * Hexagon v73/v75/v79/v81/v83/v85+ arch probe & skel selector */
+bool            q4_arch_is_v73(uint32_t arch_ver);
+bool            q4_arch_is_v75(uint32_t arch_ver);
 bool            q4_arch_is_v79(uint32_t arch_ver, uint32_t hvx_128b_units);
 bool            q4_arch_is_v85(uint32_t arch_ver);
 bool            q4_arch_is_supported_npu(uint32_t arch_ver);
