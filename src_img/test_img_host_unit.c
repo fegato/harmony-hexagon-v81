@@ -5406,6 +5406,19 @@ static void test_v7_moonshot_ocl_and_tokcache(void) {
             if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_NO_PREV_STATE) fc_ok = false;
             (void)q4_img_tokcache_plan_step(&st, &w0_cfg, u_pre0, u_post0, st.edge_mask, 5u, 11u, false, &p_chk);
             if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_NO_PREV_STATE) fc_ok = false;
+
+            /* All-reuse (n_active == 0) scatter with NULL u_compact_out MUST succeed cleanly! */
+            uint8_t zero_mask[256];
+            memset(zero_mask, 0, sizeof(zero_mask));
+            q4_img_tokcache_cfg_t all_cfg = cfg;
+            all_cfg.tok_rel_l1_thresh = 100.0f;
+            (void)q4_img_tokcache_plan_step(&st, &all_cfg, u_pre0, u_post0, zero_mask, 6u, 11u, false, &p_chk);
+            if (!p_chk.use_selective || p_chk.n_active != 0u || p_chk.n_reuse != N_TOK) {
+                fc_ok = false;
+            } else {
+                int snull_rc = q4_img_tokcache_scatter_and_reuse(&st, u_post0, NULL, 6u, u_blend);
+                if (snull_rc != Q4_IMG_OK) fc_ok = false;
+            }
         }
 
         q4_img_tokcache_state_free(&st);
@@ -5473,7 +5486,10 @@ static void test_v7_moonshot_ocl_and_tokcache(void) {
                 q4_img_tokcache_stats_t st_ref;
                 q4_img_ming_dit_get_tokcache_stats(d, &st_ref);
 
-                /* Clear ref -> T2I step 0 (warmup full) + step 1 (selective hit!) */
+                /* Clear ref -> T2I step 0 (full, no prev) + step 1 (selective hit!) with warmup_steps=0
+                 * already configured BEFORE prepare_caption so we genuinely verify prepare_caption's reset! */
+                tcfg.warmup_steps = 0u;
+                q4_img_ming_dit_set_tokcache_cfg(d, &tcfg);
                 int rt0 = q4_img_ming_dit_set_ref_latent(d, NULL, 0u, 0u);
                 int rt1 = (rt0 == Q4_IMG_OK)
                         ? q4_img_ming_dit_step_vpred_ex(d, lat, HL, WL, 0.7f, 0u, 6u, vp_sel, NULL) : rt0;
@@ -5482,15 +5498,30 @@ static void test_v7_moonshot_ocl_and_tokcache(void) {
                 q4_img_tokcache_stats_t st_t2i;
                 q4_img_ming_dit_get_tokcache_stats(d, &st_t2i);
 
-                /* Multi-prompt reuse on same DiT instance: prepare_caption MUST reset tokcache_st
-                 * so a new generation starting at step 0 (even with warmup_steps=0) never reuses stale cache! */
-                tcfg.warmup_steps = 0u;
-                q4_img_ming_dit_set_tokcache_cfg(d, &tcfg);
+                /* Multi-prompt reuse on same DiT instance WITHOUT calling set_tokcache_cfg:
+                 * prepare_caption() itself MUST reset tokcache_st so step 2 (<= prior hit, >0) fails closed! */
                 int rcap2 = q4_img_ming_dit_prepare_caption(d, sc_e, 2u, cf_2, 2u, NULL);
                 int rnew0 = (rcap2 == Q4_IMG_OK)
-                          ? q4_img_ming_dit_step_vpred_ex(d, lat, HL, WL, 0.7f, 0u, 6u, vp_sel, NULL) : rcap2;
+                          ? q4_img_ming_dit_step_vpred_ex(d, lat, HL, WL, 0.7f, 2u, 6u, vp_sel, NULL) : rcap2;
                 q4_img_tokcache_stats_t st_newgen;
                 q4_img_ming_dit_get_tokcache_stats(d, &st_newgen);
+
+                /* All-flat latent (n_active == 0) end-to-end Ming DiT scatter-skip check:
+                 * reset via prepare_caption so step 0 seeds full state on lat_flat, then step 1
+                 * has identical flat input -> n_active == 0u selective reuse! */
+                float *lat_flat = (float *)malloc(16u * sp * sizeof(float));
+                int rflat1 = Q4_IMG_ERR_OOM;
+                if (lat_flat) {
+                    for (size_t i = 0u; i < 16u * sp; i++) lat_flat[i] = 0.25f;
+                    int rcap3  = q4_img_ming_dit_prepare_caption(d, sc_e, 2u, cf_2, 2u, NULL);
+                    int rflat0 = (rcap3 == Q4_IMG_OK)
+                               ? q4_img_ming_dit_step_vpred_ex(d, lat_flat, HL, WL, 0.7f, 0u, 6u, vp_sel, NULL) : rcap3;
+                    rflat1 = (rflat0 == Q4_IMG_OK)
+                           ? q4_img_ming_dit_step_vpred_ex(d, lat_flat, HL, WL, 0.7f, 1u, 6u, vp_sel, NULL) : rflat0;
+                }
+                q4_img_tokcache_stats_t st_flat;
+                q4_img_ming_dit_get_tokcache_stats(d, &st_flat);
+                free(lat_flat);
 
                 bool all_fin = true;
                 for (size_t i = 0u; i < 16u * sp; i++) {
@@ -5503,6 +5534,8 @@ static void test_v7_moonshot_ocl_and_tokcache(void) {
                              st_t2i.tokens_reused > 0ULL && st_t2i.last_n_active >= 4u &&
                              rnew0 == Q4_IMG_OK && st_newgen.hits == 0u &&
                              st_newgen.last_reason == (uint32_t)Q4_IMG_TOKCACHE_REASON_NO_PREV_STATE &&
+                             rflat1 == Q4_IMG_OK && st_flat.hits >= 1u &&
+                             st_flat.last_n_active == 0u &&
                              all_fin);
             }
             free(sc_e); free(cf_2); free(lat); free(ref_lat); free(vp_def); free(vp_sel);

@@ -657,7 +657,7 @@ int q4_img_tokcache_scatter_and_reuse(q4_img_tokcache_state_t *st,
                                       const float *u_compact_out,
                                       uint32_t step_idx,
                                       float *u_full_out) {
-    if (!st || !u_post0 || !u_compact_out || !u_full_out ||
+    if (!st || !u_post0 || (st->n_active > 0u && !u_compact_out) || !u_full_out ||
         st->n_img_tok == 0u || st->dim == 0u) {
         return TOKCACHE_ERR_ARG;
     }
