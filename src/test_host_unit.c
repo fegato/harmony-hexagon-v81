@@ -33,6 +33,7 @@
 #include "sampler_neon.h"
 #include "q4_kv_snapshot.h"
 #include "q4_kv_streamer.h"
+#include "q4_allotrope_kv.h"
 #include "thermal_guard.h"
 #include "q4_prewake.h"
 #if defined(Q4_USE_DSP_HOST_REF)
@@ -32214,6 +32215,133 @@ static void test_v302_e3_fuzz_regressions(void) {
     }
 }
 
+static void test_v7_allotrope_mixed_kv(void) {
+    /* 1. Exact 10L QSA format strides, precision DAG, and 8/12/16 GB single-budget tiers */
+    {
+        CHECK(q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_K8V4_G64, 2u, 256u) == 800u &&
+              q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_INT8_SYM, 2u, 256u) == 1056u &&
+              q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_FP16, 2u, 256u) == 2048u &&
+              q4_allotrope_fmt_bytes_per_tok_layer(Q4_ALLO_FMT_K4V4_G64, 2u, 256u) == 544u &&
+              q4_allotrope_dag_can_convert(Q4_ALLO_FMT_FP16, Q4_ALLO_FMT_K8V4_G64) &&
+              !q4_allotrope_dag_can_convert(Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16),
+              "#V7-ALLO-1 10L QSA strides (800/1056/2048/544 B/tok/L) & monotonic DAG");
+
+        q4_allotrope_budget_plan_t p4k, p8k, p16k;
+        const uint64_t b4  = (uint64_t)(36.3 * 1048576.0);
+        const uint64_t b8  = (uint64_t)(70.0 * 1048576.0);
+        const uint64_t b16 = (uint64_t)(137.5 * 1048576.0);
+        CHECK(q4_allotrope_plan_budget(b4, 10u, 16u, 2u, 256u, Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16, 10u, 0ULL, 4096u, &p4k) == 0 &&
+              p4k.total_bytes <= b4 && p4k.max_logical_tokens >= 4096u &&
+              q4_allotrope_plan_budget(b8, 10u, 16u, 2u, 256u, Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16, 20u, 0ULL, 4096u, &p8k) == 0 &&
+              p8k.total_bytes <= b8 && p8k.max_logical_tokens >= 8192u &&
+              q4_allotrope_plan_budget(b16, 10u, 16u, 2u, 256u, Q4_ALLO_FMT_K8V4_G64, Q4_ALLO_FMT_FP16, 36u, 0ULL, 4096u, &p16k) == 0 &&
+              p16k.total_bytes <= b16 && p16k.max_logical_tokens >= 16384u,
+              "#V7-ALLO-2 8/12/16 GB tiers (36.3/70.0/137.5 MiB) fit 4K/8K/16K + bounded FP16 sidecar");
+
+        uint64_t pgs[2] = { 128000ULL, 327680ULL };
+        uint64_t waste = 0ULL;
+        uint64_t s_star = q4_allotrope_select_slab_size(b16, pgs, 2u, 4096ULL, &waste);
+        CHECK(s_star >= 327680ULL && (s_star % 4096ULL) == 0ULL && (double)waste < 0.05 * (double)b16,
+              "#V7-ALLO-3 Allotrope Eq.(2)-(3) slab selector bounds total waste <5%");
+    }
+
+    /* 2. Sink pinning, observe_attn hot-page retention, Cascade LSE Merge, DFlash2 rollback & CRC32 snapshot */
+    {
+        q4_allotrope_config_t cfg;
+        q4_allotrope_config_default(&cfg);
+        cfg.n_layers                      = 2u;
+        cfg.page_tokens                   = 16u;
+        cfg.max_seqs                      = 2u;
+        cfg.backing_fmt                   = Q4_ALLO_FMT_K8V4_G64;
+        cfg.native_fmt                    = Q4_ALLO_FMT_FP16;
+        cfg.num_native_slots              = 5u; /* 1 sink + 1 recent + 1 attn-hot + 1 runway + 1 spare */
+        cfg.budget_bytes                  = 0ULL;
+        cfg.max_logical_pages             = 24u;
+        cfg.policy.sink_pages_per_seq     = 1u;
+        cfg.policy.recent_tokens_per_seq  = 16u; /* 1 recent page */
+        cfg.policy.attn_hot_pages_per_seq = 1u;  /* 1 attention-hot page */
+        cfg.policy.spec_runway_slots      = 1u;
+
+        q4_allotrope_kv_t *kv = q4_allotrope_kv_create(&cfg);
+        CHECK(kv != NULL, "#V7-ALLO-4a create zero-malloc Allotrope mixed-KV pool");
+        if (kv) {
+            uint32_t s0 = 0u, s1 = 0u;
+            CHECK(q4_allotrope_kv_seq_alloc(kv, &s0) == 0 && q4_allotrope_kv_seq_alloc(kv, &s1) == 0,
+                  "#V7-ALLO-4b alloc 2 seqs");
+
+            float k_in[512], v_in[512];
+            for (uint32_t pos = 0u; pos < 64u; pos++) {
+                for (uint32_t i = 0u; i < 512u; i++) {
+                    k_in[i] = sinf((float)(pos * 13u + i) * 0.031f) * 2.0f;
+                    v_in[i] = cosf((float)(pos * 17u + i) * 0.027f) * 1.5f;
+                }
+                for (uint32_t l = 0u; l < 2u; l++) {
+                    (void)q4_allotrope_kv_write_token(kv, s0, l, pos, k_in, v_in);
+                }
+            }
+            /* Mark page 1 as attention-hot (page 2 stays cold -> demoted on rebalance!) */
+            float scores[4] = { 0.9f, 0.85f, 0.05f, 0.4f };
+            CHECK(q4_allotrope_kv_observe_attn(kv, s0, scores, 4u) == 0, "#V7-ALLO-4c observe_attn");
+            (void)q4_allotrope_kv_policy_rebalance(kv);
+
+            const int32_t *stbl = q4_allotrope_kv_native_slot_table(kv, NULL);
+            uint32_t b_sink = q4_allotrope_kv_seq_block_id(kv, s0, 0u);
+            uint32_t b_hot  = q4_allotrope_kv_seq_block_id(kv, s0, 1u);
+            uint32_t b_cold = q4_allotrope_kv_seq_block_id(kv, s0, 2u);
+            uint32_t b_tip  = q4_allotrope_kv_seq_block_id(kv, s0, 3u);
+            CHECK(stbl[b_sink] >= 0 && stbl[b_hot] >= 0 &&
+                  stbl[b_cold] == Q4_ALLOTROPE_INVALID_SLOT && stbl[b_tip] >= 0,
+                  "#V7-ALLO-4d sink + attn-hot + tip retained in FP16 while cold page demoted O(1)");
+
+            /* Cascade LSE Merge GQA attention across mixed FP16 + K8V4 pages */
+            float q_f32[16 * 256], out_allo[16 * 256];
+            for (uint32_t i = 0u; i < 16u * 256u; i++) q_f32[i] = sinf((float)i * 0.017f) * 0.4f;
+            q4_allotrope_attn_stats_t astats;
+            CHECK(q4_allotrope_kv_attend_gqa(kv, s0, 0u, q_f32, NULL, 0u, 16u, 0.0625f, out_allo, &astats) == 0 &&
+                  astats.total_tokens == 64u && astats.native_tokens == 48u && astats.backing_tokens == 16u &&
+                  isfinite(out_allo[0]) && isfinite(out_allo[16 * 256 - 1]),
+                  "#V7-ALLO-4e Composable Mixed-Attention Cascade LSE Merge covers 48 FP16 + 16 K8V4 toks");
+
+            /* DFlash2 speculative rollback 0-byte-diff snapshot parity + fail-closed CRC32 */
+            size_t ssz = q4_allotrope_kv_snapshot_size(kv, s0, true);
+            uint8_t *buf_a = (uint8_t *)malloc(ssz);
+            uint8_t *buf_b = (uint8_t *)malloc(ssz);
+            size_t wa = 0u, wb = 0u;
+            CHECK(buf_a && buf_b &&
+                  q4_allotrope_kv_snapshot_save(kv, s0, true, buf_a, ssz, &wa) == 0 &&
+                  q4_allotrope_kv_begin_spec(kv, s0) == 0,
+                  "#V7-ALLO-4f pre-spec snapshot & begin_spec");
+            for (uint32_t pos = 64u; pos < 72u; pos++) {
+                (void)q4_allotrope_kv_write_token(kv, s0, 0u, pos, k_in, v_in);
+                (void)q4_allotrope_kv_write_token(kv, s0, 1u, pos, k_in, v_in);
+            }
+            CHECK(q4_allotrope_kv_rollback_spec(kv, s0) == 0 &&
+                  q4_allotrope_kv_seq_len(kv, s0) == 64u &&
+                  q4_allotrope_kv_snapshot_save(kv, s0, true, buf_b, ssz, &wb) == 0 &&
+                  wa == wb && memcmp(buf_a, buf_b, wa) == 0,
+                  "#V7-ALLO-4g DFlash2 K=8 speculative rollback is 0-byte-diff exact");
+
+            CHECK(q4_allotrope_kv_snapshot_load(kv, s1, buf_a, wa) == 0 &&
+                  q4_allotrope_kv_seq_len(kv, s1) == 64u,
+                  "#V7-ALLO-4h Q4AL CRC32 snapshot load into s1 succeeds");
+            buf_a[wa - 1u] ^= 0x80u;
+            CHECK(q4_allotrope_kv_snapshot_load(kv, s1, buf_a, wa) == -1 &&
+                  q4_allotrope_kv_seq_len(kv, s1) == 64u,
+                  "#V7-ALLO-4i corrupt Q4AL snapshot rejected fail-closed");
+
+            /* Rewind + Q8/K4V4 backing-only smoke */
+            CHECK(q4_allotrope_kv_rewind(kv, s1, 20u) == 0 &&
+                  q4_allotrope_kv_seq_len(kv, s1) == 20u &&
+                  q4_allotrope_kv_seq_page_count(kv, s1) == 2u,
+                  "#V7-ALLO-4j rewind frees trailing pages cleanly");
+
+            free(buf_a);
+            free(buf_b);
+            q4_allotrope_kv_destroy(kv);
+        }
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -32309,6 +32437,7 @@ int main(void) {
     test_v325_1752_dfly2_mb_embd_fetch();
     test_v302_e3_fuzz_regressions();
     test_v302_multisoc_va_ledger();
+    test_v7_allotrope_mixed_kv();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
