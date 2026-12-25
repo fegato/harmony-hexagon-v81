@@ -2809,8 +2809,12 @@ int q4_dsp_close(remote_handle64 h) {
     if (!s) return AEE_SUCCESS;
     q4_wait_ring_exit(s);
     q4_idle_watch_stop(s);
+    /* Serialize worker/HMX teardown against q4_idle_watch_entry without waking CDSP if asleep
+     * (neither worker thread ever acquires pwr_lock, so deadlock-free). */
+    q4_futex_lock(&s->pwr_lock);
     q4_hmx_queue_stop(s);
     q4_pool_stop(s);
+    q4_futex_unlock(&s->pwr_lock);
     q4_engine_destroy(&s->engine);
     q4_ext_unmap_all(s);
     q4_dma_destroy(&s->dma);
@@ -2899,8 +2903,13 @@ int q4_dsp_init_session(
         n_workers = s->hvx_128b_units ? s->hvx_128b_units : 8u; /* 8x 128B HVX on SM8850 */
 #endif
     }
+    /* D1: Hold active power across q4_pool_start() + ring clock publish so
+     * q4_idle_watch_entry cannot race pool_started/n_workers/pool_sleep_req and
+     * s->ring->dsp_clk_mhz never reports a deep-sleep clock if >2s elapsed after open. */
+    q4_session_power_begin_active(s);
     if (q4_pool_start(s, n_workers) != Q4_OK) {
         *active_workers = 0u;
+        q4_session_power_end_active(s);
         return AEE_EFAILED;
     }
 
@@ -2925,6 +2934,7 @@ int q4_dsp_init_session(
         q4_dcache_clean(&s->ring->cmd_tail, Q4_IPC_CACHELINE);
     }
     *active_workers = s->n_workers;
+    q4_session_power_end_active(s);
     return AEE_SUCCESS;
 }
 
@@ -2938,8 +2948,12 @@ int q4_dsp_shutdown_session(remote_handle64 h) {
         s->ring       = NULL;
         s->ring_bytes = 0u;
     }
+    /* Serialize worker/HMX teardown against q4_idle_watch_entry without waking CDSP if asleep
+     * (neither worker thread ever acquires pwr_lock, so deadlock-free). */
+    q4_futex_lock(&s->pwr_lock);
     q4_hmx_queue_stop(s);
     q4_pool_stop(s);
+    q4_futex_unlock(&s->pwr_lock);
     q4_engine_destroy(&s->engine);
     memset(s->regions, 0, sizeof(s->regions));
     s->initialized = 0;

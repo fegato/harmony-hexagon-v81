@@ -18,13 +18,14 @@
  *   - Automatically re-acquires full turbo votes in exact reverse order on the
  *     next inference command before locking HVX/HMX (0 leaked votes, idempotent).
  *
- * Strictly valid ISO C11 (zero dynamic allocation, compiles on both Hexagon cDSP
- * and native host unit / ASan+UBSan / Clang Static Analyzer test suites).
+ * Header-only ISO C11 (matches q4_dma_pace.h & q4_smmu_quarantine.h; zero dynamic
+ * allocation; compiled on Hexagon cDSP and all host/CI/Static Analyzer suites).
  */
 #ifndef Q4_DCVS_H
 #define Q4_DCVS_H
 
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,10 @@ extern "C" {
  * (uses bit 26 to stay disjoint from bit 25 Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D). */
 #ifndef Q4_DSP_CAP_IDLE_DEEP_SLEEP
 #define Q4_DSP_CAP_IDLE_DEEP_SLEEP       (1u << 26)
+#endif
+
+#ifndef Q4_DSP_SFLAG_NO_DCVS_LATENCY
+#define Q4_DSP_SFLAG_NO_DCVS_LATENCY     (1u << 31)
 #endif
 
 /* Q4_OP_SET_POWER_MODE cmd->power_mode values (zero FastRPC ABI breaks) */
@@ -108,46 +113,272 @@ typedef struct q4_dcvs_mgr_s {
     uint32_t        explicit_releases;
 } q4_dcvs_mgr_t;
 
+static inline uint32_t q4_dcvs_clamp_timeout_ms(uint32_t ms) {
+    if (ms > Q4_DCVS_MAX_IDLE_TIMEOUT_MS) return Q4_DCVS_MAX_IDLE_TIMEOUT_MS;
+    return ms;
+}
+
+static inline int q4_dcvs_want_latency(uint32_t session_flags) {
+    return ((session_flags & Q4_DSP_SFLAG_NO_DCVS_LATENCY) == 0u) ? 1 : 0;
+}
+
+static inline int32_t q4_dcvs_apply_active_votes(q4_dcvs_mgr_t *m) {
+    const int want_latency = q4_dcvs_want_latency(m->session_flags);
+    int32_t rc = 0;
+
+    if (m->ops.set_dcvs_active) {
+        rc = m->ops.set_dcvs_active(m->ops_ctx, m->session_flags, want_latency);
+    }
+    m->dcvs_active = 1u;
+    m->dcvs_corner = Q4_DCVS_CORNER_MAX;
+    if (want_latency) {
+        m->dcvs_latency_voted = 1u;
+    } else if (m->dcvs_latency_voted) {
+        if (m->ops.reset_sleep_latency) {
+            (void)m->ops.reset_sleep_latency(m->ops_ctx, Q4_DCVS_SLEEP_LATENCY_DEFAULT_US);
+        }
+        m->dcvs_latency_voted = 0u;
+    }
+
+    if (!m->ceng_voted) {
+        if (m->ops.set_ceng_active) {
+            (void)m->ops.set_ceng_active(m->ops_ctx);
+        }
+        m->ceng_voted = 1u;
+    }
+
+    if (!m->hvx_power_on) {
+        if (m->ops.set_hvx_power) {
+            (void)m->ops.set_hvx_power(m->ops_ctx, 1);
+        }
+        m->hvx_power_on = 1u;
+    }
+
+    if (!m->hmx_power_on) {
+        if (m->ops.set_hmx_power) {
+            (void)m->ops.set_hmx_power(m->ops_ctx, 1);
+        }
+        m->hmx_power_on = 1u;
+    }
+
+    if (m->ops.resume_workers) {
+        m->ops.resume_workers(m->ops_ctx);
+    }
+
+    m->state         = Q4_DCVS_STATE_ACTIVE;
+    m->last_power_rc = rc;
+    return rc;
+}
+
+static inline int32_t q4_dcvs_apply_release_votes(q4_dcvs_mgr_t *m) {
+    int32_t rc = 0;
+
+    /* Exact reverse release order (llama.cpp#35557):
+     *   HMX off -> HVX off -> CENG DISABLE -> DCVS_v3 DISABLE + LPM_ENABLE_ALL -> latency reset */
+    if (m->hmx_power_on) {
+        if (m->ops.set_hmx_power) {
+            (void)m->ops.set_hmx_power(m->ops_ctx, 0);
+        }
+        m->hmx_power_on = 0u;
+    }
+
+    if (m->hvx_power_on) {
+        if (m->ops.set_hvx_power) {
+            (void)m->ops.set_hvx_power(m->ops_ctx, 0);
+        }
+        m->hvx_power_on = 0u;
+    }
+
+    if (m->ceng_voted) {
+        if (m->ops.set_ceng_release) {
+            (void)m->ops.set_ceng_release(m->ops_ctx);
+        }
+        m->ceng_voted = 0u;
+    }
+
+    if (m->dcvs_active) {
+        if (m->ops.set_dcvs_release) {
+            rc = m->ops.set_dcvs_release(m->ops_ctx);
+        }
+        m->dcvs_active = 0u;
+    }
+    m->dcvs_corner = Q4_DCVS_CORNER_DISABLE;
+
+    if (m->dcvs_latency_voted) {
+        if (m->ops.reset_sleep_latency) {
+            (void)m->ops.reset_sleep_latency(m->ops_ctx, Q4_DCVS_SLEEP_LATENCY_DEFAULT_US);
+        }
+        m->dcvs_latency_voted = 0u;
+    }
+
+    m->state         = Q4_DCVS_STATE_DEEP_SLEEP;
+    m->last_power_rc = rc;
+    return rc;
+}
+
 /* Initialize manager and acquire initial active turbo votes (0 -> 1). */
-int32_t q4_dcvs_init(q4_dcvs_mgr_t *m,
-                     const q4_dcvs_ops_t *ops,
-                     void *ops_ctx,
-                     uint32_t session_flags,
-                     uint32_t idle_timeout_ms,
-                     uint64_t now_us);
+static inline int32_t q4_dcvs_init(q4_dcvs_mgr_t *m,
+                                   const q4_dcvs_ops_t *ops,
+                                   void *ops_ctx,
+                                   uint32_t session_flags,
+                                   uint32_t idle_timeout_ms,
+                                   uint64_t now_us) {
+    if (!m) return -1;
+    memset(m, 0, sizeof(*m));
+    if (ops) m->ops = *ops;
+    m->ops_ctx          = ops_ctx;
+    m->session_flags    = session_flags;
+    m->idle_timeout_ms  = q4_dcvs_clamp_timeout_ms(idle_timeout_ms);
+    m->idle_timeout_us  = (uint64_t)m->idle_timeout_ms * 1000ULL;
+    m->last_activity_us = now_us;
+    return q4_dcvs_apply_active_votes(m);
+}
 
 /* Update session_flags (e.g. NO_DCVS_LATENCY A/B opt-out after open). */
-int32_t q4_dcvs_set_session_flags(q4_dcvs_mgr_t *m, uint32_t session_flags, uint64_t now_us);
+static inline int32_t q4_dcvs_set_session_flags(q4_dcvs_mgr_t *m,
+                                                uint32_t session_flags,
+                                                uint64_t now_us) {
+    if (!m || m->state == Q4_DCVS_STATE_UNINIT) return -1;
+    m->session_flags = session_flags;
+    if (m->state == Q4_DCVS_STATE_ACTIVE) {
+        const int want_latency = q4_dcvs_want_latency(m->session_flags);
+        if ((want_latency ? 1u : 0u) != m->dcvs_latency_voted) {
+            m->last_activity_us = now_us;
+            return q4_dcvs_apply_active_votes(m);
+        }
+    }
+    return 0;
+}
 
 /* Configure auto idle timeout in ms (0 disables auto timer; >MAX clamped to MAX). */
-void q4_dcvs_set_idle_timeout_ms(q4_dcvs_mgr_t *m, uint32_t timeout_ms, uint64_t now_us);
+static inline void q4_dcvs_set_idle_timeout_ms(q4_dcvs_mgr_t *m,
+                                               uint32_t timeout_ms,
+                                               uint64_t now_us) {
+    if (!m) return;
+    m->idle_timeout_ms = q4_dcvs_clamp_timeout_ms(timeout_ms);
+    m->idle_timeout_us = (uint64_t)m->idle_timeout_ms * 1000ULL;
+    if (m->state == Q4_DCVS_STATE_ACTIVE && now_us > m->last_activity_us) {
+        m->last_activity_us = now_us;
+    }
+}
 
 /* Mark start of an active inference command: wakes CDSP from DEEP_SLEEP if needed,
  * increments active_cmds, and updates last_activity_us. */
-int32_t q4_dcvs_begin_active(q4_dcvs_mgr_t *m, uint64_t now_us);
+static inline int32_t q4_dcvs_begin_active(q4_dcvs_mgr_t *m, uint64_t now_us) {
+    if (!m || m->state == Q4_DCVS_STATE_UNINIT) return -1;
+    int32_t rc = 0;
+    if (m->state == Q4_DCVS_STATE_DEEP_SLEEP) {
+        rc = q4_dcvs_apply_active_votes(m);
+        m->deep_sleep_wakeups++;
+    }
+    m->active_cmds++;
+    m->last_activity_us = now_us;
+    return rc;
+}
 
 /* Mark end of an active inference command: updates last_activity_us and decrements active_cmds.
  * Returns 1 if active_cmds reached 0 while ACTIVE with auto-idle enabled (caller should wake
  * the idle watcher thread), else 0. */
-int q4_dcvs_end_active(q4_dcvs_mgr_t *m, uint64_t now_us);
+static inline int q4_dcvs_end_active(q4_dcvs_mgr_t *m, uint64_t now_us) {
+    if (!m || m->state == Q4_DCVS_STATE_UNINIT) return 0;
+    if (m->active_cmds > 0u) {
+        m->active_cmds--;
+    }
+    if (now_us >= m->last_activity_us) {
+        m->last_activity_us = now_us;
+    }
+    return (m->active_cmds == 0u &&
+            m->state == Q4_DCVS_STATE_ACTIVE &&
+            m->idle_timeout_us > 0ULL) ? 1 : 0;
+}
 
 /* Enter full CDSP deep sleep (idempotent; refuses safely if active_cmds > 0 or workers busy).
  * Returns 0 on success (now in DEEP_SLEEP), 1 if deferred/aborted due to active work, <0 on error. */
-int32_t q4_dcvs_enter_deep_sleep(q4_dcvs_mgr_t *m, uint64_t now_us, int is_explicit);
+static inline int32_t q4_dcvs_enter_deep_sleep(q4_dcvs_mgr_t *m,
+                                               uint64_t now_us,
+                                               int is_explicit) {
+    if (!m || m->state == Q4_DCVS_STATE_UNINIT) return -1;
+    if (m->state == Q4_DCVS_STATE_DEEP_SLEEP) {
+        if (is_explicit) m->explicit_releases++;
+        return 0; /* Idempotent: 0 duplicate HAP_power_set calls */
+    }
+    if (m->active_cmds > 0u) {
+        m->aborted_sleeps++;
+        return 1;
+    }
+    if (m->ops.quiesce_workers) {
+        int32_t qrc = m->ops.quiesce_workers(m->ops_ctx);
+        if (qrc != 0) {
+            if (m->ops.resume_workers) {
+                m->ops.resume_workers(m->ops_ctx);
+            }
+            m->aborted_sleeps++;
+            return 1;
+        }
+    }
+    int32_t rc = q4_dcvs_apply_release_votes(m);
+    m->deep_sleep_entries++;
+    if (is_explicit) m->explicit_releases++;
+    if (now_us > m->last_activity_us) {
+        m->last_activity_us = now_us;
+    }
+    return rc;
+}
 
 /* Explicitly wake / re-acquire active turbo votes (idempotent if already ACTIVE). */
-int32_t q4_dcvs_reacquire_active(q4_dcvs_mgr_t *m, uint64_t now_us);
+static inline int32_t q4_dcvs_reacquire_active(q4_dcvs_mgr_t *m, uint64_t now_us) {
+    if (!m || m->state == Q4_DCVS_STATE_UNINIT) return -1;
+    m->last_activity_us = now_us;
+    if (m->state == Q4_DCVS_STATE_ACTIVE) {
+        return 0; /* Idempotent: already at full turbo */
+    }
+    int32_t rc = q4_dcvs_apply_active_votes(m);
+    m->deep_sleep_wakeups++;
+    return rc;
+}
 
 /* Evaluate what the idle watcher thread should do at time now_us (caller holds pwr_lock). */
-q4_dcvs_poll_action_t q4_dcvs_poll_check(const q4_dcvs_mgr_t *m,
-                                         uint64_t now_us,
-                                         uint64_t *out_sleep_us);
+static inline q4_dcvs_poll_action_t q4_dcvs_poll_check(const q4_dcvs_mgr_t *m,
+                                                       uint64_t now_us,
+                                                       uint64_t *out_sleep_us) {
+    if (out_sleep_us) *out_sleep_us = 0ULL;
+    if (!m || m->state != Q4_DCVS_STATE_ACTIVE ||
+        m->active_cmds > 0u || m->idle_timeout_us == 0ULL) {
+        return Q4_DCVS_POLL_PARK;
+    }
+    const uint64_t elapsed = (now_us >= m->last_activity_us)
+                           ? (now_us - m->last_activity_us) : 0ULL;
+    if (elapsed >= m->idle_timeout_us) {
+        return Q4_DCVS_POLL_ENTER_SLEEP;
+    }
+    uint64_t rem = m->idle_timeout_us - elapsed;
+    if (rem > Q4_DCVS_WATCH_MAX_CHUNK_US) {
+        rem = Q4_DCVS_WATCH_MAX_CHUNK_US;
+    }
+    if (rem == 0ULL) rem = 1000ULL;
+    if (out_sleep_us) *out_sleep_us = rem;
+    return Q4_DCVS_POLL_SLEEP_US;
+}
 
 /* Release all held power votes prior to HAP_power_destroy() on session close (0 leaked votes). */
-void q4_dcvs_shutdown(q4_dcvs_mgr_t *m);
+static inline void q4_dcvs_shutdown(q4_dcvs_mgr_t *m) {
+    if (!m || m->state == Q4_DCVS_STATE_UNINIT) return;
+    if (m->state == Q4_DCVS_STATE_ACTIVE) {
+        (void)q4_dcvs_apply_release_votes(m);
+    }
+    m->state       = Q4_DCVS_STATE_UNINIT;
+    m->active_cmds = 0u;
+}
 
 /* Exact count of currently held power votes (strictly 0 in DEEP_SLEEP / UNINIT). */
-uint32_t q4_dcvs_vote_balance(const q4_dcvs_mgr_t *m);
+static inline uint32_t q4_dcvs_vote_balance(const q4_dcvs_mgr_t *m) {
+    if (!m) return 0u;
+    return (uint32_t)m->dcvs_active +
+           (uint32_t)m->ceng_voted +
+           (uint32_t)m->hvx_power_on +
+           (uint32_t)m->hmx_power_on +
+           (uint32_t)m->dcvs_latency_voted;
+}
 
 #ifdef __cplusplus
 }
