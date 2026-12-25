@@ -1102,14 +1102,24 @@ static int dequant_fitq2_blob_impl(
     const uint32_t n_rg = n_rows >> 4;
     const uint32_t n_bands = (n_rows + 511u) >> 9;
 
-    size_t bkt = 0u, bktw = 0u, tiles_words = 0u, tiles_bytes = 0u;
+    size_t tiles_bytes = 0u;
     size_t srow_bytes = 0u;
-    if (bridge_mul_overflow_sz((size_t)n_bands, (size_t)n_kt, &bkt) ||
-        bridge_mul_overflow_sz(bkt, (size_t)nw, &bktw) ||
-        bridge_mul_overflow_sz(bktw, 32u, &tiles_words) ||
-        bridge_mul_overflow_sz(tiles_words, sizeof(uint32_t), &tiles_bytes) ||
-        bridge_mul_overflow_sz((size_t)n_rows, sizeof(float), &srow_bytes)) {
+    if (bridge_mul_overflow_sz((size_t)n_rows, sizeof(float), &srow_bytes)) {
         return Q4_ERR_INVALID_ARG;
+    }
+    if (is_plain8) {
+        /* Frozen FITQ 2.0 ABI (code_id=15 plain8): flat row-major uint8_t[n_rows][n_cols] at tiles_off */
+        if (bridge_mul_overflow_sz((size_t)n_rows, (size_t)n_cols, &tiles_bytes)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    } else {
+        size_t bkt = 0u, bktw = 0u, tiles_words = 0u;
+        if (bridge_mul_overflow_sz((size_t)n_bands, (size_t)n_kt, &bkt) ||
+            bridge_mul_overflow_sz(bkt, (size_t)nw, &bktw) ||
+            bridge_mul_overflow_sz(bktw, 32u, &tiles_words) ||
+            bridge_mul_overflow_sz(tiles_words, sizeof(uint32_t), &tiles_bytes)) {
+            return Q4_ERR_INVALID_ARG;
+        }
     }
     const size_t insign_bytes = (((size_t)n_cols + 31u) >> 5) * 4u;
     const size_t outsign_bytes = (((size_t)n_rows + 31u) >> 5) * 4u;
@@ -1142,16 +1152,34 @@ static int dequant_fitq2_blob_impl(
     const uint8_t *out_signs = (hdr.flags & Q4_FITQ2_FLAG_OUT_SIGNS) ? (base + hdr.outsign_off) : NULL;
     const uint8_t *tiles_bytes_base = base + hdr.tiles_off;
     const uint8_t *srow_base        = base + hdr.srow_off;
-    const int tile_inmajor          = (hdr.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u;
-    const float centre              = is_plain8 ? 128.0f : c->centre;
-    const float unit_f32            = is_plain8 ? 1.0f : hdr.unit_f32;
-    const int code_id               = (int)hdr.code_id;
 
     for (uint32_t r = 0u; r < n_rows; ++r) {
         if (!isfinite(bridge_rd_f32(srow_base + (size_t)r * 4u))) {
             return Q4_ERR_INVALID_ARG;
         }
     }
+
+    if (is_plain8) {
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(parallel_inner)
+#endif
+        for (uint32_t r = 0u; r < n_rows; ++r) {
+            const float srr = bridge_rd_f32(srow_base + (size_t)r * 4u);
+            const uint8_t *row_u8 = tiles_bytes_base + (size_t)r * n_cols;
+            float *dst = out + (size_t)r * n_cols;
+            for (uint32_t col = 0u; col < n_cols; ++col) {
+                dst[col] = srr * (float)((int32_t)row_u8[col] - 128);
+            }
+        }
+        return bridge_fitq2_unrotate_f64_to_f32(
+            out, n_rows, n_cols, (uint32_t)hdr.rot_in, (uint32_t)hdr.rot_out,
+            NULL, NULL, in_signs, out_signs, parallel_inner);
+    }
+
+    const int tile_inmajor = (hdr.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u;
+    const float centre     = c->centre;
+    const float unit_f32   = hdr.unit_f32;
+    const int code_id      = (int)hdr.code_id;
 
     int err = 0;
 #ifdef _OPENMP
@@ -1168,7 +1196,7 @@ static int dequant_fitq2_blob_impl(
         }
 
         uint8_t tile_q[256] = {0};
-        uint32_t tmp[64] = {0};
+        uint32_t tmp[48] = {0};
         const size_t super_tile_bytes = (size_t)nw * 32u * 4u;
         for (uint32_t kt = 0u; kt < n_kt; ++kt) {
             const size_t st_idx = tile_inmajor
@@ -1178,36 +1206,20 @@ static int dequant_fitq2_blob_impl(
             for (uint32_t w = 0u; w < nw; ++w) {
                 tmp[w] = bridge_rd_u32(kt_base + ((size_t)w * 32u + lane) * 4u);
             }
-            if (is_plain8) {
-                for (uint32_t w = 0u; w < 64u; ++w) {
-                    const uint32_t u = tmp[w];
-                    tile_q[4u * w + 0u] = (uint8_t)(u & 0xFFu);
-                    tile_q[4u * w + 1u] = (uint8_t)((u >> 8) & 0xFFu);
-                    tile_q[4u * w + 2u] = (uint8_t)((u >> 16) & 0xFFu);
-                    tile_q[4u * w + 3u] = (uint8_t)((u >> 24) & 0xFFu);
-                }
-            } else {
-                const int rc = q4_bridge_fitq2_decode_ring(code_id, tmp, 256u, tile_q, NULL);
-                if (rc != Q4_OK) {
-                    err |= rc;
-                    continue;
-                }
+            const int rc = q4_bridge_fitq2_decode_ring(code_id, tmp, 256u, tile_q, NULL);
+            if (rc != Q4_OK) {
+                err |= rc;
+                continue;
             }
             const uint32_t col0 = kt << 4;
             for (uint32_t r = 0u; r < 16u; ++r) {
                 float *dst = out + (size_t)(row0 + r) * n_cols + col0;
                 const uint8_t *src = tile_q + (size_t)r * 16u;
                 const float srr = sr[r];
-                if (is_plain8) {
-                    for (uint32_t col = 0u; col < 16u; ++col) {
-                        dst[col] = srr * (float)((int32_t)src[col] - 128);
-                    }
-                } else {
-                    for (uint32_t col = 0u; col < 16u; ++col) {
-                        const float dq = (float)src[col] - centre;
-                        const float su = dq * unit_f32;
-                        dst[col] = su * srr;
-                    }
+                for (uint32_t col = 0u; col < 16u; ++col) {
+                    const float dq = (float)src[col] - centre;
+                    const float su = dq * unit_f32;
+                    dst[col] = su * srr;
                 }
             }
         }

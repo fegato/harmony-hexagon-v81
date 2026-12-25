@@ -518,17 +518,18 @@ static void test_packed_tile32_ftq2_and_ftq1_compat(void) {
         }
     }
 
-    /* FTQ2 blob code_id=15 (plain8, W=64, layout=10) */
-    uint32_t p8_t32[64 * 32];
-    memset(p8_t32, 0, sizeof(p8_t32));
-    for (uint32_t w = 0u; w < 64u; ++w) {
-        uint32_t u = (uint32_t)p8_u8[4u * w + 0u]
-                   | ((uint32_t)p8_u8[4u * w + 1u] << 8)
-                   | ((uint32_t)p8_u8[4u * w + 2u] << 16)
-                   | ((uint32_t)p8_u8[4u * w + 3u] << 24);
-        p8_t32[w * 32u + 0u] = u;
-    }
-    const size_t p8_blob_sz = 128u + sizeof(p8_t32) + sizeof(p8_sr);
+    /* FTQ2 blob code_id=15 (plain8, W=64, layout=10): frozen ABI flat row-major uint8_t[n_rows][n_cols]
+     * Tested on non-512-row 32x16 matrix with rot_in=16 + in_signs and 128B-aligned offsets */
+    uint8_t p8_32x16[32 * 16];
+    for (int i = 0; i < 32 * 16; ++i) p8_32x16[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+    float p8_sr32[32], p8_ref32[32 * 16], p8_blob_out32[32 * 16];
+    for (int i = 0; i < 32; ++i) p8_sr32[i] = 0.01f * (float)(i + 1);
+    CHECK(q4_bridge_fitq2_dequant_plain8(p8_32x16, sizeof(p8_32x16), p8_sr32, 32u, 16u, 16u, 1u, in_sig, NULL, p8_ref32) == Q4_OK, "plain8 32x16 rot ok");
+
+    const uint32_t p8_tiles_off = 128u;
+    const uint32_t p8_srow_off = (p8_tiles_off + (uint32_t)sizeof(p8_32x16) + 127u) & ~127u; /* 640 */
+    const uint32_t p8_insig_off = (p8_srow_off + (uint32_t)sizeof(p8_sr32) + 127u) & ~127u; /* 768 */
+    const size_t p8_blob_sz = (size_t)p8_insig_off + 128u;                                   /* 896 */
     uint8_t *p8_blob = (uint8_t *)calloc(1u, p8_blob_sz);
     CHECK(p8_blob != NULL, "calloc FTQ2 plain8 blob");
     if (p8_blob) {
@@ -537,26 +538,29 @@ static void test_packed_tile32_ftq2_and_ftq1_compat(void) {
         hp8.magic = Q4_FITQ2_MAT_MAGIC;
         hp8.version = Q4_FITQ2_MAT_VERSION;
         hp8.code_id = 15u;
-        hp8.flags = Q4_FITQ2_FLAG_SROW_FP32 | Q4_FITQ2_FLAG_SIGNED_I8;
+        hp8.flags = Q4_FITQ2_FLAG_SROW_FP32 | Q4_FITQ2_FLAG_SIGNED_I8 | Q4_FITQ2_FLAG_IN_SIGNS;
         hp8.a8_block_size = 128u;
-        hp8.rot_in = 1u;
+        hp8.rot_in = 16u;
         hp8.rot_out = 1u;
-        hp8.n_rows = 16u;
+        hp8.n_rows = 32u;
         hp8.n_cols = 16u;
         hp8.unit_f32 = 1.0f;
         hp8.centre_f32 = 128.0f;
         hp8.tile_words = 64u;
-        hp8.tiles_off = 128u;
-        hp8.srow_off = 128u + (uint32_t)sizeof(p8_t32);
+        hp8.tiles_off = p8_tiles_off;
+        hp8.srow_off = p8_srow_off;
+        hp8.insign_off = p8_insig_off;
         hp8.total_bytes = (uint32_t)p8_blob_sz;
         memcpy(p8_blob, &hp8, sizeof(hp8));
-        memcpy(p8_blob + hp8.tiles_off, p8_t32, sizeof(p8_t32));
-        memcpy(p8_blob + hp8.srow_off, p8_sr, sizeof(p8_sr));
-        float p8_blob_out[256];
-        CHECK(q4_bridge_dequant_matrix_bounded(95u, Q4_LAYOUT_HVX_FITQ2_32, 0u, 0, p8_blob, p8_blob_sz, NULL, 16u, 16u, 0u, 0u, 0u, p8_blob_out) == Q4_OK, "FTQ2 plain8 blob dequant");
-        for (int i = 0; i < 256; ++i) {
-            CHECK(f32_bits(p8_blob_out[i]) == f32_bits(p8_out[i]), "FTQ2 plain8 bit diff at %d", i);
+        memcpy(p8_blob + hp8.tiles_off, p8_32x16, sizeof(p8_32x16));
+        memcpy(p8_blob + hp8.srow_off, p8_sr32, sizeof(p8_sr32));
+        memcpy(p8_blob + hp8.insign_off, in_sig, 4u);
+        CHECK(q4_bridge_dequant_matrix_bounded(95u, Q4_LAYOUT_HVX_FITQ2_32, 0u, 0, p8_blob, p8_blob_sz, NULL, 32u, 16u, 0u, 0u, 0u, p8_blob_out32) == Q4_OK, "FTQ2 plain8 flat row-major blob dequant");
+        for (int i = 0; i < 32 * 16; ++i) {
+            CHECK(f32_bits(p8_blob_out32[i]) == f32_bits(p8_ref32[i]), "FTQ2 plain8 32x16 bit diff at %d", i);
         }
+        /* Truncated plain8 FTQ2 blob MUST fail closed */
+        CHECK(q4_bridge_dequant_matrix_bounded(95u, Q4_LAYOUT_HVX_FITQ2_32, 0u, 0, p8_blob, p8_blob_sz - 1u, NULL, 32u, 16u, 0u, 0u, 0u, p8_blob_out32) != Q4_OK, "truncated FTQ2 plain8 blob must fail");
         free(p8_blob);
     }
 }
