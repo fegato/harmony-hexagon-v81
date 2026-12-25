@@ -3632,7 +3632,11 @@ int q4_two_pass_compute_layout(uint32_t k_super, uint32_t top_k, q4_two_pass_lay
 
     out->csr_weights_off      = (size_t)off;
     out->csr_weights_bytes    = (size_t)k_super * (size_t)tk * sizeof(float);
-    off                       = q4_align_up_u64(off + (uint64_t)out->csr_weights_bytes, 4096ULL);
+    off                       = q4_align_up_u64(off + (uint64_t)out->csr_weights_bytes, 128ULL);
+
+    out->pos_3d_off           = (size_t)off;
+    out->pos_3d_bytes         = (size_t)k_super * 3u * sizeof(int32_t);
+    off                       = q4_align_up_u64(off + (uint64_t)out->pos_3d_bytes, 4096ULL);
 
     if (off > Q4_TWO_PASS_MAX_BUF_BYTES) return -1;
     out->total_bytes = (size_t)off;
@@ -3680,6 +3684,7 @@ static void two_pass_arena_bind_ptrs(q4_two_pass_arena_t *arena) {
         arena->csr_weights = (float    *)(arena->base_ptr + arena->layout.csr_weights_off);
     }
     arena->csr_cap_pairs = arena->layout.k_super * arena->layout.top_k;
+    arena->pos_3d        = (int32_t *)(arena->base_ptr + arena->layout.pos_3d_off);
 }
 
 int q4_two_pass_arena_attach_ctrl(q4_two_pass_arena_t *arena, uint8_t *ctrl_ptr,
@@ -4969,17 +4974,19 @@ int q4_two_pass_build_cmd_pass_a_dense(const q4_two_pass_arena_t *arena,
                                                  false, out_cmd);
 }
 
-int q4_two_pass_build_cmd_pass_a_dense_full(const q4_two_pass_arena_t *arena,
-                                            uint32_t layer_id, uint32_t s_tok,
-                                            bool is_qsa_layer,
-                                            uint32_t pos_start, uint32_t step_flags,
-                                            q4_cmd_t *out_cmd) {
-    /* v2.0 G2/Q1 (#1288/#1300): Single full-s_tok OP=16|DENSE_BATCHED cmd (1D text RoPE only:
-     * rejects Q4_STEP_FLAG_MROPE_3D because io_scratch.pos_3d_off holds <= 128 tokens!). */
+int q4_two_pass_build_cmd_pass_a_dense_full_ex(const q4_two_pass_arena_t *arena,
+                                               uint32_t layer_id, uint32_t s_tok,
+                                               bool is_qsa_layer,
+                                               uint32_t pos_start, uint32_t step_flags,
+                                               uint64_t pos_3d_va,
+                                               q4_cmd_t *out_cmd) {
+    /* V7 Wave-13C: Single full-s_tok OP=16|DENSE_BATCHED cmd (1D text RoPE or multimodal 3D M-RoPE
+     * backed by arena->pos_3d; fails closed when QSA requests MROPE_3D with pos_3d_va == 0ULL!). */
     if (!arena || !out_cmd || arena->dsp_vaddr == 0ULL) return -1;
     const q4_two_pass_layout_t *lo = &arena->layout;
     if (s_tok == 0u || s_tok > lo->k_super) return -1;
-    if (is_qsa_layer && (step_flags & Q4_STEP_FLAG_MROPE_3D) != 0u) return -1;
+    const bool want_mr = (pos_3d_va != 0ULL) || ((step_flags & Q4_STEP_FLAG_MROPE_3D) != 0u);
+    if (is_qsa_layer && want_mr && pos_3d_va == 0ULL) return -1;
 
     memset(out_cmd, 0, sizeof(*out_cmd));
     const uint64_t base       = arena->dsp_vaddr;
@@ -4991,6 +4998,11 @@ int q4_two_pass_build_cmd_pass_a_dense_full(const q4_two_pass_arena_t *arena,
     out_cmd->pos_start  = pos_start;
     out_cmd->accel_mask = Q4_ACCEL_NPU_DEFAULT;
     out_cmd->flags      = step_flags | Q4_STEP_FLAG_DENSE_BATCHED;
+    if (is_qsa_layer && pos_3d_va != 0ULL) {
+        out_cmd->mrope_mode   = 1u;
+        out_cmd->pos_3d_vaddr = pos_3d_va;
+        out_cmd->flags       |= Q4_STEP_FLAG_MROPE_3D;
+    }
     out_cmd->arg[0]     = base + (uint64_t)lo->r_all_off;
     out_cmd->arg[1]     = base + (uint64_t)lo->x_moe_off;
     out_cmd->arg[2]     = aux_base;
@@ -5000,6 +5012,16 @@ int q4_two_pass_build_cmd_pass_a_dense_full(const q4_two_pass_arena_t *arena,
     out_cmd->arg[6]     = ((uint64_t)s_tok << 32) | 0ULL;
     out_cmd->arg[7]     = 0ULL;
     return 0;
+}
+
+int q4_two_pass_build_cmd_pass_a_dense_full(const q4_two_pass_arena_t *arena,
+                                            uint32_t layer_id, uint32_t s_tok,
+                                            bool is_qsa_layer,
+                                            uint32_t pos_start, uint32_t step_flags,
+                                            q4_cmd_t *out_cmd) {
+    /* Legacy 7-arg builder without pos_3d_va: continues rejecting MROPE_3D on QSA layers! */
+    return q4_two_pass_build_cmd_pass_a_dense_full_ex(arena, layer_id, s_tok, is_qsa_layer,
+                                                      pos_start, step_flags, 0ULL, out_cmd);
 }
 
 int q4_two_pass_build_cmd_dense_post(const q4_two_pass_arena_t *arena,
@@ -5188,12 +5210,17 @@ bool q4_two_pass_should_use_qsa_full_stok(uint32_t dsp_caps,
                                           bool dense_unsupported,
                                           uint32_t fitq_dense_count,
                                           bool vis_active) {
-    /* v2.0 Q1 (#1298/#1300): Single full-s_tok / full-half OP=16|DENSE_BATCHED QSA dispatch
-     * gated strictly on Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK (1u<<19) + Wave-13C + 1D text RoPE
-     * (!vis_active, since io_scratch.pos_3d_off holds <= 128 multimodal 3D M-RoPE triples!). */
-    return !vis_active &&
-           q4_two_pass_should_use_dense_batched(dsp_caps, dense_unsupported, fitq_dense_count) &&
-           ((dsp_caps & Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK) != 0u);
+    /* v2.0 Q1 + V7 Wave-13C: Single full-s_tok / full-half OP=16|DENSE_BATCHED QSA dispatch.
+     * 1D text requires TWO_PASS_QSA_FULL_STOK (1u<<19); multimodal 3D M-RoPE (vis_active)
+     * additionally requires TWO_PASS_QSA_FULL_STOK_MROPE3D (1u<<25) so legacy skels fail closed! */
+    if (!q4_two_pass_should_use_dense_batched(dsp_caps, dense_unsupported, fitq_dense_count) ||
+        ((dsp_caps & Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK) == 0u)) {
+        return false;
+    }
+    if (vis_active) {
+        return (dsp_caps & Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D) != 0u;
+    }
+    return true;
 }
 
 bool q4_two_pass_pass_a_needs_io_sync(uint32_t layer_id, bool has_ple, bool has_pos3d) {
@@ -5245,7 +5272,7 @@ static int tp_build_cmd_pass_a_dense_slice(const q4_two_pass_arena_t *arena,
     const q4_two_pass_layout_t *lo = &arena->layout;
     if (h_tok == 0u || h_off + h_tok > lo->k_super) return -1;
     if (allow_full_stok && is_qsa_layer &&
-        (pos_3d_va != 0ULL || (step_flags & Q4_STEP_FLAG_MROPE_3D) != 0u)) {
+        ((step_flags & Q4_STEP_FLAG_MROPE_3D) != 0u) && pos_3d_va == 0ULL) {
         return -1;
     }
     const uint32_t max_sub_k = allow_full_stok ? h_tok : Q4_TWO_PASS_SUB_CHUNK_MAX;
@@ -5380,6 +5407,7 @@ static int tp_exec_pass_a_slice(q4_two_pass_arena_t *arena,
                                 uint32_t h_off, uint32_t h_tok, uint32_t sub_cap,
                                 bool super_use_dense, bool *io_dense_unsupported,
                                 uint64_t super_df_va, uint32_t df2_local_flag,
+                                uint64_t super_pos3d_va,
                                 bool layer_gpu_pb, q4_two_pass_stats_t *io_stats,
                                 bool *out_ran_dense, bool *out_bad_opcode) {
     if (out_ran_dense) *out_ran_dense = false;
@@ -5413,17 +5441,23 @@ static int tp_exec_pass_a_slice(q4_two_pass_arena_t *arena,
             return -1;
         } else {
             if (tr->out_dense_pre_cmds) (*tr->out_dense_pre_cmds)++;
+            const bool want_mr_qsa = is_qsa_l &&
+                                     (((tr->base_flags & Q4_STEP_FLAG_MROPE_3D) != 0u) ||
+                                      (super_pos3d_va != 0ULL));
             const bool use_full_half = is_qsa_l
-                ? (tr->use_qsa_full_stok && ((tr->base_flags & Q4_STEP_FLAG_MROPE_3D) == 0u))
+                ? (tr->use_qsa_full_stok &&
+                   (!want_mr_qsa || (tr->use_qsa_full_stok_mrope3d && super_pos3d_va != 0ULL)))
                 : tr->use_gdn_full_stok;
             if (use_full_half) {
-                /* v2.0 G2/Q1 (#1288/#1300): Single full-half OP=16|DENSE_BATCHED cmd (8x->1x/half) */
+                /* v2.0 G2/Q1 + V7 Wave-13C: Single full-half OP=16|DENSE_BATCHED cmd (1D or 3D M-RoPE) */
+                const uint64_t slice_pos3d_va = (is_qsa_l && want_mr_qsa)
+                    ? (super_pos3d_va + (uint64_t)h_off * 3ULL * sizeof(int32_t)) : 0ULL;
                 q4_cmd_t ca;
                 q4_cpl_t acpl;
                 memset(&acpl, 0, sizeof(acpl));
                 if (tp_build_cmd_pass_a_dense_slice(arena, l, h_off, h_tok, 0u, h_tok, is_qsa_l,
                                                     tr->start_pos + tok_off + h_off,
-                                                    tr->base_flags, 0ULL, 0ULL, 0ULL,
+                                                    tr->base_flags, 0ULL, 0ULL, slice_pos3d_va,
                                                     true, &ca) != 0) {
                     return -1;
                 }
@@ -5623,8 +5657,21 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
             rc = -1;
             break;
         }
+        bool super_has_pos3d = false;
+        uint64_t super_pos3d_va = 0ULL;
+        if (tr->prepare_super_pos3d && arena->pos_3d && arena->dsp_vaddr != 0ULL &&
+            arena->layout.pos_3d_bytes >= (size_t)s_tok * 3u * sizeof(int32_t)) {
+            if (tr->prepare_super_pos3d(tr->ctx, tok_off, s_tok, arena->pos_3d,
+                                        &super_has_pos3d) != 0) {
+                rc = -1;
+                break;
+            }
+            if (super_has_pos3d) {
+                super_pos3d_va = arena->dsp_vaddr + (uint64_t)arena->layout.pos_3d_off;
+            }
+        }
         if (tr->sync_arena) {
-            tr->sync_arena(tr->ctx, true); /* Flush initial R_all host -> DRAM (1x/super-chunk) */
+            tr->sync_arena(tr->ctx, true); /* Flush initial R_all (+ optional pos_3d) host -> DRAM (1x/super-chunk) */
             if (io_stats) io_stats->two_pass_arena_sync_calls++;
         }
 
@@ -5693,7 +5740,8 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                     rc = tp_exec_pass_a_slice(arena, tr, tok_off, l, is_qsa_l,
                                               st_plan.stripe_off[0], st_plan.stripe_len[0],
                                               sub_cap, super_use_dense, &dense_unsupported,
-                                              super_df_va, df2_local_flag, layer_gpu_pb, io_stats,
+                                              super_df_va, df2_local_flag, super_pos3d_va,
+                                              layer_gpu_pb, io_stats,
                                               &any_dense_st, &bad_opcode_two_pass);
                     if (rc != 0) break;
                 }
@@ -5826,6 +5874,7 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                                                         st_plan.stripe_len[si + 1u],
                                                         sub_cap, super_use_dense,
                                                         &dense_unsupported, super_df_va, df2_local_flag,
+                                                        super_pos3d_va,
                                                         layer_gpu_pb, io_stats, &nxt_dense,
                                                         &bad_opcode_two_pass);
                         if (nxt_dense) any_dense_st = true;
@@ -5861,6 +5910,7 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                                                             st_plan.stripe_len[0],
                                                             sub_cap, super_use_dense,
                                                             &dense_unsupported, super_df_va, df2_local_flag,
+                                                            super_pos3d_va,
                                                             true, io_stats, &st_s0_ran_dense,
                                                             &bad_opcode_two_pass);
                             if (need_ts) {
@@ -5992,7 +6042,8 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                 if (!pp_h0_prefetched) {
                     rc = tp_exec_pass_a_slice(arena, tr, tok_off, l, is_qsa_l,
                                               0u, pp_h0, sub_cap, super_use_dense, &dense_unsupported,
-                                              super_df_va, df2_local_flag, layer_gpu_pb, io_stats,
+                                              super_df_va, df2_local_flag, super_pos3d_va,
+                                              layer_gpu_pb, io_stats,
                                               &h0_dense, &bad_opcode_two_pass);
                     if (rc != 0) break;
                 }
@@ -6103,6 +6154,7 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                     int parc = tp_exec_pass_a_slice(arena, tr, tok_off, l, is_qsa_l,
                                                     pp_h0, pp_h1, sub_cap, super_use_dense,
                                                     &dense_unsupported, super_df_va, df2_local_flag,
+                                                    super_pos3d_va,
                                                     layer_gpu_pb, io_stats, &h1_dense, &bad_opcode_two_pass);
                     if (need_t0) {
                         const uint64_t t_ov1 = q4_now_ns();
@@ -6275,6 +6327,7 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                         int parc = tp_exec_pass_a_slice(arena, tr, tok_off, nl, next_qsa,
                                                         0u, pp_h0, sub_cap, super_use_dense,
                                                         &dense_unsupported, super_df_va, df2_local_flag,
+                                                        super_pos3d_va,
                                                         true, io_stats, &pp_h0_ran_dense,
                                                         &bad_opcode_two_pass);
                         if (need_t1) {
@@ -6411,17 +6464,22 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                     break;
                 } else {
                     if (tr->out_dense_pre_cmds) (*tr->out_dense_pre_cmds)++;
-                    /* Phase A2: Causal sequence mixer (G2/Q1 full-s_tok when cap bit set, else <=128 sub-chunks) */
+                    /* Phase A2: Causal sequence mixer (G2/Q1 + V7 Wave-13C full-s_tok incl. 3D M-RoPE) */
+                    const bool want_mr_qsa = is_qsa_l &&
+                                             (((tr->base_flags & Q4_STEP_FLAG_MROPE_3D) != 0u) ||
+                                              (super_pos3d_va != 0ULL));
                     const bool use_full_layer = is_qsa_l
-                        ? (tr->use_qsa_full_stok && ((tr->base_flags & Q4_STEP_FLAG_MROPE_3D) == 0u))
+                        ? (tr->use_qsa_full_stok &&
+                           (!want_mr_qsa || (tr->use_qsa_full_stok_mrope3d && super_pos3d_va != 0ULL)))
                         : tr->use_gdn_full_stok;
                     if (use_full_layer) {
+                        const uint64_t full_pos3d_va = (is_qsa_l && want_mr_qsa) ? super_pos3d_va : 0ULL;
                         q4_cmd_t ca;
                         q4_cpl_t acpl;
                         memset(&acpl, 0, sizeof(acpl));
-                        if (q4_two_pass_build_cmd_pass_a_dense_full(arena, l, s_tok, is_qsa_l,
-                                                                    tr->start_pos + tok_off,
-                                                                    tr->base_flags, &ca) != 0) {
+                        if (q4_two_pass_build_cmd_pass_a_dense_full_ex(arena, l, s_tok, is_qsa_l,
+                                                                       tr->start_pos + tok_off,
+                                                                       tr->base_flags, full_pos3d_va, &ca) != 0) {
                             rc = -1;
                             break;
                         }
@@ -9791,7 +9849,7 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     }
     if (eng->cfg.verbose && eng->dsp_caps != 0u) {
         fprintf(stderr,
-                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s astra_tree_k8=%s two_pass_k2048=%s gpu_fuse=%s prefetch_d05=%s hc_ffn_pf=%s df2_gmask=%s dfly2=%s)\n",
+                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s astra_tree_k8=%s two_pass_k2048=%s gpu_fuse=%s prefetch_d05=%s hc_ffn_pf=%s df2_gmask=%s dfly2=%s qsa_mr3d=%s)\n",
                 eng->dsp_caps,
                 (eng->dsp_caps & Q4_DSP_CAP_SPEC_COMMIT_DRAFT) ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_DENSE)    ? "yes" : "no",
@@ -9802,7 +9860,8 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
                 (eng->dsp_caps & Q4_DSP_CAP_PREFETCH_D05)      ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_HC_FFN_PREFETCH)   ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK)  ? "yes" : "no",
-                (eng->dsp_caps & Q4_DSP_CAP_DFLY2)             ? "yes" : "no");
+                (eng->dsp_caps & Q4_DSP_CAP_DFLY2)             ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D) ? "yes" : "no");
     }
     if (eng->cfg.verbose && eng->cfg.prefetch_d05 != Q4_D05_OFF) {
         fprintf(stderr,
@@ -18415,6 +18474,32 @@ static int tp_live_embed_init(void *vctx, uint32_t tok_off, uint32_t k_len, floa
     return 0;
 }
 
+static int tp_live_prepare_super_pos3d(void *vctx, uint32_t tok_off, uint32_t s_tok,
+                                       int32_t *pos_3d_dst, bool *out_has_pos3d) {
+    if (out_has_pos3d) *out_has_pos3d = false;
+    tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
+    if (!c || !c->eng || !pos_3d_dst) return -1;
+    q4_engine_t *eng = c->eng;
+    const uint32_t super_pos = c->start_pos + tok_off;
+    const bool has_pos3d = eng->vis_active &&
+                           (super_pos < eng->vis_n_prompt || eng->vis_mrope_delta != 0);
+    if (!has_pos3d) return 0;
+    for (uint32_t i = 0u; i < s_tok; i++) {
+        uint32_t abs_p = super_pos + i;
+        if (abs_p < eng->vis_n_prompt && eng->vis_pos3d) {
+            pos_3d_dst[3u * i + 0u] = eng->vis_pos3d[3u * abs_p + 0u];
+            pos_3d_dst[3u * i + 1u] = eng->vis_pos3d[3u * abs_p + 1u];
+            pos_3d_dst[3u * i + 2u] = eng->vis_pos3d[3u * abs_p + 2u];
+        } else {
+            int32_t sp = (int32_t)abs_p + eng->vis_mrope_delta;
+            if (sp < 0) sp = 0;
+            pos_3d_dst[3u * i + 0u] = pos_3d_dst[3u * i + 1u] = pos_3d_dst[3u * i + 2u] = sp;
+        }
+    }
+    if (out_has_pos3d) *out_has_pos3d = true;
+    return 0;
+}
+
 static int tp_live_prepare_pass_a_sub(void *vctx, uint32_t layer_id, uint32_t tok_off,
                                       uint32_t sub_off, uint32_t sub_k,
                                       uint64_t *out_tokens_va, uint64_t *out_ple_va,
@@ -19073,6 +19158,10 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
             eng->dsp_caps, eng->two_pass_dense_unsupported, eng->hw.fitq_dense_tensor_count,
             eng->vis_active) &&
             q4_parse_qsa_full_stok_env(getenv("Q4_QSA_FULL_STOK"));
+        tr.use_qsa_full_stok_mrope3d = tr.use_qsa_full_stok &&
+            ((eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D) != 0u);
+        tr.prepare_super_pos3d  = (eng->vis_active && tr.use_qsa_full_stok_mrope3d)
+                                ? tp_live_prepare_super_pos3d : NULL;
         tr.io_dense_unsupported = &eng->two_pass_dense_unsupported;
         tr.capture_df2_taps     = eff_df2;
         tr.df2_taps_dsp_local   = df_local;

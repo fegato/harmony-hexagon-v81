@@ -434,6 +434,7 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 #define Q4_DSP_CAP_ASTRA_TREE_K8     (1u << 22) /* EG-B3: General ancestor-closed K<=8 Astra-Tree draft + multi-way verify */
 #define Q4_DSP_CAP_HC_FFN_PREFETCH   (1u << 23) /* EG-B4: Zero-shot L->L+1 hc_ffn + router top-16 cold-miss (<=4/layer) prefetch */
 #define Q4_DSP_CAP_DFLY2             (1u << 24) /* EG-B5: Q4DY Zero-KV QSA DFly2 drafter (Q4_OP_DFLY2_LOAD=27 / DRAFT=28) */
+#define Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D (1u << 25) /* V7 Wave-13C: full-s_tok QSA accepts Q4_STEP_FLAG_MROPE_3D via arena pos_3d */
 
 /* EG-B5 DFly2 Q4_OP_DFLY2_LOAD (arg[1]) & Q4_OP_DFLY2_DRAFT (arg[0], arg[3]) constants */
 #define Q4_DFLY2_LOAD_VERIFY_CRC     (1ULL << 0) /* Verify full Q4DY payload CRC32 at load time (header CRC always verified) */

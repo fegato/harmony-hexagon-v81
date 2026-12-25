@@ -6068,7 +6068,8 @@ int q4_engine_two_pass_pass_a(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_
     const uint64_t qmask_pa = ctx->rm_hdr ? ctx->rm_hdr->qsa_layer_mask : Q4_QSA_LAYER_MASK_DEF;
     const int is_qsa_pa = (l < n_layers && q4_layer_is_qsa(qmask_pa, l)) ? 1 : 0;
     const int is_mr_pa  = (cmd->mrope_mode || (cmd->flags & Q4_STEP_FLAG_MROPE_3D)) ? 1 : 0;
-    const uint32_t max_sk_pa = (is_dense_batched && (!is_qsa_pa || !is_mr_pa))
+    const uint32_t max_sk_pa = (is_dense_batched &&
+                                (!is_qsa_pa || !is_mr_pa || cmd->pos_3d_vaddr != 0ULL))
                              ? Q4_TWO_PASS_MAX_STOK : ctx->max_batch_k;
     if (sk == 0u || sk > max_sk_pa || l >= n_layers || l >= Q4_TRUNK_LAYERS) return Q4_ERR_INVALID_ARG;
     if (cmd->flags & Q4_STEP_FLAG_VERIFY_NOMUT) return Q4_ERR_INVALID_ARG;

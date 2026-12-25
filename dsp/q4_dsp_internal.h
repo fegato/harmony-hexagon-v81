@@ -749,6 +749,9 @@ typedef struct q4_vtcm_preload_s {
 #ifndef Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK
 #define Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK (1u << 19)
 #endif
+#ifndef Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D
+#define Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D (1u << 25)
+#endif
 #ifndef Q4_DSP_CAP_V85_12MB_VTCM
 #define Q4_DSP_CAP_V85_12MB_VTCM          (1u << 20)
 #endif

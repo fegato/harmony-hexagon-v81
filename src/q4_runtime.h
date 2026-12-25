@@ -566,6 +566,9 @@ typedef enum q4_prefill_mode {
 #ifndef Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK
 #define Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK (1u << 19) /* v2.0 Q1 (#1298/#1300): OP=16|DENSE_BATCHED QSA accepts batch_k<=k_super (1D text RoPE, 1x KV pack) */
 #endif
+#ifndef Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D
+#define Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D (1u << 25) /* V7 Wave-13C: full-s_tok QSA accepts Q4_STEP_FLAG_MROPE_3D via arena pos_3d */
+#endif
 #ifndef Q4_OP_Q4PC_SLOT_OP
 #define Q4_OP_Q4PC_SLOT_OP               29u        /* v2.0 BS-S1: arg[0]=0 SAVE slot / arg[0]=1 RESTORE slot, arg[1]=slot_id */
 #endif
@@ -3623,7 +3626,9 @@ typedef struct q4_two_pass_layout {
     size_t   csr_tok_idx_bytes;
     size_t   csr_weights_off;    /* [k_super * top_k] FP32 */
     size_t   csr_weights_bytes;
-    size_t   total_bytes;        /* 4096 B aligned total dma_buf slab bytes (44.19@512 / 88.38@1024 MiB) */
+    size_t   pos_3d_off;         /* [k_super, 3] int32_t 3D M-RoPE triples (<= 24 KiB @ 2048, 128B aligned) */
+    size_t   pos_3d_bytes;
+    size_t   total_bytes;        /* 4096 B aligned total dma_buf slab bytes (44.20@512 / 88.39@1024 MiB) */
     /* #811: Dedicated <=256 KiB fast-sync control DMA-BUF layout (router_idx/w + flat u16 CSR only) */
     size_t   ctrl_router_idx_off;
     size_t   ctrl_router_w_off;
@@ -3663,6 +3668,7 @@ typedef struct q4_two_pass_arena {
     uint16_t            *csr_tok_idx;
     float               *csr_weights;
     uint32_t             csr_cap_pairs;
+    int32_t             *pos_3d; /* [k_super, 3] int32_t inside base_ptr DMA-BUF (<= 24 KiB, +0 B perm RAM) */
 } q4_two_pass_arena_t;
 
 typedef struct q4_two_pass_csr {
@@ -3802,6 +3808,12 @@ int      q4_two_pass_build_cmd_pass_a_dense_full(const q4_two_pass_arena_t *aren
                                                  bool is_qsa_layer,
                                                  uint32_t pos_start, uint32_t step_flags,
                                                  q4_cmd_t *out_cmd);
+int      q4_two_pass_build_cmd_pass_a_dense_full_ex(const q4_two_pass_arena_t *arena,
+                                                    uint32_t layer_id, uint32_t s_tok,
+                                                    bool is_qsa_layer,
+                                                    uint32_t pos_start, uint32_t step_flags,
+                                                    uint64_t pos_3d_va,
+                                                    q4_cmd_t *out_cmd);
 int      q4_two_pass_build_cmd_dense_post(const q4_two_pass_arena_t *arena,
                                           uint32_t layer_id, uint32_t s_tok, uint32_t pos_start,
                                           uint32_t step_flags,
@@ -3913,6 +3925,10 @@ typedef struct q4_two_pass_dsp_transport {
     int32_t  *out_greedy_tok;
     bool     *out_used_greedy_inline;
     int     (*read_greedy_tok)(void *ctx, int32_t *out_tok);
+    /* V7 Wave-13C: full-s_tok multimodal QSA 3D M-RoPE support (pos_3d in two_pass_arena) */
+    int     (*prepare_super_pos3d)(void *ctx, uint32_t tok_off, uint32_t s_tok,
+                                   int32_t *pos_3d_dst, bool *out_has_pos3d);
+    bool      use_qsa_full_stok_mrope3d; /* true when Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D active */
 } q4_two_pass_dsp_transport_t;
 
 typedef struct q4_pb_gpu_adapt_ctrl {

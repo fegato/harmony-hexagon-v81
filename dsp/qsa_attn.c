@@ -446,6 +446,20 @@ static inline void qsa_fp16_tail_copy_slot(q4_engine_ctx_t *ctx, uint32_t slot,
     }
 }
 
+/* BUG-6 (llama.cpp#35241): branch-free, qf32-free IEEE-754 non-finite (NaN / +/-Inf) detector
+ * for Hexagon HVX KV quantization guard (routes any NaN/Inf group to exact scalar propagation). */
+#ifdef __hexagon__
+static __attribute__((noinline)) int qsa_has_nonfinite_512(const float *x) {
+    uint32_t bad = 0u;
+    for (uint32_t i = 0u; i < 512u; i++) {
+        uint32_t w;
+        memcpy(&w, x + i, sizeof(w));
+        bad |= ((w & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+    }
+    return (int)bad;
+}
+#endif
+
 static int qsa_kv_store_ex(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
                            const float *k_512, const float *v_512, const float *v_center,
                            int use_ref, uint32_t tail_min_pos, int allow_tail_alloc) {
@@ -492,7 +506,8 @@ static int qsa_kv_store_ex(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
         int8_t   *vd = (int8_t   *)(uintptr_t)(vb + tok_idx * 512ULL);
         uint16_t *sd = (uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL); /* [0..7]=K, [8..15]=V */
 #ifdef __hexagon__
-        if (!use_ref) {
+        if (!use_ref && __builtin_expect(!qsa_has_nonfinite_512(k_512) &&
+                                         !qsa_has_nonfinite_512(v_512), 1)) {
             float ak8[8] __attribute__((aligned(8)));
             float av8[8] __attribute__((aligned(8)));
             float sk8[8] __attribute__((aligned(8)));
@@ -513,23 +528,58 @@ static int qsa_kv_store_ex(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
 #endif
         for (uint32_t g = 0u; g < 8u; g++) {
             float ak = 0.0f, av = 0.0f;
+            int k_nan = 0, k_inf = 0, v_nan = 0, v_inf = 0;
             for (uint32_t i = 0u; i < 64u; i++) {
-                float fk = fabsf(k_512[g * 64u + i]);
-                float fv = fabsf(v_512[g * 64u + i]);
-                if (fk > ak) ak = fk;
-                if (fv > av) av = fv;
+                float kv = k_512[g * 64u + i];
+                float vv = v_512[g * 64u + i];
+                if (isnan(kv))      k_nan = 1;
+                else if (isinf(kv)) k_inf = 1;
+                else {
+                    float fk = fabsf(kv);
+                    if (fk > ak) ak = fk;
+                }
+                if (isnan(vv))      v_nan = 1;
+                else if (isinf(vv)) v_inf = 1;
+                else {
+                    float fv = fabsf(vv);
+                    if (fv > av) av = fv;
+                }
             }
-            uint16_t sk16 = q4_f32_to_f16_bits(ak / 127.0f);
-            uint16_t sv16 = q4_f32_to_f16_bits(av / 127.0f);
-            sd[g]      = sk16;
-            sd[8u + g] = sv16;
-            float sk = q4_f16_to_f32_bits(sk16);
-            float sv = q4_f16_to_f32_bits(sv16);
-            float ik = (sk > 0.0f) ? (1.0f / sk) : 0.0f;
-            float iv = (sv > 0.0f) ? (1.0f / sv) : 0.0f;
-            for (uint32_t i = 0u; i < 64u; i++) {
-                kd[g * 64u + i] = (int8_t)qsa_clamp_i32((int32_t)lrintf(k_512[g * 64u + i] * ik), -127, 127);
-                vd[g * 64u + i] = (int8_t)qsa_clamp_i32((int32_t)lrintf(v_512[g * 64u + i] * iv), -127, 127);
+            if (k_nan) {
+                sd[g] = 0x7E00u; /* FP16 qNaN: propagate NaN, never mask to 0 or UB lrintf(NaN) */
+                memset(kd + g * 64u, 1, 64u);
+            } else if (k_inf) {
+                sd[g] = 0x7C00u; /* FP16 +Inf */
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    float kv = k_512[g * 64u + i];
+                    kd[g * 64u + i] = isinf(kv) ? (int8_t)((kv < 0.0f) ? -127 : 127) : (int8_t)0;
+                }
+            } else {
+                uint16_t sk16 = q4_f32_to_f16_bits(ak / 127.0f);
+                sd[g] = sk16;
+                float sk = q4_f16_to_f32_bits(sk16);
+                float ik = (sk > 0.0f) ? (1.0f / sk) : 0.0f;
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    kd[g * 64u + i] = (int8_t)qsa_clamp_i32((int32_t)lrintf(k_512[g * 64u + i] * ik), -127, 127);
+                }
+            }
+            if (v_nan) {
+                sd[8u + g] = 0x7E00u;
+                memset(vd + g * 64u, 1, 64u);
+            } else if (v_inf) {
+                sd[8u + g] = 0x7C00u;
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    float vv = v_512[g * 64u + i];
+                    vd[g * 64u + i] = isinf(vv) ? (int8_t)((vv < 0.0f) ? -127 : 127) : (int8_t)0;
+                }
+            } else {
+                uint16_t sv16 = q4_f32_to_f16_bits(av / 127.0f);
+                sd[8u + g] = sv16;
+                float sv = q4_f16_to_f32_bits(sv16);
+                float iv = (sv > 0.0f) ? (1.0f / sv) : 0.0f;
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    vd[g * 64u + i] = (int8_t)qsa_clamp_i32((int32_t)lrintf(v_512[g * 64u + i] * iv), -127, 127);
+                }
             }
         }
     } else if (st->kv_format == Q4_KV_FMT_K8V4_G64) {
@@ -540,7 +590,9 @@ static int qsa_kv_store_ex(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
         uint8_t  *vd = (uint8_t  *)(uintptr_t)(vb + tok_idx * 256ULL);
         uint16_t *sd = (uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL);
 #ifdef __hexagon__
-        if (!use_ref) {
+        if (!use_ref && __builtin_expect(!qsa_has_nonfinite_512(k_512) &&
+                                         !qsa_has_nonfinite_512(v_512) &&
+                                         (!v_center || !qsa_has_nonfinite_512(v_center)), 1)) {
             /* Issue #81: direct v_center in HVX registers -> 0 B vc_tmp[512] stack alloc! */
             float ak8[8] __attribute__((aligned(8)));
             float av8[8] __attribute__((aligned(8)));
@@ -562,33 +614,70 @@ static int qsa_kv_store_ex(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
 #endif
         for (uint32_t g = 0u; g < 8u; g++) {
             float ak = 0.0f, av = 0.0f;
+            int k_nan = 0, k_inf = 0, v_nan = 0, v_inf = 0;
             for (uint32_t i = 0u; i < 64u; i++) {
                 uint32_t idx = g * 64u + i;
-                float fk = fabsf(k_512[idx]);
+                float kv = k_512[idx];
                 float vc = v_512[idx] - (v_center ? v_center[idx] : 0.0f);
-                float fv = fabsf(vc);
-                if (fk > ak) ak = fk;
-                if (fv > av) av = fv;
+                if (isnan(kv))      k_nan = 1;
+                else if (isinf(kv)) k_inf = 1;
+                else {
+                    float fk = fabsf(kv);
+                    if (fk > ak) ak = fk;
+                }
+                if (isnan(vc))      v_nan = 1;
+                else if (isinf(vc)) v_inf = 1;
+                else {
+                    float fv = fabsf(vc);
+                    if (fv > av) av = fv;
+                }
             }
-            uint16_t sk16 = q4_f32_to_f16_bits(ak / 127.0f);
-            uint16_t sv16 = q4_f32_to_f16_bits(av / 7.5f);
-            sd[g]      = sk16;
-            sd[8u + g] = sv16;
-            float sk = q4_f16_to_f32_bits(sk16);
-            float sv = q4_f16_to_f32_bits(sv16);
-            float ik = (sk > 0.0f) ? (1.0f / sk) : 0.0f;
-            float iv = (sv > 0.0f) ? (1.0f / sv) : 0.0f;
-            for (uint32_t i = 0u; i < 64u; i++) {
-                kd[g * 64u + i] = (int8_t)qsa_clamp_i32((int32_t)lrintf(k_512[g * 64u + i] * ik), -127, 127);
+            if (k_nan) {
+                sd[g] = 0x7E00u; /* FP16 qNaN: propagate NaN, never mask to 0 or UB lrintf(NaN) */
+                memset(kd + g * 64u, 1, 64u);
+            } else if (k_inf) {
+                sd[g] = 0x7C00u;
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    float kv = k_512[g * 64u + i];
+                    kd[g * 64u + i] = isinf(kv) ? (int8_t)((kv < 0.0f) ? -127 : 127) : (int8_t)0;
+                }
+            } else {
+                uint16_t sk16 = q4_f32_to_f16_bits(ak / 127.0f);
+                sd[g] = sk16;
+                float sk = q4_f16_to_f32_bits(sk16);
+                float ik = (sk > 0.0f) ? (1.0f / sk) : 0.0f;
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    kd[g * 64u + i] = (int8_t)qsa_clamp_i32((int32_t)lrintf(k_512[g * 64u + i] * ik), -127, 127);
+                }
             }
-            for (uint32_t i = 0u; i < 32u; i++) {
-                uint32_t i0 = g * 64u + 2u * i;
-                uint32_t i1 = i0 + 1u;
-                float v0 = v_512[i0] - (v_center ? v_center[i0] : 0.0f);
-                float v1 = v_512[i1] - (v_center ? v_center[i1] : 0.0f);
-                uint8_t q0 = (uint8_t)qsa_clamp_i32((int32_t)lrintf(v0 * iv + 7.5f), 0, 15);
-                uint8_t q1 = (uint8_t)qsa_clamp_i32((int32_t)lrintf(v1 * iv + 7.5f), 0, 15);
-                vd[g * 32u + i] = (uint8_t)(q0 | (q1 << 4));
+            if (v_nan) {
+                sd[8u + g] = 0x7E00u;
+                memset(vd + g * 32u, 0x88, 32u); /* q=8 -> (2*8-15)=+1 != 0 -> dequant = NaN */
+            } else if (v_inf) {
+                sd[8u + g] = 0x7C00u;
+                for (uint32_t i = 0u; i < 32u; i++) {
+                    uint32_t i0 = g * 64u + 2u * i;
+                    uint32_t i1 = i0 + 1u;
+                    float v0 = v_512[i0] - (v_center ? v_center[i0] : 0.0f);
+                    float v1 = v_512[i1] - (v_center ? v_center[i1] : 0.0f);
+                    uint8_t q0 = isinf(v0) ? (uint8_t)((v0 < 0.0f) ? 0u : 15u) : 7u;
+                    uint8_t q1 = isinf(v1) ? (uint8_t)((v1 < 0.0f) ? 0u : 15u) : 7u;
+                    vd[g * 32u + i] = (uint8_t)(q0 | (q1 << 4));
+                }
+            } else {
+                uint16_t sv16 = q4_f32_to_f16_bits(av / 7.5f);
+                sd[8u + g] = sv16;
+                float sv = q4_f16_to_f32_bits(sv16);
+                float iv = (sv > 0.0f) ? (1.0f / sv) : 0.0f;
+                for (uint32_t i = 0u; i < 32u; i++) {
+                    uint32_t i0 = g * 64u + 2u * i;
+                    uint32_t i1 = i0 + 1u;
+                    float v0 = v_512[i0] - (v_center ? v_center[i0] : 0.0f);
+                    float v1 = v_512[i1] - (v_center ? v_center[i1] : 0.0f);
+                    uint8_t q0 = (uint8_t)qsa_clamp_i32((int32_t)lrintf(v0 * iv + 7.5f), 0, 15);
+                    uint8_t q1 = (uint8_t)qsa_clamp_i32((int32_t)lrintf(v1 * iv + 7.5f), 0, 15);
+                    vd[g * 32u + i] = (uint8_t)(q0 | (q1 << 4));
+                }
             }
         }
         qsa_fp16_tail_store_tok(ctx, slot, pos, k_512, v_512, tail_min_pos, use_ref, allow_tail_alloc);
@@ -1087,6 +1176,7 @@ typedef struct {
     const float        *ik_raw;
     const float        *ik_norm;
     const int32_t      *pos_3d;
+    const float        *rope_cs;     /* Optional 128B-aligned [s_tok, 64] (cos[32],sin[32]) cache */
     float               eps;
     int                 np1;
     int                 is_mr;
@@ -1103,7 +1193,7 @@ static void qsa_idx_append_batch_worker(void *arg, uint32_t wid, uint32_t nw) {
     q4_qsa_idx_state_t *ix = j->ix;
     const uint32_t stride = j->ik_stride;
     float mean[Q4_QSA_IDX_DIM];
-    float blk_f32[Q4_QSA_IDX_DIM];
+    float blk_f32[Q4_QSA_IDX_DIM] __attribute__((aligned(128)));
 
     for (uint32_t bi = wid; bi < j->n_full_blks; bi += nw) {
         const uint32_t blk = j->blk0 + bi;
@@ -1126,14 +1216,20 @@ static void qsa_idx_append_batch_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
         }
         q4_rms_norm_f32(blk_f32, mean, j->ik_norm, Q4_QSA_IDX_DIM, j->eps, j->np1, 1);
-        const int32_t bpos = (int32_t)(4u * blk);
-        int32_t pt = bpos, ph = bpos, pw = bpos;
-        if (j->is_mr) {
-            pt = j->pos_3d[t0 * 3u + 0u];
-            ph = j->pos_3d[t0 * 3u + 1u];
-            pw = j->pos_3d[t0 * 3u + 2u];
+        if (j->rope_cs != NULL) {
+            const float *rc_t0 = j->rope_cs + (size_t)t0 * 64u;
+            const float *rs_t0 = rc_t0 + 32u;
+            q4_rope_neox_apply_f32(blk_f32, 1u, Q4_QSA_IDX_DIM, Q4_QSA_ROTARY_DIM, rc_t0, rs_t0, 0);
+        } else {
+            const int32_t bpos = (int32_t)(4u * blk);
+            int32_t pt = bpos, ph = bpos, pw = bpos;
+            if (j->is_mr) {
+                pt = j->pos_3d[t0 * 3u + 0u];
+                ph = j->pos_3d[t0 * 3u + 1u];
+                pw = j->pos_3d[t0 * 3u + 2u];
+            }
+            q4_rope_neox_f32(blk_f32, Q4_QSA_ROTARY_DIM, j->inv_freq, pt, ph, pw, j->is_mr);
         }
-        q4_rope_neox_f32(blk_f32, Q4_QSA_ROTARY_DIM, j->inv_freq, pt, ph, pw, j->is_mr);
         if (ix->ix_pooled && blk < ix->ix_cap_blocks) {
             memcpy(ix->ix_pooled + (size_t)blk * Q4_QSA_IDX_DIM, blk_f32, sizeof(blk_f32));
         }
@@ -1162,7 +1258,7 @@ static __attribute__((noinline)) int qsa_idx_append_batch_ex(
     q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos_start, uint32_t batch_k,
     const float *ik_raw, uint32_t ik_stride, int f16_round_in,
     const float *ik_norm, float eps, int np1,
-    const int32_t *pos_3d, int is_mr) {
+    const int32_t *pos_3d, int is_mr, const float *rope_cs) {
     q4_qsa_idx_state_t *ix = &ctx->qsa_idx[slot];
     const q4_kv_paging_desc_t *kvp = qsa_get_kvp(ctx);
     const int ext40_on = qsa_kvp_ext40_idx_active(ctx, kvp);
@@ -1209,6 +1305,7 @@ static __attribute__((noinline)) int qsa_idx_append_batch_ex(
         aj.ik_raw       = ik_raw;
         aj.ik_norm      = ik_norm;
         aj.pos_3d       = pos_3d;
+        aj.rope_cs      = rope_cs;
         aj.eps          = eps;
         aj.np1          = np1;
         aj.is_mr        = is_mr;
@@ -1254,7 +1351,7 @@ static __attribute__((noinline)) int qsa_idx_append_batch(
     const int32_t *pos_3d, int is_mr) {
     return qsa_idx_append_batch_ex(ctx, slot, pos_start, batch_k,
                                    ik_raw, Q4_QSA_IDX_DIM, 0,
-                                   ik_norm, eps, np1, pos_3d, is_mr);
+                                   ik_norm, eps, np1, pos_3d, is_mr, NULL);
 }
 
 static __attribute__((noinline)) const float *qsa_idx_load_blk_f32(
@@ -4987,7 +5084,8 @@ static __attribute__((noinline)) void qsa_idx_build_slab_masks(
     q4_engine_ctx_t *ctx, q4_qsa_idx_state_t *ix,
     const float *pre_aux_slab, uint32_t aux_stride, uint32_t iq_off,
     const float *iqnw, float eps, int iqnp1,
-    uint32_t pos_start, uint32_t bk, uint32_t budget, uint32_t n_kv_tot,
+    uint32_t pos_start, const int32_t *pos_3d_slab, const float *rope_cs_slab, int is_mr,
+    uint32_t bk, uint32_t budget, uint32_t n_kv_tot,
     uint64_t *slab_mask, uint8_t *qt_active, uint16_t *act_kts, uint32_t *out_n_act_kt);
 
 /* Wave 4E (W4E-1): Host-ref verifier for batched sparse slab indexer + K_acc=256 HMX! */
@@ -5045,7 +5143,7 @@ int q4_qsa_w4e1_host_verify_sparse(q4_engine_ctx_t *ctx, uint32_t layer_id,
         q4_tensor_load_f32(w_ikn, iknw, Q4_QSA_IDX_DIM);
         int rc_ix = qsa_idx_append_batch_ex(ctx, slot, pos_start, s_tok,
                                             pre_aux_1664 + 1536u, 1664u, 1,
-                                            iknw, eps, qsa_norm_p1(ctx, w_ikn), NULL, 0);
+                                            iknw, eps, qsa_norm_p1(ctx, w_ikn), NULL, 0, NULL);
         if (rc_ix != Q4_OK) return rc_ix;
     }
     q4_qsa_idx_state_t *ix = &ctx->qsa_idx[slot];
@@ -5096,7 +5194,8 @@ int q4_qsa_w4e1_host_verify_sparse(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 uint32_t n_act = 0u;
                 qsa_idx_build_slab_masks(ctx, ix, pre_aux_1664 + (size_t)t0 * 1664u,
                                          1664u, 1024u, iqnw, eps, iqnp1,
-                                         pos_start + t0, bk, budget, n_kv_tot,
+                                         pos_start + t0, NULL, NULL, 0,
+                                         bk, budget, n_kv_tot,
                                          slab_mask, qt_active, act_kts, &n_act);
                 sp.slab_mask   = slab_mask;
                 sp.qt_active   = qt_active;
@@ -6963,11 +7062,11 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                              batch_k, pos_start, pos_3d, step_flags, y_out, NULL, prof);
 }
 
-/* Wave 3B (Q1 + Q2): Zero-copy full-s_tok 1D QSA workers & driver (s_tok <= 2048):
- *   - 8T fused K RMSNorm+RoPE + qsa_kv_store directly from pre_aux_1664 (0 copy!)
- *   - 8T strided qsa_idx_append_batch_ex directly from pre_aux_1664 + 1536 (0 copy!)
+/* Wave 3B + V7 Wave-13C: Zero-copy full-s_tok 1D & 3D M-RoPE QSA workers & driver (s_tok <= 2048):
+ *   - 8T fused K RMSNorm+RoPE + KV store + 1x (cos, sin) cache in dead ctx->buf_out (+0 B RAM!)
+ *   - 8T strided qsa_idx_append_batch_ex directly from pre_aux_1664 + 1536 reusing 1x RoPE cache!
  *   - 8T 1x KV croton pre-pack into idle ctx->buf_qkvz (<= 3.31 MiB; 16.5x less KV prep!)
- *   - Per-slab 8T Q RMSNorm+RoPE directly from pre_q + direct aliasing-safe o_gated_out! */
+ *   - Per-slab 8T Q RMSNorm+RoPE + sparse slab indexer reusing 1x RoPE cache (0 duplicate sincos)! */
 typedef struct {
     q4_engine_ctx_t *ctx;
     uint32_t         slot;
@@ -6977,8 +7076,11 @@ typedef struct {
     const float     *pre_aux_1664;
     const float     *knw;
     const float     *v_center;
+    const int32_t   *pos_3d;
+    float           *rope_cs_all; /* Optional 128B-aligned [s_tok, 64] (cos[32],sin[32]) cache */
     float            eps;
     int              knp1;
+    int              is_mr;
     int              err_rc;
 } qsa_full_stok_kv_job_t;
 
@@ -6994,18 +7096,23 @@ static void qsa_full_stok_kv_worker(void *arg, uint32_t wid, uint32_t nw) {
 
     for (uint32_t t = t0; t < t1; t++) {
         const uint32_t pos = j->pos_start + t;
-        const int32_t  ip  = (int32_t)pos;
+        const int32_t  pt  = j->is_mr ? j->pos_3d[(size_t)t * 3u + 0u] : (int32_t)pos;
+        const int32_t  ph  = j->is_mr ? j->pos_3d[(size_t)t * 3u + 1u] : (int32_t)pos;
+        const int32_t  pw  = j->is_mr ? j->pos_3d[(size_t)t * 3u + 2u] : (int32_t)pos;
         const float   *aux = j->pre_aux_1664 + (size_t)t * 1664u;
-        q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, j->ctx->qsa_inv_freq, ip, ip, ip, 0, rc, rs, 0);
+        float *rc_tok = j->rope_cs_all ? (j->rope_cs_all + (size_t)t * 64u)       : rc;
+        float *rs_tok = j->rope_cs_all ? (j->rope_cs_all + (size_t)t * 64u + 32u) : rs;
+        q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, j->ctx->qsa_inv_freq,
+                                pt, ph, pw, j->is_mr, rc_tok, rs_tok, 0);
         for (uint32_t kh = 0u; kh < Q4_QSA_HEADS_KV; kh++) {
             const float *ks = aux + (size_t)kh * 256u;
             float       *kd = k_tmp + (size_t)kh * 256u;
 #ifdef __hexagon__
-            if (j->knp1) q4_hvx_rmsnorm_p1_neox_rope_256_f32_v81(kd, ks, j->knw, rc, rs, j->eps);
-            else         q4_hvx_rmsnorm_neox_rope_256_f32_v81(kd, ks, j->knw, rc, rs, j->eps);
+            if (j->knp1) q4_hvx_rmsnorm_p1_neox_rope_256_f32_v81(kd, ks, j->knw, rc_tok, rs_tok, j->eps);
+            else         q4_hvx_rmsnorm_neox_rope_256_f32_v81(kd, ks, j->knw, rc_tok, rs_tok, j->eps);
 #else
             q4_rms_norm_f32(kd, ks, j->knw, 256u, j->eps, j->knp1, 0);
-            q4_rope_neox_apply_f32(kd, 1u, 256u, Q4_QSA_ROTARY_DIM, rc, rs, 0);
+            q4_rope_neox_apply_f32(kd, 1u, 256u, Q4_QSA_ROTARY_DIM, rc_tok, rs_tok, 0);
 #endif
         }
         int rc_st = qsa_kv_store_ex(j->ctx, j->slot, pos, k_tmp, aux + 512u, j->v_center,
@@ -7025,10 +7132,13 @@ typedef struct {
     float           *q_heads;
     uint16_t        *gate_f16;   /* Wave 3D (W3D-2b): optional compact [bk, 4096] FP16 gate! */
     const float     *qnw;
+    const int32_t   *pos_3d_slab;
+    const float     *rope_cs_slab; /* Optional 128B-aligned [bk, 64] (cos[32],sin[32]) cache */
     uint32_t         pos_start;
     uint32_t         bk;
     float            eps;
     int              qnp1;
+    int              is_mr;
 } qsa_full_stok_q_job_t;
 
 static void qsa_full_stok_q_worker(void *arg, uint32_t wid, uint32_t nw) {
@@ -7037,8 +7147,19 @@ static void qsa_full_stok_q_worker(void *arg, uint32_t wid, uint32_t nw) {
     float *rc  = wl1;        /* 128B-aligned [32] */
     float *rs  = wl1 + 32u;  /* 128B-aligned [32] */
     for (uint32_t t = wid; t < j->bk; t += nw) {
-        const int32_t ip = (int32_t)(j->pos_start + t);
-        q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, j->ctx->qsa_inv_freq, ip, ip, ip, 0, rc, rs, 0);
+        const float *rc_use = rc;
+        const float *rs_use = rs;
+        if (j->rope_cs_slab != NULL) {
+            rc_use = j->rope_cs_slab + (size_t)t * 64u;
+            rs_use = rc_use + 32u;
+        } else {
+            const uint32_t pos = j->pos_start + t;
+            const int32_t  pt  = j->is_mr ? j->pos_3d_slab[(size_t)t * 3u + 0u] : (int32_t)pos;
+            const int32_t  ph  = j->is_mr ? j->pos_3d_slab[(size_t)t * 3u + 1u] : (int32_t)pos;
+            const int32_t  pw  = j->is_mr ? j->pos_3d_slab[(size_t)t * 3u + 2u] : (int32_t)pos;
+            q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, j->ctx->qsa_inv_freq,
+                                    pt, ph, pw, j->is_mr, rc, rs, 0);
+        }
         const float *sq = j->pre_q_slab + (size_t)t * 8192u;
         float       *dq = j->q_heads    + (size_t)t * 4096u;
         uint16_t    *dg = j->gate_f16   ? (j->gate_f16 + (size_t)t * 4096u) : NULL;
@@ -7046,14 +7167,14 @@ static void qsa_full_stok_q_worker(void *arg, uint32_t wid, uint32_t nw) {
             const float *src = sq + (size_t)h * 512u;
             float       *dst = dq + (size_t)h * 256u;
 #ifdef __hexagon__
-            if (j->qnp1) q4_hvx_rmsnorm_p1_neox_rope_256_f32_v81(dst, src, j->qnw, rc, rs, j->eps);
-            else         q4_hvx_rmsnorm_neox_rope_256_f32_v81(dst, src, j->qnw, rc, rs, j->eps);
+            if (j->qnp1) q4_hvx_rmsnorm_p1_neox_rope_256_f32_v81(dst, src, j->qnw, rc_use, rs_use, j->eps);
+            else         q4_hvx_rmsnorm_neox_rope_256_f32_v81(dst, src, j->qnw, rc_use, rs_use, j->eps);
             if (dg) {
                 q4_hvx_f32_to_f16_v81(src + 256u, dg + (size_t)h * 256u, 256u);
             }
 #else
             q4_rms_norm_f32(dst, src, j->qnw, 256u, j->eps, j->qnp1, 0);
-            q4_rope_neox_apply_f32(dst, 1u, 256u, Q4_QSA_ROTARY_DIM, rc, rs, 0);
+            q4_rope_neox_apply_f32(dst, 1u, 256u, Q4_QSA_ROTARY_DIM, rc_use, rs_use, 0);
             if (dg) {
                 uint16_t *ghd = dg + (size_t)h * 256u;
                 for (uint32_t d = 0u; d < 256u; d++) ghd[d] = q4_f32_to_f16_bits(src[256u + d]);
@@ -7090,6 +7211,8 @@ typedef struct {
     const uint16_t     *kb_bf16;
     const float        *pre_aux_slab;
     const float        *iqnw;
+    const int32_t      *pos_3d_slab;
+    const float        *rope_cs_slab; /* Optional 128B-aligned [bk, 64] (cos[32],sin[32]) cache */
     uint64_t           *slab_mask;
     uint32_t            aux_stride;
     uint32_t            iq_off;
@@ -7100,6 +7223,7 @@ typedef struct {
     uint32_t            n_kv_tot;
     float               eps;
     int                 iqnp1;
+    int                 is_mr;
 } qsa_idx_slab_job_t;
 
 static void qsa_idx_slab_select_worker(void *arg, uint32_t wid, uint32_t nw) {
@@ -7179,15 +7303,25 @@ static void qsa_idx_slab_select_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
             if (nb_q > n_bid_max) n_bid_max = nb_q;
 
-            const int32_t ip = (int32_t)pos;
             const float *iq_t = j->pre_aux_slab + (size_t)(t_base + q) * j->aux_stride + j->iq_off;
-            q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, j->ctx->qsa_inv_freq, ip, ip, ip, 0, rc, rs, 0);
+            const float *rc_use = rc;
+            const float *rs_use = rs;
+            if (j->rope_cs_slab != NULL) {
+                rc_use = j->rope_cs_slab + (size_t)(t_base + q) * 64u;
+                rs_use = rc_use + 32u;
+            } else {
+                const int32_t pt = j->is_mr ? j->pos_3d_slab[(size_t)(t_base + q) * 3u + 0u] : (int32_t)pos;
+                const int32_t ph = j->is_mr ? j->pos_3d_slab[(size_t)(t_base + q) * 3u + 1u] : (int32_t)pos;
+                const int32_t pw = j->is_mr ? j->pos_3d_slab[(size_t)(t_base + q) * 3u + 2u] : (int32_t)pos;
+                q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, j->ctx->qsa_inv_freq,
+                                        pt, ph, pw, j->is_mr, rc, rs, 0);
+            }
             for (uint32_t ih = 0u; ih < 4u; ih++) {
                 q4_rms_norm_f32(qiq + (size_t)ih * Q4_QSA_IDX_DIM,
                                 iq_t + (size_t)ih * Q4_QSA_IDX_DIM,
                                 j->iqnw, Q4_QSA_IDX_DIM, j->eps, j->iqnp1, 0);
             }
-            q4_rope_neox_apply_f32(qiq, 4u, Q4_QSA_IDX_DIM, Q4_QSA_ROTARY_DIM, rc, rs, 0);
+            q4_rope_neox_apply_f32(qiq, 4u, Q4_QSA_IDX_DIM, Q4_QSA_ROTARY_DIM, rc_use, rs_use, 0);
         }
         if (!any_sp) continue;
 
@@ -7277,13 +7411,16 @@ static __attribute__((noinline)) void qsa_idx_build_slab_masks(
     q4_engine_ctx_t *ctx, q4_qsa_idx_state_t *ix,
     const float *pre_aux_slab, uint32_t aux_stride, uint32_t iq_off,
     const float *iqnw, float eps, int iqnp1,
-    uint32_t pos_start, uint32_t bk, uint32_t budget, uint32_t n_kv_tot,
+    uint32_t pos_start, const int32_t *pos_3d_slab, const float *rope_cs_slab, int is_mr,
+    uint32_t bk, uint32_t budget, uint32_t n_kv_tot,
     uint64_t *slab_mask, uint8_t *qt_active, uint16_t *act_kts, uint32_t *out_n_act_kt) {
     qsa_idx_slab_job_t sj;
     sj.ctx          = ctx;
     sj.kb_bf16      = ix->ix_pooled_bf16;
     sj.pre_aux_slab = pre_aux_slab;
     sj.iqnw         = iqnw;
+    sj.pos_3d_slab  = pos_3d_slab;
+    sj.rope_cs_slab = rope_cs_slab;
     sj.slab_mask    = slab_mask;
     sj.aux_stride   = aux_stride;
     sj.iq_off       = iq_off;
@@ -7294,6 +7431,7 @@ static __attribute__((noinline)) void qsa_idx_build_slab_masks(
     sj.n_kv_tot     = n_kv_tot;
     sj.eps          = eps;
     sj.iqnp1        = iqnp1;
+    sj.is_mr        = is_mr;
     const uint32_t nw   = q4_session_n_workers(ctx->sess);
     const uint32_t n_q4 = (bk + 3u) >> 2;
     if (nw > 1u && n_q4 > 1u) {
@@ -7425,7 +7563,7 @@ int q4_qsa_w2b3_host_verify_union2(q4_engine_ctx_t *ctx, uint32_t slot,
 static __attribute__((noinline)) int qsa_layer_causal_full_stok(
     q4_engine_ctx_t *ctx, uint32_t layer_id,
     const float *pre_q, const float *pre_aux_1664,
-    uint32_t s_tok, uint32_t pos_start,
+    uint32_t s_tok, uint32_t pos_start, const int32_t *pos_3d,
     uint32_t step_flags, float *o_gated_out, q4_prof_t *prof) {
     const int8_t slot_i = ctx->qsa_slot[layer_id];
     if (slot_i < 0) return Q4_ERR_INVALID_ARG;
@@ -7437,6 +7575,7 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
     const uint32_t max_n_kv  = pos_start + s_tok;
     const uint32_t dense_max = qsa_dense_exact_max_nkv(budget);
     const int use_ref = (step_flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
+    const int is_mr   = (pos_3d != NULL) ? 1 : 0;
 
     if (ctx->state->qsa_k_idx_pending != 0ULL) {
         q4_dcache_invalidate((const void *)(uintptr_t)ctx->state->qsa_k_idx_pending,
@@ -7517,10 +7656,11 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
         /* Sparse fallback (host-ref / non-HMX / ext40 / extreme P), --ref-c, or debug: chunked loop! */
         for (uint32_t t0 = 0u; t0 < s_tok; t0 += slab_k) {
             const uint32_t bk = (s_tok - t0 > slab_k) ? slab_k : (s_tok - t0);
+            const int32_t *p3_sub = pos_3d ? (pos_3d + (size_t)t0 * 3u) : NULL;
             int rc = q4_qsa_layer_impl(ctx, layer_id, NULL,
                                        pre_q + (size_t)t0 * 8192u,
                                        pre_aux_1664 + (size_t)t0 * 1664u,
-                                       bk, pos_start + t0, NULL, step_flags,
+                                       bk, pos_start + t0, p3_sub, step_flags,
                                        NULL, o_gated_out + (size_t)t0 * 4096u, prof);
             if (rc != Q4_OK) return rc;
         }
@@ -7538,10 +7678,11 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
             if (ctx->qsa_evicted_pages[slot] > 0u) {
                 for (uint32_t t0 = 0u; t0 < s_tok; t0 += slab_k) {
                     const uint32_t bk = (s_tok - t0 > slab_k) ? slab_k : (s_tok - t0);
+                    const int32_t *p3_sub = pos_3d ? (pos_3d + (size_t)t0 * 3u) : NULL;
                     int rc = q4_qsa_layer_impl(ctx, layer_id, NULL,
                                                pre_q + (size_t)t0 * 8192u,
                                                pre_aux_1664 + (size_t)t0 * 1664u,
-                                               bk, pos_start + t0, NULL, step_flags,
+                                               bk, pos_start + t0, p3_sub, step_flags,
                                                NULL, o_gated_out + (size_t)t0 * 4096u, prof);
                     if (rc != Q4_OK) return rc;
                 }
@@ -7580,7 +7721,29 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
     (void)iqnw;
 #endif
 
-    /* 1. Single 8T pass: K RMSNorm + NeoX RoPE + KV store for ALL s_tok tokens (0 copy!). */
+    /* Carve 128B-aligned 1x RoPE (cos[32], sin[32]) cache [s_tok, 64] (<= 512 KiB) from
+     * dead ctx->buf_out (+0 B RAM; unlike ctx->buf_R which stays live in q4_agent_mb_run_layer,
+     * ctx->buf_out is dead across all q4_qsa_layer_causal_batched callers!). */
+    float *rope_cs_all = NULL;
+    if (ctx->buf_out != NULL && ((uintptr_t)ctx->buf_out & 127u) == 0u &&
+        (size_t)ctx->max_batch_k * 2048u >= (size_t)s_tok * 64u) {
+        const uintptr_t r0 = (uintptr_t)ctx->buf_out;
+        const uintptr_t r1 = r0 + (size_t)s_tok * 64u * sizeof(float);
+        const uintptr_t p0 = (uintptr_t)pre_q;
+        const uintptr_t p1 = (uintptr_t)(pre_q + (size_t)s_tok * 8192u);
+        const uintptr_t a0 = (uintptr_t)pre_aux_1664;
+        const uintptr_t a1 = (uintptr_t)(pre_aux_1664 + (size_t)s_tok * 1664u);
+        const uintptr_t o0 = (uintptr_t)o_gated_out;
+        const uintptr_t o1 = (uintptr_t)(o_gated_out + (size_t)s_tok * 4096u);
+        const uintptr_t m0 = (uintptr_t)pos_3d;
+        const uintptr_t m1 = pos_3d ? (uintptr_t)(pos_3d + (size_t)s_tok * 3u) : 0u;
+        if (!(r0 < p1 && p0 < r1) && !(r0 < a1 && a0 < r1) && !(r0 < o1 && o0 < r1) &&
+            (!pos_3d || !(r0 < m1 && m0 < r1))) {
+            rope_cs_all = ctx->buf_out;
+        }
+    }
+
+    /* 1. Single 8T pass: K RMSNorm + NeoX/3D M-RoPE + KV store + 1x (cos,sin) cache for ALL s_tok tokens! */
     if (slot < Q4_QSA_LAYERS) {
         if (pos_start < ctx->qsa_fp16_tail_high_pos[slot]) {
             q4_qsa_fp16_tail_invalidate_from(ctx, slot, pos_start);
@@ -7597,8 +7760,11 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
     kvj.pre_aux_1664 = pre_aux_1664;
     kvj.knw          = knw;
     kvj.v_center     = v_center;
+    kvj.pos_3d       = pos_3d;
+    kvj.rope_cs_all  = rope_cs_all;
     kvj.eps          = eps;
     kvj.knp1         = knp1;
+    kvj.is_mr        = is_mr;
     kvj.err_rc       = Q4_OK;
     if (nw > 1u && s_tok > 1u) {
         q4_pool_dispatch(ctx->sess, qsa_full_stok_kv_worker, &kvj);
@@ -7618,7 +7784,7 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
         const int iknp1 = qsa_norm_p1(ctx, w_ikn);
         int rc_ix = qsa_idx_append_batch_ex(ctx, slot, pos_start, s_tok,
                                             pre_aux_1664 + 1536u, 1664u, 1,
-                                            iknw, eps, iknp1, NULL, 0);
+                                            iknw, eps, iknp1, pos_3d, is_mr, rope_cs_all);
         if (prof) prof->qsa_idx_pcycles += q4_read_pcycles() - ic0;
         if (rc_ix != Q4_OK) return rc_ix;
     }
@@ -7739,20 +7905,25 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
         float *slab_out = direct_og ? og_slab : ctx->buf_tmp_c;
 
         uint64_t qc0 = q4_read_pcycles();
+        const int32_t *p3_slab = pos_3d      ? (pos_3d      + (size_t)t0 * 3u)  : NULL;
+        const float   *rc_slab = rope_cs_all ? (rope_cs_all + (size_t)t0 * 64u) : NULL;
         qsa_full_stok_q_job_t qj;
-        qj.ctx        = ctx;
-        qj.pre_q_slab = pq_slab;
-        qj.q_heads    = ctx->buf_tmp_b;
+        qj.ctx          = ctx;
+        qj.pre_q_slab   = pq_slab;
+        qj.q_heads      = ctx->buf_tmp_b;
 #ifdef __hexagon__
-        qj.gate_f16   = gate_f16_buf;
+        qj.gate_f16     = gate_f16_buf;
 #else
-        qj.gate_f16   = NULL;
+        qj.gate_f16     = NULL;
 #endif
-        qj.qnw        = qnw;
-        qj.pos_start  = pos_start + t0;
-        qj.bk         = bk;
-        qj.eps        = eps;
-        qj.qnp1       = qnp1;
+        qj.qnw          = qnw;
+        qj.pos_3d_slab  = p3_slab;
+        qj.rope_cs_slab = rc_slab;
+        qj.pos_start    = pos_start + t0;
+        qj.bk           = bk;
+        qj.eps          = eps;
+        qj.qnp1         = qnp1;
+        qj.is_mr        = is_mr;
         if (nw > 1u && bk > 1u) {
             q4_pool_dispatch(ctx->sess, qsa_full_stok_q_worker, &qj);
         } else {
@@ -7770,7 +7941,8 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
             uint32_t n_act_kt = 0u;
             qsa_idx_build_slab_masks(ctx, ix, pre_aux_1664 + (size_t)t0 * 1664u,
                                      1664u, 1024u, iqnw, eps, iqnp1,
-                                     pos_start + t0, bk, budget, n_kv_tot,
+                                     pos_start + t0, p3_slab, rc_slab, is_mr,
+                                     bk, budget, n_kv_tot,
                                      sp_slab_mask, sp_qt_active, sp_act_kts, &n_act_kt);
             sp_slab.slab_mask   = sp_slab_mask;
             sp_slab.qt_active   = sp_qt_active;
@@ -7847,11 +8019,11 @@ int q4_qsa_layer_causal_batched(q4_engine_ctx_t *ctx, uint32_t layer_id,
         return Q4_ERR_INVALID_ARG;
     }
     const int nomut = (step_flags & Q4_STEP_FLAG_VERIFY_NOMUT) ? 1 : 0;
-    if (!pos_3d && !nomut && !ctx->loop_extra_pass &&
+    if (!nomut && !ctx->loop_extra_pass &&
         (batch_k > ctx->max_batch_k ||
          (batch_k >= 16u && !(step_flags & Q4_STEP_FLAG_REF_C_KERNELS)))) {
         return qsa_layer_causal_full_stok(ctx, layer_id, pre_q, pre_aux_1664,
-                                          batch_k, pos_start, step_flags, o_gated_out, prof);
+                                          batch_k, pos_start, pos_3d, step_flags, o_gated_out, prof);
     }
     if (batch_k > ctx->max_batch_k) return Q4_ERR_INVALID_ARG;
     return q4_qsa_layer_impl(ctx, layer_id, NULL, pre_q, pre_aux_1664,
@@ -8045,6 +8217,22 @@ size_t q4_qsa_idx_pack_state(q4_engine_ctx_t *ctx, uint8_t *dst, size_t cap) {
         sh.n_blks = nb;
         sh.pad0   = 0u;
         sh.pad1   = 0u;
+        /* BUG-4: Losslessly pack unfinished R=4 block's 3D M-RoPE start pos (1+21+21+21 = 64 bits)
+         * into (pad0, pad1) with 0 B wire delta & 100% backward compat (legacy pad0=pad1=0 -> invalid). */
+        if (ix->ix_tail_pos3d_valid && (ix->ix_len & 3u) != 0u) {
+            const int32_t pt = ix->ix_tail_pos3d[0];
+            const int32_t ph = ix->ix_tail_pos3d[1];
+            const int32_t pw = ix->ix_tail_pos3d[2];
+            if (pt >= 0 && ph >= 0 && pw >= 0 &&
+                pt <= 0x1FFFFF && ph <= 0x1FFFFF && pw <= 0x1FFFFF) {
+                const uint64_t packed = 1ULL
+                                      | (((uint64_t)(uint32_t)pt & 0x1FFFFFULL) << 1)
+                                      | (((uint64_t)(uint32_t)ph & 0x1FFFFFULL) << 22)
+                                      | (((uint64_t)(uint32_t)pw & 0x1FFFFFULL) << 43);
+                sh.pad0 = (uint32_t)(packed & 0xFFFFFFFFULL);
+                sh.pad1 = (uint32_t)(packed >> 32);
+            }
+        }
         memcpy(dst + pos, &sh, sizeof(sh));
         pos += sizeof(sh);
         memcpy(dst + pos, ix->ix_dead, blk_f32_b);
@@ -8147,6 +8335,13 @@ int q4_qsa_idx_unpack_state(q4_engine_ctx_t *ctx, const uint8_t *src, size_t len
         ix->snap_len = 0u;
         memset(ix->ix_tail_pos3d, 0, sizeof(ix->ix_tail_pos3d));
         ix->ix_tail_pos3d_valid = 0u;
+        if ((sh.pad0 & 1u) != 0u && (sh.ix_len & 3u) != 0u) {
+            const uint64_t packed = (uint64_t)sh.pad0 | ((uint64_t)sh.pad1 << 32);
+            ix->ix_tail_pos3d[0]    = (int32_t)((packed >> 1)  & 0x1FFFFFULL);
+            ix->ix_tail_pos3d[1]    = (int32_t)((packed >> 22) & 0x1FFFFFULL);
+            ix->ix_tail_pos3d[2]    = (int32_t)((packed >> 43) & 0x1FFFFFULL);
+            ix->ix_tail_pos3d_valid = 1u;
+        }
         memset(ix->snap_tail_pos3d, 0, sizeof(ix->snap_tail_pos3d));
         ix->snap_tail_pos3d_valid = 0u;
         memcpy(ix->ix_dead, src + pos, blk_f32_b);
@@ -8286,6 +8481,13 @@ size_t q4_qsa_idx_pack_pending(const q4_engine_ctx_t *ctx, uint8_t *dst, size_t 
     hdr.n_slots = n_slots;
     hdr.flags   = has_rmtp ? 1u : 0u;
     hdr.rsv     = 0u;
+    /* BUG-4: Bit s of hdr.rsv marks valid 3D M-RoPE tail start pos packed in slot pad0..pad2! */
+    for (uint32_t s = 0u; s < n_slots && s < 32u; s++) {
+        const q4_qsa_idx_state_t *ix = &ctx->qsa_idx[s];
+        if (ix->ix_tail_pos3d_valid && (ix->ix_len & 3u) != 0u) {
+            hdr.rsv |= (1u << s);
+        }
+    }
     memcpy(dst + pos, &hdr, sizeof(hdr));
     pos += sizeof(hdr);
     if (has_rmtp) {
@@ -8296,9 +8498,15 @@ size_t q4_qsa_idx_pack_pending(const q4_engine_ctx_t *ctx, uint8_t *dst, size_t 
         const q4_qsa_idx_state_t *ix = &ctx->qsa_idx[s];
         q4_pc_qpend_slot_t sh;
         sh.ix_len = ix->ix_len;
-        sh.pad0   = 0u;
-        sh.pad1   = 0u;
-        sh.pad2   = 0u;
+        if (s < 32u && (hdr.rsv & (1u << s)) != 0u) {
+            sh.pad0 = (uint32_t)ix->ix_tail_pos3d[0];
+            sh.pad1 = (uint32_t)ix->ix_tail_pos3d[1];
+            sh.pad2 = (uint32_t)ix->ix_tail_pos3d[2];
+        } else {
+            sh.pad0 = 0u;
+            sh.pad1 = 0u;
+            sh.pad2 = 0u;
+        }
         memcpy(dst + pos, &sh, sizeof(sh));
         pos += sizeof(sh);
         memcpy(dst + pos, ix->ix_dead, blk_f32_b);
@@ -8346,6 +8554,12 @@ int q4_qsa_idx_unpack_pending(q4_engine_ctx_t *ctx, const uint8_t *src, size_t l
         ix->snap_len = 0u;
         memset(ix->ix_tail_pos3d, 0, sizeof(ix->ix_tail_pos3d));
         ix->ix_tail_pos3d_valid = 0u;
+        if (s < 32u && ((hdr.rsv >> s) & 1u) != 0u && (sh.ix_len & 3u) != 0u) {
+            ix->ix_tail_pos3d[0]    = (int32_t)sh.pad0;
+            ix->ix_tail_pos3d[1]    = (int32_t)sh.pad1;
+            ix->ix_tail_pos3d[2]    = (int32_t)sh.pad2;
+            ix->ix_tail_pos3d_valid = 1u;
+        }
         memset(ix->snap_tail_pos3d, 0, sizeof(ix->snap_tail_pos3d));
         ix->snap_tail_pos3d_valid = 0u;
         memcpy(ix->ix_dead, src + pos, blk_f32_b);
