@@ -129,6 +129,7 @@ static size_t utf8_next_char(const char *s, size_t len, size_t pos, uint32_t *ou
 
 static int tts_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, q4_tts_vocab_t *out) {
     memset(out, 0, sizeof(*out));
+    if (vocab_size > 1048576u) return Q4_AUD_ERR_FORMAT;
     if (!buf || len == 0u || vocab_size == 0u) return Q4_AUD_OK;
 
     out->chars = (char **)calloc(vocab_size, sizeof(char *));
@@ -760,6 +761,13 @@ int q4_tts_open(const char *q4aud_path, bool verify_sha256, int n_threads,
     if (te && te->n_dims >= 2u) {
         c->vocab_size = te->dims[0];
         c->text_dim   = te->dims[1];
+    }
+
+    if (c->vocab_size > 1048576u || c->dit_layers > 256u || c->vocos_layers > 256u ||
+        c->n_fft > 65536u || c->n_mel_bins > 4096u || c->hop_length > 65536u) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "q4_tts_open: invalid model dimensions");
+        q4_tts_close(ctx);
+        return Q4_AUD_ERR_FORMAT;
     }
 
     rc = tts_vocab_load(f->vocab_buf, f->vocab_len, c->vocab_size, &ctx->vocab);

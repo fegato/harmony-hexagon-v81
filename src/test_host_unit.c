@@ -31944,6 +31944,114 @@ static void test_v325_1752_dfly2_mb_embd_fetch(void) {
     free(ref_f32);
 }
 
+static uint32_t e3_png_crc32(const uint8_t *buf, size_t len) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; i++) {
+        c ^= buf[i];
+        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1u)));
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static size_t e3_png_chunk(uint8_t *dst, const char type[4], const uint8_t *payload, uint32_t len) {
+    dst[0] = (uint8_t)(len >> 24); dst[1] = (uint8_t)(len >> 16);
+    dst[2] = (uint8_t)(len >> 8);  dst[3] = (uint8_t)(len & 0xFFu);
+    memcpy(dst + 4u, type, 4u);
+    if (len > 0u && payload) memcpy(dst + 8u, payload, len);
+    uint32_t crc = e3_png_crc32(dst + 4u, 4u + (size_t)len);
+    dst[8u + len + 0u] = (uint8_t)(crc >> 24); dst[8u + len + 1u] = (uint8_t)(crc >> 16);
+    dst[8u + len + 2u] = (uint8_t)(crc >> 8);  dst[8u + len + 3u] = (uint8_t)(crc & 0xFFu);
+    return 12u + (size_t)len;
+}
+
+static void test_v302_e3_fuzz_regressions(void) {
+    printf("[test] E-3 fuzz regressions (0-byte IDAT PNG, .q4ve uint64 wrap)...\n");
+
+    /* 1. src/vision_enc.c decode_png(): 0-byte IDAT chunk MUST NOT trigger memcpy(NULL, ..., 0) UB */
+    {
+        static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+        uint8_t ihdr[13] = { 0,0,0,2, 0,0,0,2, 8, 2, 0, 0, 0 }; /* 2x2 8-bit RGB */
+        uint8_t raw[14];
+        memset(raw, 0, sizeof(raw));
+        raw[1] = 0x11u; raw[2] = 0x22u; raw[3] = 0x33u;
+        raw[4] = 0x44u; raw[5] = 0x55u; raw[6] = 0x66u;
+        raw[8] = 0x77u; raw[9] = 0x88u; raw[10] = 0x99u;
+        raw[11] = 0xAAu; raw[12] = 0xBBu; raw[13] = 0xCCu;
+        uint8_t zbuf[25];
+        zbuf[0] = 0x78u; zbuf[1] = 0x01u; zbuf[2] = 0x01u;
+        zbuf[3] = 14u; zbuf[4] = 0u; zbuf[5] = (uint8_t)~14u; zbuf[6] = 0xFFu;
+        memcpy(zbuf + 7u, raw, 14u);
+        uint32_t s1 = 1u, s2 = 0u;
+        for (size_t i = 0u; i < 14u; i++) { s1 = (s1 + raw[i]) % 65521u; s2 = (s2 + s1) % 65521u; }
+        uint32_t adl = (s2 << 16) | s1;
+        zbuf[21] = (uint8_t)(adl >> 24); zbuf[22] = (uint8_t)(adl >> 16);
+        zbuf[23] = (uint8_t)(adl >> 8);  zbuf[24] = (uint8_t)(adl & 0xFFu);
+
+        uint8_t png[256];
+        size_t p = 0u;
+        memcpy(png + p, sig, 8u); p += 8u;
+        p += e3_png_chunk(png + p, "IHDR", ihdr, 13u);
+        p += e3_png_chunk(png + p, "IDAT", NULL, 0u);  /* Leading 0-byte IDAT (RFC 2083 valid!) */
+        p += e3_png_chunk(png + p, "IDAT", zbuf, 25u);
+        p += e3_png_chunk(png + p, "IEND", NULL, 0u);
+
+        q4_vis_image_t img;
+        memset(&img, 0, sizeof(img));
+        int rc_ok = q4_vis_decode_mem(png, p, &img);
+        bool px_ok = (rc_ok == 0 && img.w == 2u && img.h == 2u && img.rgb != NULL &&
+                      img.rgb[0] == 0x11u && img.rgb[1] == 0x22u && img.rgb[2] == 0x33u &&
+                      img.rgb[9] == 0xAAu && img.rgb[10] == 0xBBu && img.rgb[11] == 0xCCu);
+        q4_vis_image_free(&img);
+
+        size_t p2 = 0u;
+        memcpy(png + p2, sig, 8u); p2 += 8u;
+        p2 += e3_png_chunk(png + p2, "IHDR", ihdr, 13u);
+        p2 += e3_png_chunk(png + p2, "IDAT", NULL, 0u);
+        p2 += e3_png_chunk(png + p2, "IEND", NULL, 0u);
+        memset(&img, 0, sizeof(img));
+        int rc_empty = q4_vis_decode_mem(png, p2, &img);
+        q4_vis_image_free(&img);
+        CHECK(px_ok && rc_empty != 0,
+              "#136 decode_png handles leading 0-byte IDAT cleanly & rejects 0-byte-only IDAT (0 UBSan)");
+    }
+
+    /* 2. src/vision_enc.c q4_vis_load_q4ve(): uint64 wraparound (0x80000000*0x80000000*4 == 0) rejected */
+    {
+        char ve_path[160];
+        snprintf(ve_path, sizeof(ve_path), "/tmp/q4_e3_wrap_%ld.q4ve", (long)getpid());
+        q4_vis_emb_hdr_t vh;
+        memset(&vh, 0, sizeof(vh));
+        vh.magic      = Q4_VIS_EMB_MAGIC;
+        vh.version    = Q4_VIS_VERSION;
+        vh.dtype      = Q4_VDT_F32;
+        vh.n_tokens   = 0x80000000u;
+        vh.out_dim    = 0x80000000u;
+        vh.data_bytes = 0ULL;
+        FILE *fp = fopen(ve_path, "wb");
+        bool wrote = (fp != NULL && fwrite(&vh, 1u, sizeof(vh), fp) == sizeof(vh));
+        if (fp) fclose(fp);
+
+        q4_vis_emb_t ve;
+        memset(&ve, 0, sizeof(ve));
+        int rc_wrap = wrote ? q4_vis_load_q4ve(ve_path, &ve) : 0;
+        if (rc_wrap == 0) q4_vis_emb_free(&ve);
+
+        vh.dtype      = Q4_VDT_F16;
+        vh.n_tokens   = 0x04000001u;
+        vh.out_dim    = 1u;
+        vh.data_bytes = (uint64_t)vh.n_tokens * 2ULL;
+        fp = fopen(ve_path, "wb");
+        bool wrote2 = (fp != NULL && fwrite(&vh, 1u, sizeof(vh), fp) == sizeof(vh));
+        if (fp) fclose(fp);
+        int rc_f16_big = wrote2 ? q4_vis_load_q4ve(ve_path, &ve) : 0;
+        if (rc_f16_big == 0) q4_vis_emb_free(&ve);
+        (void)unlink(ve_path);
+
+        CHECK(wrote && wrote2 && rc_wrap != 0 && rc_f16_big != 0,
+              "#136 q4_vis_load_q4ve rejects uint64 n_tokens*out_dim*elem_sz wraparound & >256MiB F16 unpack");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -32037,6 +32145,7 @@ int main(void) {
     test_v323_1718_eg_b10_b11();
     test_v324_1744_eg_b5_dfly2();
     test_v325_1752_dfly2_mb_embd_fetch();
+    test_v302_e3_fuzz_regressions();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

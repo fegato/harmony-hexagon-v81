@@ -442,7 +442,7 @@ static int jpg_huff_decode(jpg_bs_t *bs, const jpg_huff_t *h) {
     return -1;
 }
 
-static void jpg_idct_8x8(const int32_t zz_blk[64], uint8_t out[64]) {
+static void jpg_idct_8x8(const float zz_blk[64], uint8_t out[64]) {
     static const uint8_t k_unzz[64] = {
          0,  1,  8, 16,  9,  2,  3, 10,
         17, 24, 32, 25, 18, 11,  4,  5,
@@ -466,7 +466,7 @@ static void jpg_idct_8x8(const int32_t zz_blk[64], uint8_t out[64]) {
     };
 
     float grid[64];
-    for (int k = 0; k < 64; k++) grid[k_unzz[k]] = (float)zz_blk[k];
+    for (int k = 0; k < 64; k++) grid[k_unzz[k]] = zz_blk[k];
 
     float tmp[64];
     for (int r = 0; r < 8; r++) {
@@ -482,19 +482,22 @@ static void jpg_idct_8x8(const int32_t zz_blk[64], uint8_t out[64]) {
         for (int y = 0; y < 8; y++) {
             float acc = 0.0f;
             for (int v = 0; v < 8; v++) acc += tmp[v * 8 + x] * k_c[v][y];
-            int val = (int)lrintf(acc + 128.0f);
-            if (val < 0) val = 0;
-            if (val > 255) val = 255;
-            out[y * 8 + x] = (uint8_t)val;
+            float s = acc + 128.0f;
+            if (!(s > 0.0f)) {
+                out[y * 8 + x] = 0u;
+            } else if (s >= 255.0f) {
+                out[y * 8 + x] = 255u;
+            } else {
+                out[y * 8 + x] = (uint8_t)lrintf(s);
+            }
         }
     }
 }
 
 static uint8_t clamp_u8_f(float v) {
-    int i = (int)lrintf(v);
-    if (i < 0) return 0u;
-    if (i > 255) return 255u;
-    return (uint8_t)i;
+    if (!(v > 0.0f)) return 0u;
+    if (v >= 255.0f) return 255u;
+    return (uint8_t)lrintf(v);
 }
 
 int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
@@ -696,15 +699,18 @@ int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
 
                 for (uint32_t bv = 0u; bv < vs; bv++) {
                     for (uint32_t bh = 0u; bh < hs; bh++) {
-                        int32_t zz[64];
+                        float zz[64];
                         memset(zz, 0, sizeof(zz));
                         int t = jpg_huff_decode(&bs, dch);
                         if (t < 0 || t > 11 || bs.eof) { free(rgba); return Q4_OCR_ERR_FORMAT; }
                         int32_t diff_bits = jpg_bs_read_bits(&bs, t);
                         if (bs.eof) { free(rgba); return Q4_OCR_ERR_FORMAT; }
                         int32_t diff = jpg_extend(diff_bits, t);
-                        comp[c].dc_pred += diff;
-                        zz[0] = comp[c].dc_pred * (int32_t)qt[0];
+                        int64_t next_dc = (int64_t)comp[c].dc_pred + (int64_t)diff;
+                        if (next_dc < -65536) next_dc = -65536;
+                        else if (next_dc > 65535) next_dc = 65535;
+                        comp[c].dc_pred = (int32_t)next_dc;
+                        zz[0] = (float)comp[c].dc_pred * (float)qt[0];
 
                         int k = 1;
                         while (k < 64) {
@@ -714,12 +720,13 @@ int q4_ocr_decode_jpeg_mem(const uint8_t *jpg_bytes,
                             const int run = (rs >> 4) & 0x0F;
                             const int sz  = rs & 0x0F;
                             if (rs == 0xF0) { k += 16; continue; }
+                            if (sz > 11) { free(rgba); return Q4_OCR_ERR_FORMAT; }
                             k += run;
                             if (k >= 64) break;
                             int32_t ac_bits = jpg_bs_read_bits(&bs, sz);
                             if (bs.eof) { free(rgba); return Q4_OCR_ERR_FORMAT; }
                             int32_t ac = jpg_extend(ac_bits, sz);
-                            zz[k] = ac * (int32_t)qt[k];
+                            zz[k] = (float)ac * (float)qt[k];
                             k++;
                         }
 

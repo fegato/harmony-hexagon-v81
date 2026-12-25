@@ -194,11 +194,13 @@ static int inflate_zlib(const uint8_t *zsrc, size_t zlen, size_t max_out_len,
             if ((uint16_t)(blen ^ 0xFFFFu) != nblen || br.pos + blen > br.len) {
                 free(out.buf); return Q4_OCR_ERR_FORMAT;
             }
-            int rrc = out_reserve(&out, blen);
-            if (rrc != Q4_OCR_OK) { free(out.buf); return rrc; }
-            memcpy(out.buf + out.len, br.src + br.pos, blen);
-            out.len += blen;
-            br.pos  += blen;
+            if (blen > 0u) {
+                int rrc = out_reserve(&out, blen);
+                if (rrc != Q4_OCR_OK) { free(out.buf); return rrc; }
+                memcpy(out.buf + out.len, br.src + br.pos, blen);
+                out.len += blen;
+                br.pos  += blen;
+            }
             continue;
         }
 

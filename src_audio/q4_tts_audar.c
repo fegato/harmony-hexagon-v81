@@ -1911,7 +1911,7 @@ int q4_tts_audar_open_from_file(q4_audio_file_t *f,
     c->sample_rate          = f->hdr.sample_rate ? f->hdr.sample_rate : 24000u;
     c->n_fft                = f->hdr.n_fft       ? f->hdr.n_fft       : 1920u;
     c->hop_length           = f->hdr.hop_length  ? f->hdr.hop_length  : 480u;
-    c->istft_pad            = (c->n_fft - c->hop_length) / 2u;
+    c->istft_pad            = (c->n_fft >= c->hop_length) ? ((c->n_fft - c->hop_length) / 2u) : 0u;
     c->llm_layers           = 24u;
     c->llm_hidden           = 896u;
     c->llm_inter            = 4864u;
@@ -2052,9 +2052,23 @@ int q4_tts_audar_open_from_file(q4_audio_file_t *f,
     if (c->codec_head_dim == 0u) c->codec_head_dim = c->codec_dim / c->codec_heads;
     if (c->codec_gn_groups == 0u || (c->codec_dim % c->codec_gn_groups) != 0u) c->codec_gn_groups = 1u;
 
+    if (c->llm_layers > 256u || c->codec_layers > 256u ||
+        c->llm_vocab_size > 1048576u || c->llm_hidden == 0u || c->llm_hidden > 16384u ||
+        c->codec_dim == 0u || c->codec_dim > 16384u ||
+        c->n_fft < 4u || c->n_fft > 65536u ||
+        c->hop_length == 0u || c->hop_length > c->n_fft) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "q4_tts_audar_open: invalid model dimensions");
+        }
+        audar_voices_free(c);
+        free(ctx);
+        return Q4_AUD_ERR_FORMAT;
+    }
+    if (c->istft_pad > c->n_fft) c->istft_pad = (c->n_fft - c->hop_length) / 2u;
+
     /* Optional pruned text ID remap table */
     const q4_audio_tensor_entry_t *te_rm = q4_aud_find_tensor(f, "llm.text_id_remap");
-    if (te_rm && te_rm->dims[0] > 0u) {
+    if (te_rm && te_rm->dims[0] > 0u && te_rm->dims[0] <= 1048576u) {
         float *rf = (float *)malloc((size_t)te_rm->dims[0] * sizeof(float));
         ctx->text_id_remap = (int32_t *)malloc((size_t)te_rm->dims[0] * sizeof(int32_t));
         if (rf && ctx->text_id_remap &&
