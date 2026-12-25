@@ -156,6 +156,11 @@ static void init_sim_shm(uint32_t wave_id, uint32_t max_steps, uint32_t max_toks
     g_shm.spsc.capacity = Q4_SPEC_WAVE_SPSC_CAP;
 }
 
+static uint64_t sim_read_pcycles(void *user) {
+    (void)user;
+    return hexagon_sim_read_pcycles();
+}
+
 int main(void) {
     printf("=== Hexagon Simulator V8 Spec-Wave Verification Suite ===\n");
 
@@ -258,6 +263,7 @@ int main(void) {
     ops.draft_stage2 = sim_draft_s2;
     ops.verify_trunk = sim_verify_trunk;
     ops.commit_rollback = sim_commit;
+    ops.read_pcycles = sim_read_pcycles;
 
     sim_backend_t b = { 0u, -1, -1, 0u, -1, 0u, 0u };
     init_sim_shm(1u, 8u, 128u);

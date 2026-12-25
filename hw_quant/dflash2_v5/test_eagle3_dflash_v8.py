@@ -173,6 +173,24 @@ class TestEagle3DFlashV8(unittest.TestCase):
         self.assertEqual(len(draft_ids), 15)
         self.assertTrue(all(0 <= tid < cfg.vocab_size for tid in draft_ids))
 
+        # Causal non-leakage check (S=40, anchor_pos=20): perturbing ONLY strictly future
+        # ctx_taps[20:, :, :] must produce 0.000000e+00 change in Wide, Stage-1, AND Stage-2!
+        with torch.no_grad():
+            ctx_a = torch.randn(40, 5, cfg.hidden_size)
+            ctx_b = ctx_a.clone()
+            ctx_b[20:] += 10.0 * torch.randn_like(ctx_b[20:])
+            kvs_a, _ = net.precompute_ctx_kv(ctx_a)
+            kvs_b, _ = net.precompute_ctx_kv(ctx_b)
+            fn_wa, _, _ = net.forward_wide_b16(kvs_a, 20, blk_embs)
+            fn_wb, _, _ = net.forward_wide_b16(kvs_b, 20, blk_embs)
+            out_ca = net.forward_cascaded_k8_plus_8(kvs_a, 20, s1_embs, s2_masks, force_stage2=True)
+            out_cb = net.forward_cascaded_k8_plus_8(kvs_b, 20, s1_embs, s2_masks, force_stage2=True)
+            self.assertEqual(float((fn_wa - fn_wb).abs().max().item()), 0.0)
+            self.assertEqual(float((out_ca.fn_stage1 - out_cb.fn_stage1).abs().max().item()), 0.0)
+            self.assertIsNotNone(out_ca.fn_stage2)
+            self.assertIsNotNone(out_cb.fn_stage2)
+            self.assertEqual(float((out_ca.fn_stage2 - out_cb.fn_stage2).abs().max().item()), 0.0)
+
     def test_04_bilingual_eal_wtv_dspark_loss_and_convergence(self) -> None:
         cfg = _make_mini_cfg(block_size=16)
         net = _init_realistic_mini_net(cfg, seed=202)
@@ -249,6 +267,26 @@ class TestEagle3DFlashV8(unittest.TestCase):
             mod_conf, min_k=1, max_k=16, tau_lo=0.40, tau_hi=0.30, ram_hit_rate=0.25, ufs_bw_gbps=1.80
         )
         self.assertLess(res_8gb_spike["chosen_k"], res_16gb_mod["chosen_k"])
+
+        # Fail-closed Stage-2 gate when min_k > 8: must honor gate (K<=8, stage2=False) & est_tok_per_s > 0
+        res_gated_mink = e3v8.schedule_dspark_bigmomo_k(
+            [0.5] * 15, min_k=10, max_k=16, tau_lo=0.45, tau_hi=0.85, ram_hit_rate=1.0, enable_cascade=True
+        )
+        self.assertEqual(res_gated_mink["chosen_k"], 8)
+        self.assertFalse(res_gated_mink["stage2_enabled"])
+        self.assertGreater(res_gated_mink["est_tok_per_s"], 0.0)
+
+        res_nocasc_mink = e3v8.schedule_dspark_bigmomo_k(
+            high_conf, min_k=10, max_k=16, tau_lo=0.45, tau_hi=0.85, ram_hit_rate=1.0, enable_cascade=False
+        )
+        self.assertEqual(res_nocasc_mink["chosen_k"], 8)
+        self.assertFalse(res_nocasc_mink["stage2_enabled"])
+        self.assertGreater(res_nocasc_mink["est_tok_per_s"], 0.0)
+
+        # Short conf_probs list with min_k > len(conf_probs)+1 must clamp safely (no IndexError)
+        res_short = e3v8.schedule_dspark_bigmomo_k([0.9, 0.9, 0.9], min_k=10, max_k=16)
+        self.assertEqual(res_short["chosen_k"], 4)
+        self.assertGreater(res_short["est_tok_per_s"], 0.0)
 
     def test_06_w4q8_ste_qat_and_dead_codebook_revival(self) -> None:
         cfg = _make_mini_cfg(block_size=16)

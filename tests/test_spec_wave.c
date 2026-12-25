@@ -32,6 +32,8 @@
 #include "../dsp/q4_spec_wave.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -277,6 +279,29 @@ static void test_dspark_bigmomo_scheduler(void) {
            plan16.chosen_k, plan16.est_tok_per_ms * 1000.0f, plan_16_mod.chosen_k, plan_8_spike.chosen_k);
     CHECK(plan_8_spike.chosen_k < plan_16_mod.chosen_k,
           "BigMoMo trims K dynamically on 8GB UFS cold-miss spikes");
+
+    /* Fail-closed Stage-2 gate when min_k > 8: must honor gate (K<=8, stage2=0) & est_tok_per_ms > 0 */
+    q4_wave_dspark_cfg_t cfg_mink;
+    q4_wave_dspark_cfg_default(&cfg_mink, true);
+    cfg_mink.min_k = 10u;
+    cfg_mink.max_k = 16u;
+    cfg_mink.tau_hi = 0.85f;
+    float low_confs[15];
+    for (uint32_t i = 0u; i < 15u; ++i) low_confs[i] = 0.50f;
+    q4_wave_k_plan_t plan_gated_mink;
+    CHECK(q4_wave_schedule_k(&cfg_mink, low_confs, 15u, 0u, &plan_gated_mink) == Q4_WAVE_OK,
+          "min_k>8 low-surv schedule OK");
+    CHECK(plan_gated_mink.chosen_k == 8u && plan_gated_mink.stage2_enabled == 0u &&
+              plan_gated_mink.est_tok_per_ms > 0.0f,
+          "min_k>8 with stage1_surv<tau_hi honors Stage-2 gate with positive tok/ms");
+
+    cfg_mink.flags &= ~Q4_DSPARK_FLAG_ENABLE_CASCADE;
+    q4_wave_k_plan_t plan_nocasc_mink;
+    CHECK(q4_wave_schedule_k(&cfg_mink, hi_confs, 15u, 0u, &plan_nocasc_mink) == Q4_WAVE_OK,
+          "min_k>8 cascade-disabled schedule OK");
+    CHECK(plan_nocasc_mink.chosen_k == 8u && plan_nocasc_mink.stage2_enabled == 0u &&
+              plan_nocasc_mink.est_tok_per_ms > 0.0f,
+          "min_k>8 with cascade disabled clamps to K=8 with positive tok/ms");
 }
 
 /* =========================================================================
@@ -304,6 +329,10 @@ typedef struct mock_backend_s {
     float    draft_conf;
     int32_t  rare_draft_tok_at_slot;  /* < 0 disables */
     int32_t  rare_draft_tok_val;
+    int32_t  oov_stage2_at_slot;      /* < 0 disables */
+    int32_t  oov_stage2_val;
+    uint32_t last_verify_k;
+    int      yield_on_verify;
 } mock_backend_t;
 
 static int mock_draft_stage1(void *user, int32_t anchor_tok, uint32_t seq_pos,
@@ -334,7 +363,11 @@ static int mock_draft_stage2(void *user, int32_t stage1_last_tok, uint32_t seq_p
     mock_backend_t *m = (mock_backend_t *)user;
     *out_has_q_probs = 0;
     for (uint32_t i = 0u; i < max_draft_s2; ++i) {
-        out_draft_toks[i] = (int32_t)(((uint32_t)stage1_last_tok + seq_pos_s2 + i + 1u) % (vocab_size - 4u)) + 1;
+        int32_t tok = (int32_t)(((uint32_t)stage1_last_tok + seq_pos_s2 + i + 1u) % (vocab_size - 4u)) + 1;
+        if (m->oov_stage2_at_slot >= 0 && (uint32_t)m->oov_stage2_at_slot == i) {
+            tok = m->oov_stage2_val;
+        }
+        out_draft_toks[i] = tok;
         out_confs[i] = m->draft_conf;
     }
     return (int)max_draft_s2;
@@ -345,8 +378,12 @@ static int mock_verify_trunk(void *user, const int32_t *tokens_k, uint32_t k,
                              uint32_t *out_miss_layer, uint32_t *out_miss_expert,
                              uint32_t *out_cold_misses) {
     mock_backend_t *m = (mock_backend_t *)user;
+    m->last_verify_k = k;
     m->fake_us += m->us_per_step;
     m->fake_pcycles += 5000000ULL + (uint64_t)k * 200000ULL;
+    if (m->yield_on_verify) {
+        sched_yield();
+    }
 
     if (m->cold_miss_at_step >= 0 && (uint32_t)m->cold_miss_at_step == m->step_counter) {
         *out_miss_layer = m->cold_miss_layer;
@@ -415,6 +452,7 @@ static void init_mock_backend(mock_backend_t *m, uint32_t vocab) {
     m->stop_at_step = -1;
     m->preempt_after_step = -1;
     m->rare_draft_tok_at_slot = -1;
+    m->oov_stage2_at_slot = -1;
     m->us_per_step = 28000ULL;
     m->draft_conf = 0.985f;
 }
@@ -602,7 +640,45 @@ static void test_persistent_waves_and_exits(void) {
           "reap stochastic coupled wave");
     CHECK(q4_wave_host_set_sampling(&hctx, &scfg) == Q4_WAVE_OK, "restore greedy sampling OK");
 
-    /* 5K. Fail-closed bad magic & invalid args */
+    /* 5K. Fail-closed anchor & draft vocab bounds (even when hot_embd_vocab_limit == 0) */
+    hctx.hot_embd_vocab_limit = 0u;
+    init_mock_backend(&mb, V);
+    CHECK(q4_wave_host_prepare_wave(&hctx, shm, 3, 850u, 2u, 32u, 0xAAAAULL) == Q4_WAVE_OK,
+          "prepare direct-entry OOV anchor test");
+    shm->ctrl.anchor_token_id = -1;
+    CHECK(q4_spec_wave_execute(shm, &ops, &mb, &scratch) == Q4_WAVE_ERR_INVALID_ARG &&
+              shm->result.exit_reason == Q4_WAVE_EXIT_ERROR,
+          "negative anchor_token_id rejected fail-closed at entry");
+    shm->ctrl.anchor_token_id = (int32_t)V;
+    CHECK(q4_spec_wave_execute(shm, &ops, &mb, &scratch) == Q4_WAVE_ERR_INVALID_ARG &&
+              shm->result.exit_reason == Q4_WAVE_EXIT_ERROR,
+          "anchor_token_id >= vocab rejected fail-closed at entry");
+
+    /* Stage-1 out-of-vocab draft token truncated cleanly under hot_embd_vocab_limit == 0 */
+    init_mock_backend(&mb, V);
+    mb.rare_draft_tok_at_slot = 2;
+    mb.rare_draft_tok_val = (int32_t)V + 7;
+    mb.oov_stage2_at_slot = -1;
+    CHECK(q4_wave_host_prepare_wave(&hctx, shm, 3, 860u, 1u, 16u, 0xAAABULL) == Q4_WAVE_OK,
+          "prepare OOV Stage-1 draft truncation wave");
+    CHECK(q4_spec_wave_execute(shm, &ops, &mb, &scratch) == Q4_WAVE_OK, "OOV Stage-1 truncation OK");
+    CHECK(mb.last_verify_k == 3u && shm->result.traces[0].planned_k == 3u &&
+              shm->result.traces[0].stage2_cascaded == 0u,
+          "OOV Stage-1 draft at slot 2 truncates verify_k=3 and skips Stage-2 when hot_limit==0");
+    CHECK(q4_wave_host_reap_wave(&hctx, shm, drained, 256u, &n_drained) == Q4_WAVE_OK, "reap OOV S1 wave");
+
+    /* Stage-2 negative draft token truncated cleanly under hot_embd_vocab_limit == 0 */
+    init_mock_backend(&mb, V);
+    mb.oov_stage2_at_slot = 3;
+    mb.oov_stage2_val = -5;
+    CHECK(q4_wave_host_prepare_wave(&hctx, shm, 3, 870u, 1u, 16u, 0xAAACULL) == Q4_WAVE_OK,
+          "prepare OOV Stage-2 draft truncation wave");
+    CHECK(q4_spec_wave_execute(shm, &ops, &mb, &scratch) == Q4_WAVE_OK, "OOV Stage-2 truncation OK");
+    CHECK(mb.last_verify_k == 11u && shm->result.traces[0].planned_k == 11u,
+          "negative Stage-2 draft at s2-slot 3 truncates verify_k=11 (1+7+3) when hot_limit==0");
+    CHECK(q4_wave_host_reap_wave(&hctx, shm, drained, 256u, &n_drained) == Q4_WAVE_OK, "reap OOV S2 wave");
+
+    /* 5L. Fail-closed bad magic & invalid args */
     shm->ctrl.magic = 0xDEADBEEFu;
     CHECK(q4_spec_wave_execute(shm, &ops, &mb, &scratch) == Q4_WAVE_ERR_BAD_MAGIC,
           "corrupted magic rejected fail-closed");
@@ -622,6 +698,153 @@ static void test_persistent_waves_and_exits(void) {
     free(shm);
 }
 
+/* =========================================================================
+ * Test 6: 2-Thread Concurrent DSP Wave + Host Poller (SPSC + PLE Mailbox TSan)
+ * ========================================================================= */
+typedef struct concurrent_poller_args_s {
+    q4_wave_host_ctx_t *hctx;
+    q4_wave_shm_t      *shm;
+    Q4_WAVE_ATOMIC_U32 *stop_flag;
+    uint32_t            start_seq_pos;
+    uint32_t            polled_tokens;
+    uint32_t            ple_fetches;
+    uint32_t            monotonic_ok;
+} concurrent_poller_args_t;
+
+static void *concurrent_host_poller_thread(void *arg) {
+    concurrent_poller_args_t *pa = (concurrent_poller_args_t *)arg;
+    q4_wave_spsc_entry_t batch[16];
+    uint32_t expect_seq = pa->start_seq_pos;
+    pa->monotonic_ok = 1u;
+
+    for (;;) {
+        (void)q4_wave_host_service_ple_mailbox(pa->hctx, pa->shm, mock_ple_fetch, &pa->ple_fetches);
+        uint32_t n = q4_wave_host_poll_spsc(pa->shm, batch, 16u);
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (batch[i].seq_pos != expect_seq) {
+                pa->monotonic_ok = 0u;
+            }
+            expect_seq++;
+        }
+        pa->polled_tokens += n;
+        if (n == 0u) {
+            if (atomic_load_explicit(pa->stop_flag, memory_order_acquire) != 0u) {
+                /* Final drain after DSP wave exit */
+                (void)q4_wave_host_service_ple_mailbox(pa->hctx, pa->shm, mock_ple_fetch, &pa->ple_fetches);
+                uint32_t tail = q4_wave_host_poll_spsc(pa->shm, batch, 16u);
+                for (uint32_t i = 0u; i < tail; ++i) {
+                    if (batch[i].seq_pos != expect_seq) pa->monotonic_ok = 0u;
+                    expect_seq++;
+                }
+                pa->polled_tokens += tail;
+                break;
+            }
+            sched_yield();
+        }
+    }
+    return NULL;
+}
+
+static void test_concurrent_dsp_host_poller_tsan(void) {
+    const uint32_t V = 128u;
+    q4_wave_host_ctx_t hctx;
+    CHECK(q4_wave_host_init(&hctx, V, true, 3.5f) == Q4_WAVE_OK, "tsan host init OK");
+
+    q4_wave_sample_cfg_t scfg;
+    q4_wave_sample_cfg_default(&scfg, V);
+    scfg.mode = (uint32_t)Q4_WAVE_SAMPLE_GREEDY;
+    scfg.temperature = 0.0f;
+    scfg.eos_token_id = V - 1u;
+    CHECK(q4_wave_host_set_sampling(&hctx, &scfg) == Q4_WAVE_OK, "tsan sampling OK");
+
+    q4_wave_shm_t *shm = (q4_wave_shm_t *)aligned_alloc(Q4_SPEC_WAVE_CACHELINE, sizeof(q4_wave_shm_t));
+    float *logits_buf = (float *)calloc((size_t)Q4_SPEC_WAVE_MAX_K * (size_t)V, sizeof(float));
+    float *p_tmp = (float *)calloc((size_t)V, sizeof(float));
+    CHECK(shm != NULL && logits_buf != NULL && p_tmp != NULL, "tsan buffers alloc OK");
+    if (!shm || !logits_buf || !p_tmp) {
+        free(logits_buf);
+        free(p_tmp);
+        free(shm);
+        return;
+    }
+
+    q4_wave_scratch_t scratch;
+    memset(&scratch, 0, sizeof(scratch));
+    scratch.target_logits = logits_buf;
+    scratch.p_probs_tmp = p_tmp;
+    scratch.vocab_cap = V;
+
+    q4_spec_wave_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.draft_stage1 = mock_draft_stage1;
+    ops.draft_stage2 = mock_draft_stage2;
+    ops.verify_trunk = mock_verify_trunk;
+    ops.commit_rollback = mock_commit_rollback;
+    ops.now_us = mock_now_us;
+    ops.read_pcycles = mock_read_pcycles;
+
+    uint32_t total_streamed = 0u;
+    uint32_t total_reaped = 0u;
+    uint32_t total_ple = 0u;
+    uint32_t all_waves_ok = 1u;
+    uint32_t all_mono_ok = 1u;
+    uint32_t seq_cursor = 1000u;
+
+    for (uint32_t w = 0u; w < 16u; ++w) {
+        mock_backend_t mb;
+        init_mock_backend(&mb, V);
+        mb.yield_on_verify = 1;
+        if (q4_wave_host_prepare_wave(&hctx, shm, 5, seq_cursor, 8u, 128u, 0xC000ULL + w) != Q4_WAVE_OK) {
+            all_waves_ok = 0u;
+            break;
+        }
+
+        Q4_WAVE_ATOMIC_U32 stop_flag;
+        atomic_init(&stop_flag, 0u);
+        concurrent_poller_args_t pa;
+        memset(&pa, 0, sizeof(pa));
+        pa.hctx = &hctx;
+        pa.shm = shm;
+        pa.stop_flag = &stop_flag;
+        pa.start_seq_pos = seq_cursor;
+
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, concurrent_host_poller_thread, &pa) != 0) {
+            all_waves_ok = 0u;
+            break;
+        }
+
+        int rc = q4_spec_wave_execute(shm, &ops, &mb, &scratch);
+        atomic_store_explicit(&stop_flag, 1u, memory_order_release);
+        (void)pthread_join(tid, NULL);
+
+        q4_wave_spsc_entry_t rem[256];
+        uint32_t n_rem = 0u;
+        int rrc = q4_wave_host_reap_wave(&hctx, shm, rem, 256u, &n_rem);
+        if (rc != Q4_WAVE_OK || rrc != Q4_WAVE_OK ||
+            shm->result.steps_executed != 8u || shm->result.total_emitted != 128u ||
+            (pa.polled_tokens + n_rem) != 128u) {
+            all_waves_ok = 0u;
+        }
+        if (pa.monotonic_ok == 0u) all_mono_ok = 0u;
+        total_streamed += pa.polled_tokens;
+        total_reaped += n_rem;
+        total_ple += pa.ple_fetches;
+        seq_cursor += 128u;
+    }
+
+    CHECK(all_waves_ok == 1u && all_mono_ok == 1u,
+          "16 concurrent 8-step DSP+Host poller waves conserve all 2048 tokens with monotonic seq_pos");
+    CHECK(total_streamed + total_reaped == 2048u && total_ple > 0u,
+          "concurrent SPSC token streaming & PLE mailbox handoff race-free under TSan");
+    printf("  [Concurrent TSan] 16 waves: streamed=%u reaped=%u ple_fetches=%u\n",
+           total_streamed, total_reaped, total_ple);
+
+    free(logits_buf);
+    free(p_tmp);
+    free(shm);
+}
+
 int main(void) {
     printf("=== Harmony V8 Spec-Wave Host C11 Verification Suite ===\n");
     test_abi_and_rng();
@@ -629,6 +852,7 @@ int main(void) {
     test_zero_distortion_tvd_convergence();
     test_dspark_bigmomo_scheduler();
     test_persistent_waves_and_exits();
+    test_concurrent_dsp_host_poller_tsan();
     printf("SPEC WAVE HOST SUMMARY: pass=%d fail=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -428,8 +428,6 @@ def schedule_dspark_bigmomo_k(
       - Maximizes `E[AL(K)] / T_step(K)` subject to `S_{K-2} >= tau_lo` (and Stage-2
         `K > 8` gated on Stage-1 survival >= `tau_hi` when `enable_cascade=True`).
     """
-    lo_k = max(1, min(int(min_k), 16))
-    hi_k = max(lo_k, min(int(max_k), 16, len(conf_probs) + 1))
     p = [max(0.0, min(1.0, float(x))) for x in conf_probs]
 
     # Prefix survival probabilities S[j] = P(slots 0..j all accepted)
@@ -440,6 +438,12 @@ def schedule_dspark_bigmomo_k(
         surv.append(acc_p)
 
     stage1_surv = surv[min(6, len(surv) - 1)] if surv else 0.0
+    allow_stage2 = bool(enable_cascade) and (stage1_surv >= float(tau_hi))
+    cap_k = max(1, min(int(max_k), 16, len(surv) + 1))
+    if not allow_stage2 and cap_k > 8:
+        cap_k = 8
+    lo_k = max(1, min(int(min_k), cap_k))
+    hi_k = cap_k
     miss_frac = max(0.0, min(1.0, 1.0 - float(ram_hit_rate)))
     ufs_bw = max(float(ufs_bw_gbps), 0.25)
 
@@ -453,9 +457,8 @@ def schedule_dspark_bigmomo_k(
             s_tail = surv[k - 2]
             if s_tail < float(tau_lo) and k > lo_k:
                 break
-        if k > 8:
-            if not enable_cascade or stage1_surv < float(tau_hi):
-                break
+        if k > 8 and not allow_stage2:
+            break
         eal_k = 1.0 + sum(surv[: k - 1])
         u_k = SM8850_UNIQUE_EXPERTS_BY_K[k]
         moe_mib = 40.0 * u_k * (592.0 / 1024.0)
@@ -544,23 +547,38 @@ class Eagle3DFlashV8Net(nn.Module):
         anchor_pos: int,
         blk_embs: torch.Tensor,  # [B_blk, D]
         extra_kvs: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
+        *,
+        ctx_end_pos: Optional[int] = None,
     ) -> Tuple[torch.Tensor, List[Tuple[torch.Tensor, torch.Tensor]]]:
-        """Run 5-layer bidirectional dynamic-conv diffusion block, returning `(H_out, blk_kvs)`."""
+        """Run 5-layer bidirectional dynamic-conv diffusion block, returning `(H_out, blk_kvs)`.
+
+        `ctx_end_pos` separates the causal target-context ceiling (strictly `< anchor_pos`
+        for Stage 1 and Stage 2) from `blk_start_pos` (`anchor_pos` for Stage 1,
+        `anchor_pos + n1` for Stage 2), preventing future target KV leakage and duplicate
+        RoPE positions when `extra_kvs` supplies Stage-1 KVs.
+        """
         cfg = self.cfg
         B_blk = int(blk_embs.shape[0])
         H = blk_embs
-        start_pos = max(0, anchor_pos - cfg.sliding_window)
-        pos_blk = torch.arange(anchor_pos, anchor_pos + B_blk, device=H.device, dtype=torch.int64)
+        blk_start_pos = int(anchor_pos)
+        eff_ctx_end = max(0, blk_start_pos if ctx_end_pos is None else int(ctx_end_pos))
+        win_start = max(0, blk_start_pos - cfg.sliding_window)
+        start_pos = min(eff_ctx_end, win_start)
+        ek_start = max(0, win_start - eff_ctx_end)
+        pos_blk = torch.arange(blk_start_pos, blk_start_pos + B_blk, device=H.device, dtype=torch.int64)
         gqa_rep = cfg.num_attention_heads // cfg.num_key_value_heads
         scale = 1.0 / math.sqrt(float(cfg.head_dim))
         blk_kvs: List[Tuple[torch.Tensor, torch.Tensor]] = []
 
         for l_idx, layer in enumerate(self.layers):
             kc_full, vc_full = ctx_kvs[l_idx]
-            kc = kc_full[:, start_pos:anchor_pos]
-            vc = vc_full[:, start_pos:anchor_pos]
+            kc = kc_full[:, start_pos:eff_ctx_end]
+            vc = vc_full[:, start_pos:eff_ctx_end]
             if extra_kvs is not None:
                 ek, ev = extra_kvs[l_idx]
+                if ek_start > 0:
+                    ek = ek[:, ek_start:]
+                    ev = ev[:, ek_start:]
                 kc = torch.cat([kc, ek], dim=1)
                 vc = torch.cat([vc, ev], dim=1)
 
@@ -674,9 +692,12 @@ class Eagle3DFlashV8Net(nn.Module):
         )
         s2_in = torch.cat([s2_anc, stage2_mask_embs], dim=0)  # [1 + n2, D]
         n2 = int(stage2_mask_embs.shape[0])
-        # Slice Stage-1 KVs to positions [anchor_pos .. anchor_pos + n1 - 1] so pos_blk2 begins at anchor_pos + n1
+        # Slice Stage-1 KVs to positions [anchor_pos .. anchor_pos + n1 - 1] so pos_blk2 begins
+        # at anchor_pos + n1, while keeping target ctx_kvs strictly clamped to < anchor_pos!
         s1_ctx_kvs = [(k[:, :n1], v[:, :n1]) for (k, v) in s1_kvs]
-        H2, _ = self._run_block_layers(ctx_kvs, anchor_pos + n1, s2_in, extra_kvs=s1_ctx_kvs)
+        H2, _ = self._run_block_layers(
+            ctx_kvs, anchor_pos + n1, s2_in, extra_kvs=s1_ctx_kvs, ctx_end_pos=anchor_pos
+        )
         fn2 = g4.rms_norm_df(H2[1 : 1 + n2], self.norm, self.cfg.rms_norm_eps, self.cfg.use_gemma_norm)
         cl2, cp2 = self.conf_head(fn2)
 

@@ -153,6 +153,13 @@ int q4_wave_schedule_k(const q4_wave_dspark_cfg_t *cfg,
                                      ? (n_confs - 1u)
                                      : (Q4_SPEC_WAVE_STAGE1_MAX_DRAFT - 1u);
     const float stage1_surv = surv[s1_tail_idx];
+    const bool allow_stage2 = enable_cascade && (stage1_surv >= tau_hi);
+    if (!allow_stage2 && max_k > 8u) {
+        max_k = 8u;
+    }
+    if (min_k > max_k) {
+        min_k = max_k;
+    }
 
     /* Effective UFS cold-miss fraction under BigMoMo marginal-cost accounting */
     float eff_miss_frac = 0.0f;
@@ -182,10 +189,8 @@ int q4_wave_schedule_k(const q4_wave_dspark_cfg_t *cfg,
             }
         }
         /* Stage-2 cascade gate (K > 8 requires Stage-1 survival >= tau_hi) */
-        if (k > 8u) {
-            if (!enable_cascade || stage1_surv < tau_hi) {
-                break;
-            }
+        if (k > 8u && !allow_stage2) {
+            break;
         }
 
         float eal_k = 1.0f;
@@ -657,6 +662,12 @@ static void wave_post_ple_prefetch(q4_wave_ple_mailbox_t *mb,
                                    const int32_t *tokens_k,
                                    uint32_t k) {
     if (!mb || !tokens_k || k == 0u) return;
+    const uint32_t prev = atomic_load_explicit(&mb->req_seq, memory_order_relaxed);
+    /* Non-blocking slot ownership handoff: skip posting while Host still owns
+     * the previous request (release->acquire happens-before via ack_seq). */
+    if (atomic_load_explicit(&mb->ack_seq, memory_order_acquire) != prev) {
+        return;
+    }
     if (k > Q4_SPEC_WAVE_MAX_K) k = Q4_SPEC_WAVE_MAX_K;
     mb->wave_step = step_idx;
     mb->seq_pos = seq_pos;
@@ -664,7 +675,6 @@ static void wave_post_ple_prefetch(q4_wave_ple_mailbox_t *mb,
     for (uint32_t i = 0u; i < k; ++i) {
         mb->token_ids[i] = tokens_k[i];
     }
-    const uint32_t prev = atomic_load_explicit(&mb->req_seq, memory_order_relaxed);
     atomic_store_explicit(&mb->req_seq, prev + 1u, memory_order_release);
 }
 
@@ -708,7 +718,9 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
 
     const uint32_t vocab = shm->sample_cfg.vocab_size;
     if (vocab == 0u || vocab > scratch->vocab_cap ||
-        (vocab > 256u && (!scratch->work_vals || !scratch->work_ids))) {
+        (vocab > 256u && (!scratch->work_vals || !scratch->work_ids)) ||
+        shm->ctrl.anchor_token_id < 0 ||
+        (uint32_t)shm->ctrl.anchor_token_id >= vocab) {
         shm->result.magic = Q4_SPEC_WAVE_MAGIC;
         shm->result.version = Q4_SPEC_WAVE_ABI_VERSION;
         shm->result.exit_reason = (uint32_t)Q4_WAVE_EXIT_ERROR;
@@ -814,6 +826,9 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
         uint32_t n_total_draft = 0u;
         uint32_t stage2_fired = 0u;
 
+        const uint32_t eff_draft_limit =
+            (hot_limit > 0u && hot_limit < vocab) ? hot_limit : vocab;
+
         /* 6. Stage-1 DFlash2 block draft (up to 7 tokens) */
         if (max_k_allowed > 1u) {
             uint32_t req_s1 = max_k_allowed - 1u;
@@ -826,6 +841,13 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
                 break;
             }
             n_s1 = ((uint32_t)rc_s1 <= req_s1) ? (uint32_t)rc_s1 : req_s1;
+            /* Fail-closed vocab & hot-embedding truncation BEFORE Stage-2 uses draft_toks[n_s1-1] */
+            for (uint32_t i = 0u; i < n_s1; ++i) {
+                if (draft_toks[i] < 0 || (uint32_t)draft_toks[i] >= eff_draft_limit) {
+                    n_s1 = i;
+                    break;
+                }
+            }
             n_total_draft = n_s1;
         }
 
@@ -862,6 +884,12 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
                 break;
             }
             uint32_t n_s2 = ((uint32_t)rc_s2 <= req_s2) ? (uint32_t)rc_s2 : req_s2;
+            for (uint32_t i = 0u; i < n_s2; ++i) {
+                if (draft_toks[n_s1 + i] < 0 || (uint32_t)draft_toks[n_s1 + i] >= eff_draft_limit) {
+                    n_s2 = i;
+                    break;
+                }
+            }
             if (n_s2 > 0u) {
                 n_total_draft = n_s1 + n_s2;
                 stage2_fired = 1u;
@@ -876,10 +904,10 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
         if (verify_k < 1u) verify_k = 1u;
         if (verify_k > max_k_allowed) verify_k = max_k_allowed;
 
-        /* Truncate before any rare draft token outside 64K hot on-DSP embedding table */
-        if (hot_limit > 0u && verify_k > 1u) {
+        /* Fail-closed vocab & 64K hot-embedding guard: never pass out-of-vocab or rare IDs */
+        if (verify_k > 1u) {
             for (uint32_t i = 0u; i + 1u < verify_k; ++i) {
-                if (draft_toks[i] < 0 || (uint32_t)draft_toks[i] >= hot_limit) {
+                if (draft_toks[i] < 0 || (uint32_t)draft_toks[i] >= eff_draft_limit) {
                     verify_k = i + 1u;
                     break;
                 }
