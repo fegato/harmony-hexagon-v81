@@ -19,6 +19,7 @@
 #include "q4_format.h"
 #include "q4_ipc.h"
 #include "q4_agent_pool.h"
+#include "q4_8gb_stream.h"
 #include "vision_enc.h"
 
 #ifdef __cplusplus
@@ -67,6 +68,7 @@ typedef struct q4_sys_info {
     double swap_total_mb;
     double page_cache_mb;
     double thermal_c;
+    double swap_free_mb; /* P0-1: /proc/meminfo SwapFree for ZRAM exhaustion watchdog */
 } q4_sys_info_t;
 
 void q4_read_sys_info(q4_sys_info_t *out);
@@ -75,6 +77,96 @@ int  q4_parse_meminfo_buf(const char *buf,
                           double *out_mem_avail_mb,
                           double *out_swap_total_mb,
                           double *out_cached_mb);
+int  q4_parse_meminfo_buf_ex(const char *buf,
+                             double *out_mem_total_mb,
+                             double *out_mem_avail_mb,
+                             double *out_swap_total_mb,
+                             double *out_swap_free_mb,
+                             double *out_cached_mb);
+
+/* P0-1: Proactive /proc/meminfo (MemAvailable + SwapFree) watermark + HyperOS churn guard */
+typedef enum q4_mem_pressure_level {
+    Q4_MEM_PRESSURE_NONE      = 0,
+    Q4_MEM_PRESSURE_LOW       = 1, /* MemAvailable < 1250 MiB or ZRAM SwapFree low */
+    Q4_MEM_PRESSURE_CRITICAL  = 2, /* MemAvailable < 900 MiB or ZRAM SwapFree critical */
+    Q4_MEM_PRESSURE_EMERGENCY = 3  /* MemAvailable < 550 MiB or ZRAM SwapFree exhausted */
+} q4_mem_pressure_level_t;
+
+#define Q4_MEM_PRESSURE_LOW_AVAIL_MB       1250.0
+#define Q4_MEM_PRESSURE_CRIT_AVAIL_MB       900.0
+#define Q4_MEM_PRESSURE_EMERG_AVAIL_MB      550.0
+#define Q4_MEM_PRESSURE_REBOUND_AVAIL_MB   1800.0
+#define Q4_MEM_PRESSURE_SWAP_MIN_TOTAL_MB   512.0
+#define Q4_MEM_PRESSURE_SWAP_LOW_FREE_MB    128.0
+#define Q4_MEM_PRESSURE_SWAP_CRIT_FREE_MB    64.0
+#define Q4_MEM_PRESSURE_SWAP_EMERG_FREE_MB   32.0
+#define Q4_MEM_PRESSURE_SWAP_REBOUND_MB     256.0
+#define Q4_MEM_PRESSURE_COOLDOWN_MS       30000u
+
+typedef struct q4_mem_pressure_guard {
+    double                  low_avail_mb;
+    double                  crit_avail_mb;
+    double                  emerg_avail_mb;
+    double                  rebound_avail_mb;
+    double                  swap_min_total_mb;
+    double                  swap_low_free_mb;
+    double                  swap_crit_free_mb;
+    double                  swap_emerg_free_mb;
+    double                  swap_rebound_mb;
+    uint32_t                regrow_cooldown_ms;
+    bool                    no_regrow_churn;     /* Xiaomi/Redmi/POCO/BlackShark HyperOS guard */
+    bool                    sticky_floor_active; /* Latched true after first shrink when no_regrow_churn */
+    q4_mem_pressure_level_t last_level;
+    uint64_t                last_shrink_ns;
+    uint64_t                last_poll_ns;
+    uint64_t                shrink_events;
+    uint64_t                regrow_blocked_events;
+} q4_mem_pressure_guard_t;
+
+bool q4_oem_is_xiaomi_hyperos(const char *manufacturer,
+                              const char *brand,
+                              const char *miui_ver);
+bool q4_oem_detect_no_regrow_churn(void);
+void q4_mem_pressure_guard_init(q4_mem_pressure_guard_t *g, bool no_regrow_churn);
+q4_mem_pressure_level_t q4_mem_pressure_eval(const q4_mem_pressure_guard_t *g,
+                                             double mem_avail_mb,
+                                             double swap_total_mb,
+                                             double swap_free_mb);
+void q4_mem_pressure_record_shrink(q4_mem_pressure_guard_t *g,
+                                   q4_mem_pressure_level_t level,
+                                   uint64_t now_ns);
+bool q4_mem_pressure_can_regrow(q4_mem_pressure_guard_t *g,
+                                double mem_avail_mb,
+                                double swap_total_mb,
+                                double swap_free_mb,
+                                uint64_t now_ns);
+
+/* P0-2: Adaptive low-RAM fixed-floor sizing (16 GB flagship 100% untouched!) */
+#define Q4_TIER1_STAGING_BYTES_16GB  (96ULL * 1024ULL * 1024ULL)
+#define Q4_TIER1_STAGING_BYTES_12GB  (32ULL * 1024ULL * 1024ULL)
+#define Q4_TIER1_STAGING_BYTES_8GB   (24ULL * 1024ULL * 1024ULL)
+#define Q4_LOW_RAM_12GB_BUDGET_MB    6500u
+#define Q4_LOW_RAM_8GB_BUDGET_MB     4200u
+#define Q4_T2_CHUNK_MAX_16GB_BYTES   (512ULL * 1024ULL * 1024ULL)
+#define Q4_T2_CHUNK_MAX_12GB_BYTES   (256ULL * 1024ULL * 1024ULL)
+#define Q4_T2_CHUNK_MAX_8GB_BYTES    (128ULL * 1024ULL * 1024ULL)
+
+uint64_t q4_resolve_tier1_staging_bytes(uint32_t ram_budget_mb,
+                                        uint64_t effective_budget_b,
+                                        double mem_total_mb);
+uint64_t q4_resolve_t2_chunk_max_bytes(uint32_t ram_budget_mb,
+                                       uint64_t effective_budget_b,
+                                       double mem_total_mb);
+uint32_t q4_resolve_engram_cache_mb(uint32_t requested_mb,
+                                    bool explicit_flag,
+                                    uint32_t ram_budget_mb,
+                                    uint64_t effective_budget_b,
+                                    double mem_total_mb);
+uint32_t q4_resolve_kv_resident_toks(uint32_t requested_toks,
+                                     bool explicit_flag,
+                                     uint32_t ram_budget_mb,
+                                     uint64_t effective_budget_b,
+                                     double mem_total_mb);
 
 /* ---- Platform hardware capability, 16 KB page alignment & APK device probe ---- */
 bool        q4_arm64_has_i8mm(void);
@@ -885,6 +977,7 @@ typedef struct q4_think_stream {
     int32_t  tok_tool_close;
     uint32_t tok_seen;
     bool     emit_tool_tags;
+    bool     auto_close_think_on_tool; /* BUG-5 (Qwen4#26 Shape T): opt-in auto-close <think> on real 248058 */
     q4_utf8_stream_t utf8_think;
     q4_utf8_stream_t utf8_content;
 } q4_think_stream_t;
@@ -989,7 +1082,8 @@ typedef enum q4_tool_evt_kind {
     Q4_TEVT_NORMAL_TEXT = 0, /* Safe normal assistant content text */
     Q4_TEVT_CALL_OPEN   = 1, /* Function resolved; text holds initial "{" (or full args if buffered) */
     Q4_TEVT_ARGS_DELTA  = 2, /* Incremental JSON fragment for arguments of call_index */
-    Q4_TEVT_CALL_DONE   = 3  /* Call call_index finished (recorded in detector calls[]) */
+    Q4_TEVT_CALL_DONE   = 3, /* Call call_index finished (recorded in detector calls[]) */
+    Q4_TEVT_CALL_CLOSE  = 4  /* Aborted/re-opened streaming call closed cleanly (valid SSE JSON, not recorded) */
 } q4_tool_evt_kind_t;
 
 typedef struct q4_tool_evt {
@@ -1013,6 +1107,7 @@ typedef struct q4_tool_detector_cfg {
     q4_tool_evt_cb_t     on_evt;
     void                *on_evt_user;
     uint32_t             max_duplicate_calls; /* #1630 EG-A8: 0 -> default 2 (stop on repeat identical name+args); UINT32_MAX = off */
+    uint32_t             max_cross_turn_duplicates; /* BUG-7 (Qwen4#34): 0 -> default 2 when prior turns seeded; UINT32_MAX = off */
 } q4_tool_detector_cfg_t;
 
 typedef struct q4_tool_detector q4_tool_detector_t;
@@ -1022,6 +1117,14 @@ q4_tool_detector_t  *q4_tool_detector_create(const q4_tool_detector_cfg_t *cfg);
 void                 q4_tool_detector_destroy(q4_tool_detector_t *det);
 void                 q4_tool_detector_seed_prefill(q4_tool_detector_t *det,
                                                    const char *forced_tool_name);
+int                  q4_tool_detector_seed_prior_call(q4_tool_detector_t *det,
+                                                      const char *name,
+                                                      const char *arguments_json);
+int                  q4_tool_detector_seed_history(q4_tool_detector_t *det,
+                                                   const q4_chat_msg_ex_t *msgs,
+                                                   size_t n_msgs,
+                                                   size_t max_prior_turns);
+size_t               q4_tool_detector_prior_sig_count(const q4_tool_detector_t *det);
 bool                 q4_tool_detector_push_token(q4_tool_detector_t *det,
                                                  int32_t token_id,
                                                  int stream_kind,
@@ -1101,6 +1204,8 @@ size_t          q4_utf8_stream_flush(q4_utf8_stream_t *st,
 void            q4_think_stream_init(q4_think_stream_t *st,
                                      const q4_tokenizer_t *tok,
                                      q4_think_effort_t effort);
+void            q4_think_stream_set_auto_close_on_tool(q4_think_stream_t *st,
+                                                       bool enable);
 int             q4_think_stream_push(q4_think_stream_t *st,
                                      const q4_tokenizer_t *tok,
                                      int32_t token_id,
@@ -1262,6 +1367,8 @@ uint32_t         q4_engram_embd_vocab(const q4_engram_ctx_t *ctx);
 
 void             q4_engram_get_stats(const q4_engram_ctx_t *ctx, q4_engram_stats_t *out);
 void             q4_engram_reset_turn_stats(q4_engram_ctx_t *ctx);
+void             q4_engram_get_demand_gate_stats(const q4_engram_ctx_t *ctx,
+                                                 q4_demand_gate_stats_t *out);
 /* #281/#456: max(4096, pagesize) mid-file O_DIRECT vs buffered memcmp self-test */
 bool             q4_odirect_verify_fd(const char *path, int od_fd);
 int              q4_engram_verify_odirect_file(const char *path);
@@ -1395,7 +1502,72 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
                                     _Atomic uint32_t *shared_ready_words);
 
 void     q4_ecache_destroy(q4_expert_cache_t *ec);
-/* #1541 V2.2-2: Elastic ~10 ms Tier-2 warm host-RAM shrink/reclaim via madvise(MADV_DONTNEED) */
+/* #1541 V2.2-2 + P0-1: Elastic Tier-2 shrink/reclaim (anonymous MADV_DONTNEED + chunk-paged DMA-BUF!) */
+typedef struct q4_ecache_chunk_ops {
+    void *user;
+    /* Called AFTER slots are detached, sh_lookup/sh_slots cleared, and DSP quiescent.
+     * Executes strict order: unregister_slab -> HAP_MEM_UNMAP -> fastrpc_munmap -> rpcmem_free.
+     * Return 0 on full reclaim; non-zero if unmap failed (caller quarantines chunk & skips free). */
+    int (*unmap_and_free_chunk)(void *user,
+                                uint32_t chunk_idx,
+                                const q4_rpc_chunk_desc_t *chunk,
+                                bool is_ext40,
+                                int32_t *out_unmap_rc);
+    /* Retry reclaiming a previously quarantined (fd, dsp_va, len) mapping. Return 0 iff reclaimed. */
+    int (*reclaim_quarantined)(void *user,
+                               int32_t fd,
+                               uint64_t dsp_va,
+                               uint64_t len,
+                               uint8_t is_ext40);
+    /* Allocate + map replacement chunk of size_bytes on regrow (NO probe-to-OOM!). */
+    int (*alloc_and_map_chunk)(void *user,
+                               uint32_t chunk_idx,
+                               size_t size_bytes,
+                               uint32_t region_id,
+                               bool want_ext40,
+                               q4_rpc_chunk_desc_t *out_chunk);
+} q4_ecache_chunk_ops_t;
+
+typedef struct q4_ecache_elastic_dmabuf_result {
+    uint64_t dmabuf_bytes_reclaimed;
+    uint64_t madvise_bytes_reclaimed;
+    uint64_t dmabuf_bytes_regrown;
+    uint32_t slots_evicted;
+    uint32_t slots_detached;
+    uint32_t slots_regrown;
+    uint32_t chunks_shrunk;
+    uint32_t chunks_quarantined;
+    uint32_t chunks_quarantine_recovered;
+    uint32_t chunks_skipped_busy;
+    uint32_t chunks_regrown;
+    uint32_t chunks_active;
+    uint32_t chunks_total;
+    uint32_t base_chunks_kept;
+} q4_ecache_elastic_dmabuf_result_t;
+
+void     q4_ecache_set_chunk_ops(q4_expert_cache_t *ec, const q4_ecache_chunk_ops_t *ops);
+void     q4_ecache_set_base_chunks(q4_expert_cache_t *ec, uint32_t base_chunks);
+void     q4_ecache_detach_gpu(q4_expert_cache_t *ec);
+uint64_t q4_ecache_elastic_shrink_dmabuf(q4_expert_cache_t *ec,
+                                         uint64_t target_reclaim_bytes,
+                                         uint32_t min_base_chunks,
+                                         q4_ecache_elastic_dmabuf_result_t *out);
+uint64_t q4_ecache_elastic_regrow_dmabuf(q4_expert_cache_t *ec,
+                                         uint32_t max_chunks_to_regrow,
+                                         q4_ecache_elastic_dmabuf_result_t *out);
+uint32_t q4_ecache_smmu_quarantine_count(const q4_expert_cache_t *ec);
+uint32_t q4_ecache_active_t2_chunks(const q4_expert_cache_t *ec);
+void     q4_ecache_set_t2_chunk_backing_size(q4_expert_cache_t *ec,
+                                             uint32_t chunk_idx,
+                                             size_t backing_size_bytes);
+void     q4_ecache_quarantine_t2_chunk(q4_expert_cache_t *ec,
+                                       uint32_t chunk_idx,
+                                       int32_t fd,
+                                       uint64_t dsp_va,
+                                       size_t len,
+                                       int32_t unmap_rc,
+                                       bool is_ext40);
+bool     q4_ecache_is_elastic_shrunk(const q4_expert_cache_t *ec);
 uint64_t q4_ecache_elastic_shrink(q4_expert_cache_t *ec, uint32_t *out_slots_evicted);
 void     q4_ecache_elastic_reclaim(q4_expert_cache_t *ec);
 
@@ -2095,6 +2267,7 @@ typedef struct q4_kv_stats {
     uint64_t disk_read_bytes;
     uint64_t disk_write_bytes;
     bool     o_direct_active;
+    bool     unlinked_on_open;   /* P0-2: spill file unlinked immediately on open (0 B crash orphans) */
 } q4_kv_stats_t;
 
 /* Wave-9 Pillar 1: host context for Q4_MB_FLAG_KV_EVICT / Q4_MB_FLAG_KV_FETCH mailbox service */
@@ -2130,6 +2303,9 @@ q4_kv_cache_t *q4_kv_create(uint32_t n_layers, uint32_t max_ctx,
                             uint32_t resident_toks, uint32_t kv_format,
                             const char *spill_path);
 void           q4_kv_destroy(q4_kv_cache_t *kv);
+/* P0-2: Unlink backing spill file immediately on open so SIGKILL/lmkd leaves 0 B disk orphans */
+void           q4_kv_set_unlink_on_open(q4_kv_cache_t *kv, bool enable);
+bool           q4_kv_is_unlinked_on_open(const q4_kv_cache_t *kv);
 /* #1541 V2.2-2: Elastic KV-spill RAM arena shrink/reclaim via madvise(MADV_DONTNEED) */
 uint64_t       q4_kv_elastic_shrink(q4_kv_cache_t *kv);
 void           q4_kv_elastic_reclaim(q4_kv_cache_t *kv);
@@ -2847,6 +3023,11 @@ typedef struct q4_engine_config {
     const char            *dfly2_path;
     uint32_t               dfly2_shortlist_m;
     bool                   dfly2_shortlist_m_explicit;
+    /* P0-1 / P0-2: Explicit overrides for low-RAM fixed-floor sizing & HyperOS churn guard */
+    bool                   engram_cache_mb_explicit;
+    bool                   kv_resident_toks_explicit;
+    bool                   elastic_no_regrow_churn;
+    bool                   elastic_no_regrow_churn_explicit;
     bool        verbose;
 } q4_engine_config_t;
 
@@ -3284,18 +3465,26 @@ typedef struct q4_trim_result {
     double   elapsed_ms;
 } q4_trim_result_t;
 
-/* #1541 V2.2-2: ~10 ms Elastic RAM Arena Shrink & Reclaim (madvise MADV_DONTNEED) */
+/* #1541 V2.2-2 + P0-1: ~10 ms Elastic RAM Arena Shrink & Reclaim (MADV_DONTNEED + DMA-BUF chunk paging) */
 typedef struct q4_elastic_result {
     bool     shrunk;                 /* true after shrink, false after reclaim */
-    uint64_t bytes_reclaimed;        /* Total bytes advised/freed */
+    uint64_t bytes_reclaimed;        /* Total bytes advised/unmapped/freed */
     uint64_t t2_madvise_bytes;       /* Tier-2 anonymous warm slabs MADV_DONTNEED */
+    uint64_t t2_dmabuf_reclaimed_bytes; /* P0-1: Tier-2 DMA-BUF chunks HAP_MEM_UNMAP + rpcmem_free */
+    uint64_t two_pass_dmabuf_freed;  /* P0-2: Idle ephemeral TWO_PASS DMA-BUF arena freed */
     uint64_t kv_spill_madvise_bytes; /* KV-spill RAM slots & scratch MADV_DONTNEED */
     uint64_t prefix_ram_freed;       /* Prefix cache RAM slots evicted */
     uint64_t kv_streamer_freed;      /* 128K QSA streamer staging freed */
     uint64_t engram_cache_freed;     /* Engram CLOCK cache dropped */
     uint64_t visual_cache_freed;     /* Visual embedding cache cleared (HTTP route) */
     uint32_t t2_slots_evicted;       /* Tier-2 warm slots invalidated */
+    uint32_t t2_chunks_shrunk;       /* P0-1: DMA-BUF T2 growth chunks unmapped & freed */
+    uint32_t t2_chunks_quarantined;  /* P0-1: Failed-unmap chunks held in SMMU quarantine */
+    uint32_t t2_chunks_regrown;      /* P0-1: DMA-BUF T2 growth chunks restored on reclaim */
+    uint32_t t2_chunks_active;       /* P0-1: Remaining active DMA-BUF T2 chunks */
     uint32_t prefix_slots_evicted;
+    bool     regrow_blocked_churn_guard; /* P0-1: true if HyperOS/cooldown guard held floor */
+    int      pressure_level;         /* P0-1: q4_mem_pressure_level_t observed */
     double   elapsed_ms;
 } q4_elastic_result_t;
 
@@ -3304,7 +3493,15 @@ struct q4_kv_streamer;
 
 uint64_t                 q4_engine_trim_memory(q4_engine_t *eng, int level, q4_trim_result_t *out);
 int                      q4_engine_elastic_shrink(q4_engine_t *eng, q4_elastic_result_t *out);
+int                      q4_engine_elastic_shrink_ex(q4_engine_t *eng,
+                                                     uint64_t target_reclaim_bytes,
+                                                     uint32_t min_base_chunks,
+                                                     q4_elastic_result_t *out);
 int                      q4_engine_elastic_reclaim(q4_engine_t *eng, q4_elastic_result_t *out);
+int                      q4_engine_elastic_reclaim_ex(q4_engine_t *eng,
+                                                      bool force_override_churn_guard,
+                                                      q4_elastic_result_t *out);
+int                      q4_engine_check_memory_pressure(q4_engine_t *eng, q4_elastic_result_t *out);
 bool                     q4_engine_is_elastic_shrunk(const q4_engine_t *eng);
 int                      q4_engine_kv_stream_hint_layer(q4_engine_t *eng,
                                                         uint32_t trunk_layer,
@@ -4060,6 +4257,17 @@ int          q4_tree_extract_winning_path_ex(const q4_spec_tree_t *tree,
                                              q4_tree_is_stop_fn is_stop_fn,
                                              void *is_stop_user,
                                              q4_tree_win_path_t *out);
+int          q4_tree_extract_winning_path_ex2(const q4_spec_tree_t *tree,
+                                              const int32_t *target_argmax,
+                                              uint32_t max_draft_accept,
+                                              bool in_think,
+                                              bool think_eos_ban,
+                                              int32_t think_close_id,
+                                              const int32_t *think_ban_ids,
+                                              size_t n_think_ban,
+                                              q4_tree_is_stop_fn is_stop_fn,
+                                              void *is_stop_user,
+                                              q4_tree_win_path_t *out);
 int          q4_tree_extract_winning_path_logits(const q4_spec_tree_t *tree,
                                                  const float *target_logits,
                                                  uint32_t vocab,
@@ -4652,7 +4860,11 @@ typedef struct q4_gen_params {
     uint32_t             think_soft_landing_window; /* default 32: smooth </think> landing window */
     /* #1701 D4b (DMTP): MTP T1 confidence gate for dual-anchor DFlash2 (default 0.65f) */
     float                dmtp_conf_min;
+    /* BUG-7 (Qwen4#34): opt-in post-think / non-thinking runaway loop guard (0=off, recommended=8) */
+    uint32_t             post_think_loop_guard;
 } q4_gen_params_t;
+
+#define Q4_POST_THINK_LOOP_GUARD_RECOMMENDED 8u
 
 #define Q4_DMTP_DEFAULT_CONF_MIN 0.65f
 bool q4_dmtp_should_dual_anchor(float mtp_p1,
@@ -4875,8 +5087,10 @@ void      q4_spec_auto_choose_cost(const q4_hw_info_t *hw,
                                    uint32_t *out_draft_n);
 /* #255: adaptive SAM cap (explicit >0 honored; else def 6 chained when hit<92%, 4 if <75%) */
 uint32_t  q4_sam_adaptive_cap(uint32_t explicit_max_k, bool chained, double cache_hit_pct);
-/* #281: true iff trailing gen_toks[0..n_gen-1] ends with >= min_repeats consecutive copies of a 4..32-tok span */
+/* #281 + BUG-7: true iff trailing gen_toks[0..n_gen-1] ends with >= min_repeats consecutive copies of a 4..64-tok span */
 bool      q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_t min_repeats);
+/* BUG-7 (Qwen4#34): post-think / non-thinking runaway loop detector (4..64 periodic cycles + 32-gram stagnation) */
+bool      q4_post_think_loop_triggered(const int32_t *post_toks, size_t n_post, uint32_t min_repeats);
 
 /* #245: auto-select dma40 on TRELLIS32 FNT-i8 packs unless --tier2-mode explicit */
 q4_tier2_mode_t q4_select_default_tier2_mode(bool explicit_mode, q4_tier2_mode_t requested,
@@ -5218,6 +5432,11 @@ void     q4_engine_frspec_reset_turn(q4_engine_t *eng);
 uint32_t q4_engine_frspec_observe(q4_engine_t *eng, const int32_t *toks,
                                   uint32_t n_toks, bool is_prefill);
 void     q4_engine_frspec_get_stats(const q4_engine_t *eng, q4_frspec_stats_t *out);
+/* Harmony V7 8 GB UFS Streaming & Arabic-Pinned 64K FR-Spec Hot lm_head helpers */
+uint32_t q4_engine_ram_budget_mb(const q4_engine_t *eng);
+bool     q4_engine_is_ufs_spill_mode(const q4_engine_t *eng);
+int      q4_engine_frspec_audit_arabic(const q4_engine_t *eng,
+                                       q4_8gb_arabic_vocab_audit_t *out);
 
 /* ============================================================================
  * 6f. v2.1 Wave-4E (#1452): Host <-> DSP Multi-Slot Q4State Arenas,
