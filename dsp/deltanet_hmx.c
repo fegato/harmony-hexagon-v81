@@ -420,6 +420,7 @@ typedef struct {
     uint8_t                *tw_scratch_pool;/* [tw_scratch_slots, tw_scratch_stride] 128B-aligned */
     uint32_t                tw_scratch_stride;
     uint32_t                tw_scratch_slots;
+    int32_t                 tw_err;
 } dn_rec_job_t;
 
 static void dn_head_step_f32(float *S, const float *q, const float *k, const float *v,
@@ -1479,7 +1480,7 @@ static void dn_head_wy_pair_chunk_f32(float *S0, float *S1, const float *h_norm,
 }
 
 static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
-    const dn_rec_job_t *j = (const dn_rec_job_t *)arg;
+    dn_rec_job_t *j = (dn_rec_job_t *)arg;
     const q4_state_desc_t *st = j->ctx->state;
     const int in_place = (!j->nomut && !j->s_override && st->gdn_state_dtype == 0u);
 
@@ -1573,16 +1574,23 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
                 S0 = (const float *)(uintptr_t)st->gdn_s_vaddr
                      + ((size_t)j->gslot * Q4_GDN_HEADS_V + vh) * (128u * 128u);
             } else {
-                if (!s_dec) return;
+                if (!s_dec) {
+                    __atomic_store_n(&j->tw_err, Q4_ERR_INTERNAL, __ATOMIC_RELEASE);
+                    return;
+                }
                 dn_load_head_s(st, j->gslot, vh, s_dec);
                 S0 = s_dec;
             }
-            (void)dn_head_verify_treewy_checked_f32(
+            int tw_rc = dn_head_verify_treewy_checked_f32(
                 S0, NULL, j->tw_topo,
                 j->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
                 j->g_exp, 32u, vh, j->beta, 32u, vh,
                 j->o_out, 4096u, vh * 128u,
                 tw_sc, tw_sc ? j->tw_scratch_stride : 0u, j->use_ref, NULL);
+            if (tw_rc != Q4_OK) {
+                __atomic_store_n(&j->tw_err, tw_rc, __ATOMIC_RELEASE);
+                return;
+            }
         }
         return;
     }
@@ -1680,6 +1688,7 @@ typedef struct __attribute__((aligned(64))) {
     int                     check_overflow;
     int                     defer_wb3;
     int                     wb3_inflight;
+    int32_t                 tw_err;
     uint32_t                f16_overflow;
     uint64_t                dma_wait_cyc;
     uint32_t                go_seq   __attribute__((aligned(64)));
@@ -1768,16 +1777,21 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                 S = (float *)p->vslot_rd[cur_slot] + (size_t)hi * (128u * 128u);
             }
             if (is_tw) {
+                if (__atomic_load_n(&p->tw_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
                 q4_treewy_scratch_t *tw_sc = (p->tw_scratch_pool && wid < p->tw_scratch_slots)
                                            ? (q4_treewy_scratch_t *)(void *)(p->tw_scratch_pool
                                                  + (size_t)wid * p->tw_scratch_stride)
                                            : NULL;
-                (void)dn_head_verify_treewy_checked_f32(
+                int tw_rc = dn_head_verify_treewy_checked_f32(
                     S, NULL, p->tw_topo,
                     p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
                     p->g_exp, 32u, vh, p->beta, 32u, vh,
                     p->o_out, 4096u, vh * 128u,
                     tw_sc, tw_sc ? p->tw_scratch_stride : 0u, 0, NULL);
+                if (tw_rc != Q4_OK) {
+                    __atomic_store_n(&p->tw_err, tw_rc, __ATOMIC_RELEASE);
+                    break;
+                }
             } else if (is_tree) {
                 float *fs0 = (float *)p->fork_slot[0] + (size_t)hi * (128u * 128u);
                 float *fs1 = (float *)p->fork_slot[1] + (size_t)hi * (128u * 128u);
@@ -5320,11 +5334,12 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                   uint32_t batch_k, uint32_t step_flags,
                                   const q4_treewy_topo_t *ext_topo,
                                   float *y_out, float *o_gated_out, q4_prof_t *prof) {
-    if (!ctx || !ctx->state || layer_id >= Q4_TRUNK_LAYERS || batch_k == 0u) {
+    if (!ctx || !ctx->state || layer_id >= Q4_TRUNK_LAYERS ||
+        batch_k == 0u || batch_k > ctx->max_batch_k) {
         return Q4_ERR_INVALID_ARG;
     }
     if (pre_qkv != NULL) {
-        if (!pre_aux_4160 || !o_gated_out || batch_k > ctx->max_batch_k) {
+        if (!pre_aux_4160 || !o_gated_out) {
             return Q4_ERR_INVALID_ARG;
         }
     } else if (!x_in || !y_out) {
@@ -5358,6 +5373,9 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     const int loop_ro = (ctx->loop_extra_pass != 0u &&
                          ctx->loop_core_s_override != NULL &&
                          ctx->loop_core_conv_override != NULL) ? 1 : 0;
+    if (nomut && !loop_ro && ctx->shadow.active && batch_k > ctx->shadow.max_k) {
+        return Q4_ERR_INVALID_ARG;
+    }
     const int eff_nomut = (nomut || loop_ro) ? 1 : 0;
     const float eps   = ctx->rm_hdr ? ctx->rm_hdr->rms_norm_eps : 1e-6f;
     const int a_neg   = (!ctx->rm_hdr || (ctx->rm_hdr->flags & Q4_MODEL_FLAG_SSM_A_NEGATED)) ? 1 : 0;
@@ -5659,7 +5677,8 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         const uint32_t cpw = (((8192u + cnw - 1u) / cnw) + 127u) & ~127u;
         const int can_l2 = ((cpw & 127u) == 0u) ? 1 : 0;
         const int want_fuse_shadow = (nomut && !loop_ro && ctx->shadow.gdn_qkv &&
-                                      ctx->shadow.gdn_kv_norm && can_l2) ? 1 : 0;
+                                      ctx->shadow.gdn_kv_norm && ctx->shadow.gdn_gb &&
+                                      batch_k <= ctx->shadow.max_k && can_l2) ? 1 : 0;
         float *sh_qkv_base = want_fuse_shadow
                            ? (ctx->shadow.gdn_qkv + (size_t)gslot * ctx->shadow.max_k * 8192u) : NULL;
         float *sh_kv_base  = want_fuse_shadow
@@ -5804,7 +5823,9 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     }
 
     /* Save minimal shadow inputs if non-mutating verify (never during Q4LP extra pass!). */
-    if (nomut && !loop_ro && ctx->shadow.gdn_qkv) {
+    if (nomut && !loop_ro && ctx->shadow.gdn_qkv &&
+        ctx->shadow.gdn_kv_norm && ctx->shadow.gdn_gb &&
+        batch_k <= ctx->shadow.max_k) {
         size_t gb_off  = (size_t)gslot * ctx->shadow.max_k * 64u;
         if (!shadow_fused) {
             size_t qkv_off = (size_t)gslot * ctx->shadow.max_k * 8192u;
@@ -5970,6 +5991,14 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 wb3_inflight = 1;
                 dma_wb3      = dma;
             }
+            if (wp.tw_err != Q4_OK) {
+                if (wb3_inflight && dma_wb3) {
+                    (void)q4_dma_wait_all(dma_wb3);
+                    wb3_inflight = 0;
+                }
+                if (gb_owned) free(gb_alloc);
+                return wp.tw_err;
+            }
             if (!eff_nomut) {
                 ctx->gdn_s_dma_written |= gbit;
                 if (ctx->state->gdn_state_dtype == 0u) {
@@ -6108,6 +6137,10 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         rjob.tw_scratch_slots  = tw_slots;
         q4_pool_dispatch(ctx->sess, dn_rec_worker, &rjob);
         free(s_tmp_pool);
+        if (rjob.tw_err != Q4_OK) {
+            if (gb_owned) free(gb_alloc);
+            return rjob.tw_err;
+        }
         if (!eff_nomut && ctx->state->gdn_state_dtype <= 1u) {
             ctx->gdn_s_l2_dirty |= gbit;
         }
@@ -6254,7 +6287,9 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 int q4_deltanet_layer_verify_treewy(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                     const float *x_in, const q4_treewy_topo_t *topo,
                                     uint32_t step_flags, float *y_out, q4_prof_t *prof) {
-    if (!topo || topo->k < 2u || topo->k > Q4_TREEWY_MAX_K) {
+    if (!ctx || !ctx->state || !x_in || !y_out || !topo ||
+        topo->k < 2u || topo->k > Q4_TREEWY_MAX_K ||
+        (uint32_t)topo->k > ctx->max_batch_k) {
         return Q4_ERR_INVALID_ARG;
     }
     return q4_deltanet_layer_impl(ctx, layer_id, x_in, NULL, NULL,

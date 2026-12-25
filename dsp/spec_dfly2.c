@@ -234,9 +234,36 @@ static inline int dy_layer_to_tap(const q4_engine_ctx_t *ctx, uint32_t layer_id)
     return -1;
 }
 
+/* V8 K<=16 extension for DFly2 pending verification selections (ABI-compatible with
+ * q4_dfly2_sel_cache_t at offset 0; guarded by ctx->dfly2.rsv_pad == Q4_DFLY2_SEL_EXT_TAG). */
+#define Q4_DFLY2_SEL_MAX_K     16u
+#define Q4_DFLY2_SEL_HI_SLOTS  (Q4_DFLY2_SEL_MAX_K - Q4_DFLY2_BLOCK_SIZE) /* 8u */
+#define Q4_DFLY2_SEL_EXT_TAG   0x56u
+
+typedef struct {
+    q4_dfly2_sel_cache_t base; /* MUST remain at offset 0! */
+    uint32_t pending_hi_ids[Q4_DFLY2_QSA_TAPS][Q4_DFLY2_SEL_HI_SLOTS][Q4_DFLY2_MAX_SEL_TOKS];
+    uint32_t pending_hi_n[Q4_DFLY2_QSA_TAPS][Q4_DFLY2_SEL_HI_SLOTS];
+    uint8_t  pending_hi_valid[Q4_DFLY2_QSA_TAPS][Q4_DFLY2_SEL_HI_SLOTS];
+    float    pending_hi_r_trunk[Q4_DFLY2_SEL_HI_SLOTS][4u * Q4_HIDDEN_SIZE];
+    float    pending_hi_post_h[Q4_DFLY2_SEL_HI_SLOTS][Q4_HIDDEN_SIZE];
+} dy_sel_cache_ext_t;
+
+static inline dy_sel_cache_ext_t *dy_get_sel_ext(q4_engine_ctx_t *ctx) {
+    if (!ctx || !ctx->dfly2.sel_cache || ctx->dfly2.rsv_pad != Q4_DFLY2_SEL_EXT_TAG) {
+        return NULL;
+    }
+    return (dy_sel_cache_ext_t *)(void *)ctx->dfly2.sel_cache;
+}
+
 void q4_dfly2_reset_state(q4_engine_ctx_t *ctx) {
     if (!ctx || !ctx->dfly2.sel_cache) return;
-    memset(ctx->dfly2.sel_cache, 0, sizeof(*ctx->dfly2.sel_cache));
+    dy_sel_cache_ext_t *ext = dy_get_sel_ext(ctx);
+    if (ext) {
+        memset(ext, 0, sizeof(*ext));
+    } else {
+        memset(ctx->dfly2.sel_cache, 0, sizeof(*ctx->dfly2.sel_cache));
+    }
     ctx->dfly2.last_used_w2  = 0u;
     ctx->dfly2.last_has_conf = 0u;
     memset(ctx->dfly2.last_conf_probs, 0, sizeof(ctx->dfly2.last_conf_probs));
@@ -249,6 +276,7 @@ void q4_dfly2_record_qsa_sel(q4_engine_ctx_t *ctx, uint32_t layer_id,
     int tap = dy_layer_to_tap(ctx, layer_id);
     if (tap < 0 || tap >= (int)Q4_DFLY2_QSA_TAPS) return;
     q4_dfly2_sel_cache_t *sc = ctx->dfly2.sel_cache;
+    dy_sel_cache_ext_t *ext  = dy_get_sel_ext(ctx);
     if (n_sel > Q4_DFLY2_MAX_SEL_TOKS) n_sel = Q4_DFLY2_MAX_SEL_TOKS;
 
     if (!is_nomut) {
@@ -263,14 +291,25 @@ void q4_dfly2_record_qsa_sel(q4_engine_ctx_t *ctx, uint32_t layer_id,
         return;
     }
 
-    if (tok_idx >= Q4_DFLY2_BLOCK_SIZE) return;
-    if (sel_ids && n_sel > 0u) {
-        memcpy(sc->pending_ids[tap][tok_idx], sel_ids, (size_t)n_sel * sizeof(uint32_t));
-        sc->pending_n[tap][tok_idx]     = n_sel;
-        sc->pending_valid[tap][tok_idx] = 1u;
-    } else {
-        sc->pending_n[tap][tok_idx]     = 0u;
-        sc->pending_valid[tap][tok_idx] = 0u;
+    if (tok_idx < Q4_DFLY2_BLOCK_SIZE) {
+        if (sel_ids && n_sel > 0u) {
+            memcpy(sc->pending_ids[tap][tok_idx], sel_ids, (size_t)n_sel * sizeof(uint32_t));
+            sc->pending_n[tap][tok_idx]     = n_sel;
+            sc->pending_valid[tap][tok_idx] = 1u;
+        } else {
+            sc->pending_n[tap][tok_idx]     = 0u;
+            sc->pending_valid[tap][tok_idx] = 0u;
+        }
+    } else if (ext && tok_idx < Q4_DFLY2_SEL_MAX_K) {
+        const uint32_t hi = tok_idx - Q4_DFLY2_BLOCK_SIZE;
+        if (sel_ids && n_sel > 0u) {
+            memcpy(ext->pending_hi_ids[tap][hi], sel_ids, (size_t)n_sel * sizeof(uint32_t));
+            ext->pending_hi_n[tap][hi]     = n_sel;
+            ext->pending_hi_valid[tap][hi] = 1u;
+        } else {
+            ext->pending_hi_n[tap][hi]     = 0u;
+            ext->pending_hi_valid[tap][hi] = 0u;
+        }
     }
 }
 
@@ -278,6 +317,7 @@ void q4_dfly2_record_r_trunk(q4_engine_ctx_t *ctx, const float *r_4x2048,
                              const float *post_h_2048, uint32_t batch_k, int is_nomut) {
     if (!ctx || !ctx->dfly2.loaded || !ctx->dfly2.sel_cache || batch_k == 0u) return;
     q4_dfly2_sel_cache_t *sc = ctx->dfly2.sel_cache;
+    dy_sel_cache_ext_t *ext  = dy_get_sel_ext(ctx);
     const uint32_t H = ctx->dfly2.hdr.hidden_size;
     const uint32_t h_copy = (H <= Q4_HIDDEN_SIZE) ? H : Q4_HIDDEN_SIZE;
     const uint32_t r_copy = 4u * h_copy;
@@ -299,15 +339,22 @@ void q4_dfly2_record_r_trunk(q4_engine_ctx_t *ctx, const float *r_4x2048,
         return;
     }
 
-    const uint32_t cap = (batch_k < Q4_DFLY2_BLOCK_SIZE) ? batch_k : Q4_DFLY2_BLOCK_SIZE;
+    const uint32_t max_slots = ext ? Q4_DFLY2_SEL_MAX_K : Q4_DFLY2_BLOCK_SIZE;
+    const uint32_t cap = (batch_k < max_slots) ? batch_k : max_slots;
     for (uint32_t t = 0u; t < cap; t++) {
+        float *dst_r = (t < Q4_DFLY2_BLOCK_SIZE)
+                     ? sc->pending_r_trunk[t]
+                     : ext->pending_hi_r_trunk[t - Q4_DFLY2_BLOCK_SIZE];
+        float *dst_h = (t < Q4_DFLY2_BLOCK_SIZE)
+                     ? sc->pending_post_h[t]
+                     : ext->pending_hi_post_h[t - Q4_DFLY2_BLOCK_SIZE];
         if (r_4x2048) {
-            memcpy(sc->pending_r_trunk[t],
+            memcpy(dst_r,
                    r_4x2048 + (size_t)t * 4u * Q4_HIDDEN_SIZE,
                    (size_t)r_copy * sizeof(float));
         }
         if (post_h_2048) {
-            memcpy(sc->pending_post_h[t],
+            memcpy(dst_h,
                    post_h_2048 + (size_t)t * Q4_HIDDEN_SIZE,
                    (size_t)h_copy * sizeof(float));
         }
@@ -318,14 +365,23 @@ void q4_dfly2_record_r_trunk(q4_engine_ctx_t *ctx, const float *r_4x2048,
 void q4_dfly2_commit_sel(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *win_path) {
     if (!ctx || !ctx->dfly2.loaded || !ctx->dfly2.sel_cache) return;
     q4_dfly2_sel_cache_t *sc = ctx->dfly2.sel_cache;
+    dy_sel_cache_ext_t *ext  = dy_get_sel_ext(ctx);
+    const uint32_t max_slots = ext ? Q4_DFLY2_SEL_MAX_K : Q4_DFLY2_BLOCK_SIZE;
     if (n_keep > 0u) {
         const uint32_t last_idx = win_path ? (uint32_t)win_path[n_keep - 1u] : (n_keep - 1u);
-        if (last_idx < Q4_DFLY2_BLOCK_SIZE) {
+        if (last_idx < max_slots) {
             for (uint32_t tap = 0u; tap < Q4_DFLY2_QSA_TAPS; tap++) {
-                if (sc->pending_valid[tap][last_idx]) {
-                    const uint32_t n = sc->pending_n[tap][last_idx];
-                    memcpy(sc->committed_ids[tap], sc->pending_ids[tap][last_idx],
-                           (size_t)n * sizeof(uint32_t));
+                const uint8_t valid = (last_idx < Q4_DFLY2_BLOCK_SIZE)
+                                    ? sc->pending_valid[tap][last_idx]
+                                    : ext->pending_hi_valid[tap][last_idx - Q4_DFLY2_BLOCK_SIZE];
+                if (valid) {
+                    const uint32_t n = (last_idx < Q4_DFLY2_BLOCK_SIZE)
+                                     ? sc->pending_n[tap][last_idx]
+                                     : ext->pending_hi_n[tap][last_idx - Q4_DFLY2_BLOCK_SIZE];
+                    const uint32_t *src_ids = (last_idx < Q4_DFLY2_BLOCK_SIZE)
+                                            ? sc->pending_ids[tap][last_idx]
+                                            : ext->pending_hi_ids[tap][last_idx - Q4_DFLY2_BLOCK_SIZE];
+                    memcpy(sc->committed_ids[tap], src_ids, (size_t)n * sizeof(uint32_t));
                     sc->committed_n[tap]     = n;
                     sc->committed_valid[tap] = 1u;
                 } else if (ctx->state && ctx->state->seq_len <= Q4_DFLY2_MAX_SEL_TOKS) {
@@ -334,10 +390,14 @@ void q4_dfly2_commit_sel(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *w
                 }
             }
             if (last_idx < sc->pending_k) {
-                memcpy(sc->committed_r_trunk, sc->pending_r_trunk[last_idx],
-                       sizeof(sc->committed_r_trunk));
-                memcpy(sc->committed_post_h, sc->pending_post_h[last_idx],
-                       sizeof(sc->committed_post_h));
+                const float *src_r = (last_idx < Q4_DFLY2_BLOCK_SIZE)
+                                   ? sc->pending_r_trunk[last_idx]
+                                   : ext->pending_hi_r_trunk[last_idx - Q4_DFLY2_BLOCK_SIZE];
+                const float *src_h = (last_idx < Q4_DFLY2_BLOCK_SIZE)
+                                   ? sc->pending_post_h[last_idx]
+                                   : ext->pending_hi_post_h[last_idx - Q4_DFLY2_BLOCK_SIZE];
+                memcpy(sc->committed_r_trunk, src_r, sizeof(sc->committed_r_trunk));
+                memcpy(sc->committed_post_h, src_h, sizeof(sc->committed_post_h));
                 sc->has_committed_r_trunk = 1u;
                 sc->has_committed_post_h  = 1u;
             }
@@ -345,6 +405,10 @@ void q4_dfly2_commit_sel(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *w
     }
     memset(sc->pending_valid, 0, sizeof(sc->pending_valid));
     memset(sc->pending_n, 0, sizeof(sc->pending_n));
+    if (ext) {
+        memset(ext->pending_hi_valid, 0, sizeof(ext->pending_hi_valid));
+        memset(ext->pending_hi_n, 0, sizeof(ext->pending_hi_n));
+    }
     sc->pending_k = 0u;
 }
 
@@ -957,7 +1021,9 @@ int q4_dfly2_load(q4_engine_ctx_t *ctx, const void *q4dy_base,
         q4_dfly2_unload(ctx);
         return Q4_ERR_INVALID_ARG;
     }
-    rt->sel_cache = (q4_dfly2_sel_cache_t *)dy_alloc128(sizeof(q4_dfly2_sel_cache_t));
+    dy_sel_cache_ext_t *sel_ext = (dy_sel_cache_ext_t *)dy_alloc128(sizeof(dy_sel_cache_ext_t));
+    rt->sel_cache = sel_ext ? &sel_ext->base : NULL;
+    rt->rsv_pad   = sel_ext ? Q4_DFLY2_SEL_EXT_TAG : 0u;
     rt->arena = (float *)dy_alloc128(arena_bytes);
     rt->mask_emb_f32 = (float *)dy_alloc128((size_t)hdr->hidden_size * sizeof(float));
     if (!rt->sel_cache || !rt->arena || !rt->mask_emb_f32) {
@@ -2712,7 +2778,16 @@ static __attribute__((noinline)) int dy_draft_mfd_tree_impl(
         branch_confs[r]  = (r == 0u && root_topm.count > 0u) ? root_topm.prob[0] : b0_probs[r];
     }
 
-    /* Sibling futures m = 1..active_m-1: seed from distinct top-M root token r_m */
+    /* Sibling futures m = 1..active_m-1: seed from distinct top-M root token r_m.
+     * When active_grammar_mask_pos0_only is set, active_grammar_mask constrains ONLY
+     * anchor_pos+1 (already applied on Pass 0 to produce root_topm); clear it during
+     * sibling continuations so anchor_pos+2 is never falsely constrained by pos+1's mask! */
+    const uint64_t *saved_gmask = ctx->active_grammar_mask;
+    const uint8_t   saved_gpos0 = ctx->active_grammar_mask_pos0_only;
+    if (saved_gpos0 != 0u) {
+        ctx->active_grammar_mask           = NULL;
+        ctx->active_grammar_mask_pos0_only = 0u;
+    }
     for (uint32_t m = 1u; m < active_m; ++m) {
         const size_t base = (size_t)m * Q4_SPEC_WAVE_MAX_DRAFT;
         const uint32_t seed_tok = root_topm.tok[m];
@@ -2738,6 +2813,8 @@ static __attribute__((noinline)) int dy_draft_mfd_tree_impl(
             }
         }
     }
+    ctx->active_grammar_mask           = saved_gmask;
+    ctx->active_grammar_mask_pos0_only = saved_gpos0;
 
     q4_wave_dspark_cfg_t dcfg;
     if (dspark_cfg_opt) {
@@ -2828,6 +2905,11 @@ int q4_dfly2_draft_cmd(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl)
         const q4_wave_l0_lut_t *l0_lut = NULL;
         const uint64_t *l0_bm = NULL;
         if (cmd->arg[6] != 0ULL) {
+            if ((cmd->arg[6] & 7ULL) != 0ULL) {
+                ctx->active_grammar_mask           = prev_gmask;
+                ctx->active_grammar_mask_pos0_only = prev_gpos0;
+                return Q4_ERR_INVALID_ARG;
+            }
             l0_lut = (const q4_wave_l0_lut_t *)(uintptr_t)cmd->arg[6];
             l0_bm  = (const uint64_t *)((const uint8_t *)l0_lut + sizeof(q4_wave_l0_lut_t));
         }

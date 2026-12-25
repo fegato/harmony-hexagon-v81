@@ -265,6 +265,21 @@ int q4_deltanet_treewy_verify_heads_f32(const float *S_heads,
                                         int use_ref,
                                         q4_deltanet_treewy_diag_t *out_diag);
 
+/* Forward declarations for engine-level full-layer TreeWY entrypoint (defined in dsp/deltanet_hmx.c). */
+struct q4_engine_ctx_s;
+struct q4_prof_s;
+
+/* Full-layer GDN non-mutating K=2..16 TreeWY verification entrypoint (supports linear chains
+ * and arbitrary rooted trees such as 1+3x5 MFD). Fails closed on invalid topo/batch_k/shadow
+ * bounds and falls back to exact sequential deltanet_hmx per head on NaN/Inf or bad scratch. */
+int q4_deltanet_layer_verify_treewy(struct q4_engine_ctx_s *ctx,
+                                    uint32_t layer_id,
+                                    const float *x_in,
+                                    const q4_treewy_topo_t *topo,
+                                    uint32_t step_flags,
+                                    float *y_out,
+                                    struct q4_prof_s *prof);
+
 #ifdef __cplusplus
 }
 #endif

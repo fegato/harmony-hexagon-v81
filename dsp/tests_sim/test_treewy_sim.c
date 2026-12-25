@@ -386,8 +386,9 @@ static void benchmark_treewy_vs_seq(void) {
 }
 
 #ifdef Q4_TEST_TREEWY_LIVE_DELTANET
-#ifdef __hexagon__
 #include "q4_dsp_internal.h"
+#include <stdlib.h>
+#ifdef __hexagon__
 #include "q4_vtcm_layout.h"
 
 struct q4_dsp_session {
@@ -744,6 +745,123 @@ static void run_live_deltanet_suite(void) {
     TW_CHECK(efin == 1 && emax < 1.0e-4 && ecos > 0.99999,
              "undersized scratch fallback matches sequential deltanet_hmx");
     printf("  [LIVE DN FAIL-CLOSED] NaN/Inf/Domain/S0-NaN/Unaligned/Undersized ALL PASS!\n");
+
+    /* Fail-closed F: max_batch_k & shadow.max_k bounds in full-layer API */
+    {
+        q4_engine_ctx_t *ec = (q4_engine_ctx_t *)calloc(1u, sizeof(q4_engine_ctx_t));
+        q4_state_desc_t st;
+        memset(&st, 0, sizeof(st));
+        st.gdn_s_vaddr    = (uint64_t)(uintptr_t)g_live_s;
+        st.gdn_conv_vaddr = (uint64_t)(uintptr_t)g_live_h;
+        TW_CHECK(ec != NULL, "alloc synthetic q4_engine_ctx_t OK");
+        if (ec) {
+            ec->state       = &st;
+            ec->gdn_slot[0] = 0;
+
+            /* max_batch_k = 8 MUST reject K = 16 BEFORE touching buf_tmp_a/b/c/qkvz! */
+            ec->max_batch_k = 8u;
+            TW_CHECK(q4_deltanet_layer_verify_treewy(ec, 0u, g_live_h, &t_mfd, 0u, g_live_o_tw, NULL)
+                         == Q4_ERR_INVALID_ARG,
+                     "verify_treewy K=16 fails closed when max_batch_k==8");
+            TW_CHECK(q4_deltanet_layer_forward(ec, 0u, g_live_h, 16u, Q4_STEP_FLAG_VERIFY_NOMUT,
+                                               g_live_o_tw, NULL) == Q4_ERR_INVALID_ARG,
+                     "deltanet_layer_forward K=16 fails closed when max_batch_k==8");
+
+            /* Active shadow: max_batch_k = 16, shadow.active = 1, shadow.max_k = 8 MUST reject! */
+            ec->max_batch_k   = 16u;
+            ec->shadow.active = 1;
+            ec->shadow.max_k  = 8u;
+            TW_CHECK(q4_deltanet_layer_verify_treewy(ec, 0u, g_live_h, &t_mfd, 0u, g_live_o_tw, NULL)
+                         == Q4_ERR_INVALID_ARG,
+                     "verify_treewy K=16 fails closed when shadow.active==1 && shadow.max_k==8");
+            TW_CHECK(q4_deltanet_layer_forward(ec, 0u, g_live_h, 16u, Q4_STEP_FLAG_VERIFY_NOMUT,
+                                               g_live_o_tw, NULL) == Q4_ERR_INVALID_ARG,
+                     "deltanet_layer_forward K=16 fails closed when shadow.active==1 && shadow.max_k==8");
+
+#ifndef __hexagon__
+            /* Inactive 8-row shadow under ASan: max_batch_k = 16, shadow.active = 0,
+             * shadow.max_k = 8 with exact 8-row heap shadow buffers -> MUST execute K=16 TreeWY
+             * cleanly with ZERO OOB write into shadow.gdn_qkv / gdn_kv_norm / gdn_gb! */
+            float *s_full  = (float *)calloc(32u * 128u * 128u, sizeof(float));
+            float *ch_full = (float *)calloc(3u * 8192u, sizeof(float));
+            float *buf_a   = (float *)calloc(16u * 8192u, sizeof(float));
+            float *buf_b   = (float *)calloc(16u * 8192u, sizeof(float));
+            float *buf_c   = (float *)calloc(16u * 4096u, sizeof(float));
+            float *buf_q   = (float *)calloc(16u * 12288u, sizeof(float));
+            float *buf_gb  = (float *)calloc(16u * 160u, sizeof(float));
+            float *x_in16  = (float *)calloc(16u * 2048u, sizeof(float));
+            float *y_out16 = (float *)calloc(16u * 2048u, sizeof(float));
+            float *sh_qkv  = (float *)calloc(8u * 8192u, sizeof(float));
+            float *sh_kvn  = (float *)calloc(8u * 6144u, sizeof(float));
+            float *sh_gb   = (float *)calloc(8u * 64u, sizeof(float));
+            uint16_t *wqkv = (uint16_t *)calloc(8192u * 2048u, sizeof(uint16_t));
+            uint16_t *wgt  = (uint16_t *)calloc(4096u * 2048u, sizeof(uint16_t));
+            uint16_t *wba  = (uint16_t *)calloc(64u * 2048u, sizeof(uint16_t));
+            float    *wa   = (float *)calloc(32u, sizeof(float));
+            float    *wdt  = (float *)calloc(32u, sizeof(float));
+            float    *wcv  = (float *)calloc(4u * 8192u, sizeof(float));
+            float    *wnrm = (float *)calloc(128u, sizeof(float));
+            uint32_t nw_host = q4_session_n_workers(NULL);
+            if (nw_host < 1u) nw_host = 1u;
+            float *wdq_buf = (float *)calloc((size_t)nw_host * 12288u, sizeof(float));
+            uint16_t *wout = (uint16_t *)calloc(2048u * 4096u, sizeof(uint16_t));
+            int alloc_ok = (s_full && ch_full && buf_a && buf_b && buf_c && buf_q && buf_gb &&
+                            x_in16 && y_out16 && sh_qkv && sh_kvn && sh_gb && wdq_buf &&
+                            wqkv && wgt && wba && wa && wdt && wcv && wnrm && wout);
+            TW_CHECK(alloc_ok == 1, "host ASan full-layer K=16 buffers allocated");
+            if (alloc_ok) {
+                for (uint32_t i = 0u; i < 16u * 2048u; ++i) x_in16[i] = 0.05f * (float)((i % 7u) + 1u);
+                for (uint32_t i = 0u; i < 128u; ++i) wnrm[i] = 1.0f;
+                for (uint32_t i = 0u; i < 32u; ++i) { wa[i] = -0.25f; wdt[i] = 0.0f; }
+                for (uint32_t c = 0u; c < 8192u; ++c) wcv[c * 4u + 3u] = 0.5f;
+                /* Non-zero FP16 1.0 (0x3C00) diagonal entries so projections produce live signal */
+                for (uint32_t r = 0u; r < 64u; ++r) {
+                    wqkv[(size_t)r * 2048u + r] = 0x3C00u;
+                    wgt[(size_t)r * 2048u + r]  = 0x3C00u;
+                    wout[(size_t)r * 4096u + r] = 0x3C00u;
+                }
+                st.gdn_s_vaddr       = (uint64_t)(uintptr_t)s_full;
+                st.gdn_conv_vaddr    = (uint64_t)(uintptr_t)ch_full;
+                st.gdn_state_dtype   = 0u;
+                ec->buf_tmp_a        = buf_a;
+                ec->buf_tmp_b        = buf_b;
+                ec->buf_tmp_c        = buf_c;
+                ec->buf_qkvz         = buf_q;
+                ec->buf_gdn_gb       = buf_gb;
+                ec->worker_dq        = wdq_buf;
+                ec->shadow.active    = 0;
+                ec->shadow.max_k     = 8u;
+                ec->shadow.gdn_qkv   = sh_qkv;
+                ec->shadow.gdn_kv_norm = sh_kvn;
+                ec->shadow.gdn_gb    = sh_gb;
+
+                ec->layer_t[0][Q4_TID_GDN_QKV]        = (q4_tensor_view_t){ .data = (const uint8_t *)wqkv, .n_rows = 8192u, .k_cols = 2048u, .qtype = Q4_QT_F16, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_GDN_GATE]       = (q4_tensor_view_t){ .data = (const uint8_t *)wgt,  .n_rows = 4096u, .k_cols = 2048u, .qtype = Q4_QT_F16, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_BETA_ALPHA] = (q4_tensor_view_t){ .data = (const uint8_t *)wba,  .n_rows = 64u,   .k_cols = 2048u, .qtype = Q4_QT_F16, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_A]          = (q4_tensor_view_t){ .data = (const uint8_t *)wa,   .n_rows = 32u,   .k_cols = 1u,    .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_DT_BIAS]    = (q4_tensor_view_t){ .data = (const uint8_t *)wdt,  .n_rows = 32u,   .k_cols = 1u,    .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_CONV1D]     = (q4_tensor_view_t){ .data = (const uint8_t *)wcv,  .n_rows = 8192u, .k_cols = 4u,    .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_NORM]       = (q4_tensor_view_t){ .data = (const uint8_t *)wnrm, .n_rows = 128u,  .k_cols = 1u,    .qtype = Q4_QT_F32, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+                ec->layer_t[0][Q4_TID_SSM_OUT]        = (q4_tensor_view_t){ .data = (const uint8_t *)wout, .n_rows = 2048u, .k_cols = 4096u, .qtype = Q4_QT_F16, .layout_mode = Q4_LAYOUT_ROW_MAJOR };
+
+                int fl_rc = q4_deltanet_layer_verify_treewy(ec, 0u, x_in16, &t_mfd, 0u, y_out16, NULL);
+                int fl_fin = 1;
+                for (uint32_t i = 0u; i < 16u * 2048u; ++i) {
+                    if (!isfinite(y_out16[i])) { fl_fin = 0; break; }
+                }
+                TW_CHECK(fl_rc == Q4_OK && fl_fin == 1,
+                         "full-layer K=16 MFD verify_treewy OK with 8-row inactive shadow (0 ASan OOB!)");
+                TW_CHECK(sh_qkv[0] == 0.0f && sh_kvn[0] == 0.0f && sh_gb[0] == 0.0f,
+                         "inactive 8-row shadow buffers left untouched when K=16 > shadow.max_k");
+            }
+            free(ec->buf_gdn_wy_scalar);
+            free(s_full); free(ch_full); free(buf_a); free(buf_b); free(buf_c); free(buf_q);
+            free(buf_gb); free(x_in16); free(y_out16); free(sh_qkv); free(sh_kvn); free(sh_gb); free(wdq_buf);
+            free(wqkv); free(wgt); free(wba); free(wa); free(wdt); free(wcv); free(wnrm); free(wout);
+#endif
+            free(ec);
+        }
+    }
 }
 #endif /* Q4_TEST_TREEWY_LIVE_DELTANET */
 

@@ -269,6 +269,21 @@ static void test_mfd_tree_and_tvd(void) {
                   plan8.est_l0_cold_experts == 0u &&
                   plan8.parent[0] == Q4_WAVE_TREE_NO_PARENT,
               "8GB L0-LUT pruner trims cold-UFS branch cleanly (0 cold L0 experts)");
+    /* Alignment regression: 4-byte-aligned (mod 8 == 4) hot_bm pointer MUST NOT
+     * trigger UBSan misaligned uint64_t load or Hexagon memd alignment exception! */
+    {
+        uint32_t unaligned_words[10];
+        memset(unaligned_words, 0, sizeof(unaligned_words));
+        uint8_t *bm_ptr = (uint8_t *)&unaligned_words[0];
+        if ((((uintptr_t)bm_ptr) & 7u) == 0u) bm_ptr += 4u;
+        memcpy(bm_ptr, hot_bm, sizeof(hot_bm));
+        q4_wave_tree_plan_t plan8_unaligned;
+        SIM_CHECK(q4_wave_prune_tree_l0_lut(&cfg8, &g_sim_l0_lut,
+                                            (const uint64_t *)(const void *)bm_ptr, 42, 3u,
+                                            blens, btoks, bconfs, 2u, &plan8_unaligned) == Q4_WAVE_OK &&
+                      memcmp(&plan8_unaligned, &plan8, sizeof(plan8)) == 0,
+                  "4-byte-aligned hot_bm (mod 8 == 4) matches 8B-aligned pruner with 0 alignment UB");
+    }
     printf("  [SIM MFD] 16GB: M=%u d=%u K=%u lut_hits=%u | 8GB-UFS: M=%u d=%u K=%u pruned=%u cold_l0=%u\n",
            (unsigned int)plan16.chosen_m, (unsigned int)plan16.chosen_depth,
            (unsigned int)plan16.chosen_k, (unsigned int)plan16.lut_hits,

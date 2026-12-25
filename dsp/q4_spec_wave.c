@@ -37,17 +37,25 @@
 static inline uint64_t q4_wave_default_pcycles(void) {
     return hexagon_sim_read_pcycles();
 }
+static inline void wave_dcache_clean(const void *p, size_t n) { (void)p; (void)n; }
+static inline void wave_dcache_inv(const void *p, size_t n)   { (void)p; (void)n; }
 #else
+extern void q4_dcache_clean(const void *ptr, size_t bytes);
+extern void q4_dcache_invalidate(const void *ptr, size_t bytes);
 static inline uint64_t q4_wave_default_pcycles(void) {
     uint64_t p = 0ULL;
     __asm__ volatile("%0 = upcycle" : "=r"(p));
     return p;
 }
+static inline void wave_dcache_clean(const void *p, size_t n) { q4_dcache_clean(p, n); }
+static inline void wave_dcache_inv(const void *p, size_t n)   { q4_dcache_invalidate(p, n); }
 #endif
 #else
 static inline uint64_t q4_wave_default_pcycles(void) {
     return 0ULL;
 }
+static inline void wave_dcache_clean(const void *p, size_t n) { (void)p; (void)n; }
+static inline void wave_dcache_inv(const void *p, size_t n)   { (void)p; (void)n; }
 #endif
 
 /* =========================================================================
@@ -676,13 +684,20 @@ static bool wave_spsc_push(q4_wave_spsc_ring_t *r, const q4_wave_spsc_entry_t *e
     if (!r || !entry || r->capacity == 0u || r->capacity > Q4_SPEC_WAVE_SPSC_CAP) {
         return false;
     }
+    /* Invalidate Host-owned consumer cacheline before reading read_idx on cached cDSP DDR. */
+    wave_dcache_inv(&r->read_idx, Q4_SPEC_WAVE_CACHELINE);
     if (q4_wave_spsc_available_write(r) == 0u) {
         r->dropped++;
+        wave_dcache_clean(&r->write_idx, Q4_SPEC_WAVE_CACHELINE);
         return false;
     }
     const uint32_t w = atomic_load_explicit(&r->write_idx, memory_order_relaxed);
-    r->entries[w & Q4_SPEC_WAVE_SPSC_MASK] = *entry;
+    const uint32_t slot = w & Q4_SPEC_WAVE_SPSC_MASK;
+    r->entries[slot] = *entry;
+    /* Clean entry payload to DDR strictly before publishing write_idx (DSP-owned line ONLY!). */
+    wave_dcache_clean(&r->entries[slot], sizeof(*entry));
     atomic_store_explicit(&r->write_idx, w + 1u, memory_order_release);
+    wave_dcache_clean(&r->write_idx, Q4_SPEC_WAVE_CACHELINE);
     return true;
 }
 
@@ -693,6 +708,8 @@ static void wave_post_ple_prefetch(q4_wave_ple_mailbox_t *mb,
                                    uint32_t k) {
     if (!mb || !tokens_k || k == 0u) return;
     const uint32_t prev = atomic_load_explicit(&mb->req_seq, memory_order_relaxed);
+    /* Invalidate Host-owned ack cacheline before checking ownership handoff. */
+    wave_dcache_inv(&mb->ack_seq, Q4_SPEC_WAVE_CACHELINE);
     /* Non-blocking slot ownership handoff: skip posting while Host still owns
      * the previous request (release->acquire happens-before via ack_seq). */
     if (atomic_load_explicit(&mb->ack_seq, memory_order_acquire) != prev) {
@@ -706,6 +723,8 @@ static void wave_post_ple_prefetch(q4_wave_ple_mailbox_t *mb,
         mb->token_ids[i] = tokens_k[i];
     }
     atomic_store_explicit(&mb->req_seq, prev + 1u, memory_order_release);
+    /* Clean ONLY the DSP-owned producer cacheline (first 128 B); never overwrite Host ack_seq. */
+    wave_dcache_clean(mb, Q4_SPEC_WAVE_CACHELINE);
 }
 
 static uint64_t wave_derive_slot_seed(uint64_t base_seed,
@@ -730,7 +749,10 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
             shm->result.version = Q4_SPEC_WAVE_ABI_VERSION;
             shm->result.exit_reason = (uint32_t)Q4_WAVE_EXIT_ERROR;
             shm->result.status = Q4_WAVE_ERR_INVALID_ARG;
+            wave_dcache_inv(&shm->ctrl, Q4_SPEC_WAVE_CACHELINE);
             atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_FAULT, memory_order_release);
+            wave_dcache_clean(&shm->ctrl, Q4_SPEC_WAVE_CACHELINE);
+            wave_dcache_clean(&shm->result, sizeof(shm->result));
         }
         return Q4_WAVE_ERR_INVALID_ARG;
     }
@@ -742,7 +764,10 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
         shm->result.version = Q4_SPEC_WAVE_ABI_VERSION;
         shm->result.exit_reason = (uint32_t)Q4_WAVE_EXIT_ERROR;
         shm->result.status = Q4_WAVE_ERR_BAD_MAGIC;
+        wave_dcache_inv(&shm->ctrl, Q4_SPEC_WAVE_CACHELINE);
         atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_FAULT, memory_order_release);
+        wave_dcache_clean(&shm->ctrl, Q4_SPEC_WAVE_CACHELINE);
+        wave_dcache_clean(&shm->result, sizeof(shm->result));
         return Q4_WAVE_ERR_BAD_MAGIC;
     }
 
@@ -755,7 +780,10 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
         shm->result.version = Q4_SPEC_WAVE_ABI_VERSION;
         shm->result.exit_reason = (uint32_t)Q4_WAVE_EXIT_ERROR;
         shm->result.status = Q4_WAVE_ERR_INVALID_ARG;
+        wave_dcache_inv(&shm->ctrl, Q4_SPEC_WAVE_CACHELINE);
         atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_FAULT, memory_order_release);
+        wave_dcache_clean(&shm->ctrl, Q4_SPEC_WAVE_CACHELINE);
+        wave_dcache_clean(&shm->result, sizeof(shm->result));
         return Q4_WAVE_ERR_INVALID_ARG;
     }
 
@@ -787,7 +815,9 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
     const uint64_t t_start_us = ops->now_us ? ops->now_us(ops_user) : 0ULL;
     const uint64_t p_start = ops->read_pcycles ? ops->read_pcycles(ops_user) : q4_wave_default_pcycles();
 
+#if !defined(__hexagon__) || defined(Q4_HEXAGON_SIM)
     atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_RUNNING, memory_order_release);
+#endif
 
     uint32_t steps_done = 0u;
     uint32_t total_drafted = 0u;
@@ -799,13 +829,18 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
     int final_status = Q4_WAVE_OK;
 
     for (uint32_t step = 0u; step < max_steps; ++step) {
-        atomic_store_explicit(&shm->ctrl.dsp_active_step, step, memory_order_release);
-
-        /* 1. Preemption check before starting step */
+        /* 1. Preemption check before starting step.
+         * On cached Hexagon cDSP DDR, host_preempt shares cacheline 0 with dsp_active_step
+         * and dsp_state; invalidate line 0 before polling host_preempt and avoid dirtying
+         * line 0 mid-wave so an L1D/L2 eviction can never overwrite a concurrent Host preempt! */
+        wave_dcache_inv(&shm->ctrl, Q4_SPEC_WAVE_CACHELINE);
         if (atomic_load_explicit(&shm->ctrl.host_preempt, memory_order_acquire) != 0u) {
             exit_reason = (uint32_t)Q4_WAVE_EXIT_PREEMPTED;
             break;
         }
+#if !defined(__hexagon__) || defined(Q4_HEXAGON_SIM)
+        atomic_store_explicit(&shm->ctrl.dsp_active_step, step, memory_order_release);
+#endif
 
         /* 2. Bounded deadline check (stays well below 10.0 s FastRPC timeout) */
         if (ops->now_us) {
@@ -1202,10 +1237,19 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
     shm->result.updated_hit_rate_ema = dspark_live.ram_hit_rate_ema;
     shm->result.total_cold_misses = total_cold_misses;
 
+#if defined(__hexagon__) && !defined(Q4_HEXAGON_SIM)
+    /* Refresh line 0 once at wave exit to preserve host_preempt before publishing final state. */
+    wave_dcache_inv(&shm->ctrl, Q4_SPEC_WAVE_CACHELINE);
+    atomic_store_explicit(&shm->ctrl.dsp_active_step,
+                          (steps_done > 0u) ? (steps_done - 1u) : 0u,
+                          memory_order_release);
+#endif
     atomic_store_explicit(&shm->ctrl.dsp_state,
                           (final_status == Q4_WAVE_OK) ? (uint32_t)Q4_WAVE_DSP_EXITED
                                                        : (uint32_t)Q4_WAVE_DSP_FAULT,
                           memory_order_release);
+    wave_dcache_clean(&shm->ctrl, Q4_SPEC_WAVE_CACHELINE);
+    wave_dcache_clean(&shm->result, sizeof(shm->result));
     return final_status;
 }
 
@@ -1380,11 +1424,16 @@ static void wave_eval_tree_candidate(const q4_wave_dspark_cfg_t *cfg,
 
     uint64_t union_all[4]  = { 0ULL, 0ULL, 0ULL, 0ULL };
     uint64_t union_cold[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    uint64_t hot_bm_aligned[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    const bool has_hot_bm = (l0_hot_bm != NULL);
+    if (has_hot_bm) {
+        memcpy(hot_bm_aligned, (const void *)l0_hot_bm, sizeof(hot_bm_aligned));
+    }
     uint32_t lut_hits = 0u;
     uint32_t lut_misses = 0u;
 
     /* 0-FLOP anchor lookup in 48 KiB L0 LUT */
-    if (l0_lut && l0_hot_bm && anchor_tok >= 0) {
+    if (l0_lut && has_hot_bm && anchor_tok >= 0) {
         uint8_t top8[Q4_WAVE_L0_LUT_TOP_K];
         if (q4_wave_l0_lut_lookup(l0_lut, (uint32_t)anchor_tok, top8)) {
             lut_hits++;
@@ -1393,7 +1442,7 @@ static void wave_eval_tree_candidate(const q4_wave_dspark_cfg_t *cfg,
                 const uint32_t w = eid >> 6;
                 const uint64_t bit = 1ULL << (eid & 63u);
                 union_all[w] |= bit;
-                if ((l0_hot_bm[w] & bit) == 0ULL) {
+                if ((hot_bm_aligned[w] & bit) == 0ULL) {
                     union_cold[w] |= bit;
                 }
             }
@@ -1410,7 +1459,7 @@ static void wave_eval_tree_candidate(const q4_wave_dspark_cfg_t *cfg,
         for (uint32_t r = 0u; r < kept[m]; ++r) {
             const size_t idx_mr = (size_t)m * Q4_SPEC_WAVE_MAX_DRAFT + r;
             eal += surv[idx_mr];
-            if (l0_lut && l0_hot_bm && branch_tokens != NULL && branch_tokens[idx_mr] >= 0) {
+            if (l0_lut && has_hot_bm && branch_tokens != NULL && branch_tokens[idx_mr] >= 0) {
                 uint8_t top8[Q4_WAVE_L0_LUT_TOP_K];
                 if (q4_wave_l0_lut_lookup(l0_lut, (uint32_t)branch_tokens[idx_mr], top8)) {
                     lut_hits++;
@@ -1419,7 +1468,7 @@ static void wave_eval_tree_candidate(const q4_wave_dspark_cfg_t *cfg,
                         const uint32_t w = eid >> 6;
                         const uint64_t bit = 1ULL << (eid & 63u);
                         union_all[w] |= bit;
-                        if ((l0_hot_bm[w] & bit) == 0ULL) {
+                        if ((hot_bm_aligned[w] & bit) == 0ULL) {
                             union_cold[w] |= bit;
                         }
                     }
