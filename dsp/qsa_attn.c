@@ -6808,7 +6808,8 @@ static __attribute__((noinline)) int qsa_prefill_tileweave64_group(
     const uint32_t n_blks_h  = (max_n_kv + 3u) >> 2;
     qsa_u8_ws_t *ws = NULL;
     qsa_tw64_ws_hdr_t *tw = qsa_ensure_tw64_ws(ctx, n_blks_h, &ws);
-    if (!tw || !ws) return Q4_ERR_INTERNAL;
+    if (!tw || !ws) return 1; /* Pre-mutation decline (0 state touched -> safe fallback!) */
+    if (ctx->loop_extra_pass && !qsa_idx_ready_bf16(ix, max_n_kv >> 2)) return 1;
 
     uint64_t ic0 = q4_read_pcycles();
     if (!ctx->loop_extra_pass) {
@@ -6842,16 +6843,17 @@ static __attribute__((noinline)) int qsa_prefill_tileweave64_group(
     } else {
         qsa_tw64_idx_worker(&ij, 0u, 1u);
     }
-    if (ctx->dfly2.loaded && !ctx->loop_extra_pass) {
-        for (uint32_t q = 0u; q < q_cnt; q++) {
-            q4_dfly2_record_qsa_sel(ctx, layer_id, t0 + q, tw->sel_ids[q], tw->n_sel[q], is_nomut);
-        }
-    }
 
     qsa_tw64_plan_t plan;
     int rcp = qsa_tw64_build_plan(ctx, slot, tw, q_cnt, &plan);
     if (prof) prof->qsa_idx_pcycles += q4_read_pcycles() - ic0;
     if (rcp != Q4_OK) return rcp;
+
+    if (ctx->dfly2.loaded && !ctx->loop_extra_pass) {
+        for (uint32_t q = 0u; q < q_cnt; q++) {
+            q4_dfly2_record_qsa_sel(ctx, layer_id, t0 + q, tw->sel_ids[q], tw->n_sel[q], is_nomut);
+        }
+    }
 
     uint64_t ac0 = q4_read_pcycles();
     int rca = qsa_tw64_exec_attn(ctx, ws, tw, &plan, slot, q_cnt,
@@ -6904,10 +6906,10 @@ static __attribute__((noinline)) int qsa_decode_splitkv_t4_sparse(
     const int      is_nomut = (layer_id_bk & (1u << 26)) ? 1 : 0;
     const uint32_t t0       = t0_qcnt & 0xFFFFu;
     const uint32_t q_cnt    = (t0_qcnt >> 16) & 0xFFu;
-    if (q_cnt < 2u || q_cnt > 4u) return Q4_ERR_INVALID_ARG;
+    if (q_cnt < 2u || q_cnt > 4u) return 1; /* Pre-mutation decline */
 
     qsa_u8_ws_t *ws = qsa_ensure_u8_ws(ctx);
-    if (!ws) return Q4_ERR_INTERNAL;
+    if (!ws) return 1; /* Pre-mutation decline (0 state touched -> safe fallback!) */
 
     const uint32_t slot    = (uint32_t)ctx->qsa_slot[layer_id];
     q4_qsa_idx_state_t *ix = &ctx->qsa_idx[slot];
@@ -6934,7 +6936,7 @@ static __attribute__((noinline)) int qsa_decode_splitkv_t4_sparse(
     const q4_kv_paging_desc_t *kvp = qsa_get_kvp(ctx);
     const int ext40_on = qsa_kvp_ext40_idx_active(ctx, kvp);
     const uint32_t n_bid_shared = (pos_start + t0) >> 2;
-    if (!ext40_on && !qsa_idx_ready_bf16(ix, n_bid_shared)) return Q4_ERR_INTERNAL;
+    if (!ext40_on && !qsa_idx_ready_bf16(ix, n_bid_shared)) return 1; /* Pre-mutation decline */
 
     for (uint32_t q = 0u; q < q_cnt; q++) {
         uint32_t t   = t0 + q;
@@ -7064,14 +7066,16 @@ static __attribute__((noinline)) int qsa_decode_splitkv_t4_sparse(
             qsa_heap_push_or_replace(ws->tmp_heap, &hsz, k_cap, cand);
         }
         n_sel[q] = qsa_idx_finalize_sel_512(ws->tmp_heap, hsz, n_bid, tail, width, ws->sel_ids[q]);
-        if (ctx->dfly2.loaded && !ctx->loop_extra_pass) {
-            q4_dfly2_record_qsa_sel(ctx, layer_id, t0 + q, ws->sel_ids[q], n_sel[q], is_nomut);
-        }
     }
     uint32_t n_ublk = qsa_build_union_n_blocks(ws, n_sel, q_cnt);
     if (kvp && ctx->qsa_evicted_pages[slot] > 0u) {
         int rcf = qsa_kvp_prepare_ublks_cold(ctx, slot, ws->ublks, n_ublk);
         if (rcf != Q4_OK) return rcf;
+    }
+    if (ctx->dfly2.loaded && !ctx->loop_extra_pass) {
+        for (uint32_t q = 0u; q < q_cnt; q++) {
+            q4_dfly2_record_qsa_sel(ctx, layer_id, t0 + q, ws->sel_ids[q], n_sel[q], is_nomut);
+        }
     }
     if (prof) prof->qsa_idx_pcycles += q4_read_pcycles() - ic0;
 
@@ -8317,14 +8321,19 @@ static int q4_qsa_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                             | ((step_flags & Q4_STEP_FLAG_USE_HMX)     ? (1u << 24) : 0u)
                             | ((step_flags & Q4_STEP_FLAG_NOP_PERTURB) ? (1u << 25) : 0u)
                             | (nomut ? (1u << 26) : 0u);
-            if (qsa_prefill_tileweave64_group(ctx, tw_tag, pos_start,
-                                              (q_tw << 16) | (t & 0xFFFFu),
-                                              pos_3d, prof) == Q4_OK) {
+            int rc_tw = qsa_prefill_tileweave64_group(ctx, tw_tag, pos_start,
+                                                      (q_tw << 16) | (t & 0xFFFFu),
+                                                      pos_3d, prof);
+            if (rc_tw == Q4_OK) {
                 t += q_tw - 1u;
                 continue;
             }
+            if (rc_tw < 0) {
+                if (sel_owned) { free(sel_buf); free(heap_buf); }
+                return rc_tw;
+            }
         }
-        /* Arm 22a (#431) fallback (ext40 1M uDMA or TileWeave decline): 8-Query Union-Block Sparse QSA */
+        /* Arm 22a (#431) fallback (ext40 1M uDMA or pre-mutation decline): 8-Query Union-Block Sparse QSA */
         if (!tree_active && !use_ref && has_idx && t + 8u <= batch_k && !ctx->dbg.on_tensor && !ctx->dbg.buf &&
             (!kvp || ring_min_pos == 0u || kvp->gather_cap_blocks >= 4096u) &&
             (pos_start + t + 1u) > budget + ((pos_start + t + 1u) & 3u) &&
@@ -8350,11 +8359,16 @@ static int q4_qsa_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
             const uint32_t q_t4 = (batch_k - t >= 4u) ? 4u : (batch_k - t);
             uint32_t t4_tag = ((batch_k & 0xFFu) << 16) | (layer_id & 0xFFFFu)
                             | (nomut ? (1u << 26) : 0u);
-            if (qsa_decode_splitkv_t4_sparse(ctx, t4_tag, pos_start,
-                                             (q_t4 << 16) | (t & 0xFFFFu),
-                                             pos_3d, prof) == Q4_OK) {
+            int rc_t4 = qsa_decode_splitkv_t4_sparse(ctx, t4_tag, pos_start,
+                                                     (q_t4 << 16) | (t & 0xFFFFu),
+                                                     pos_3d, prof);
+            if (rc_t4 == Q4_OK) {
                 t += q_t4 - 1u;
                 continue;
+            }
+            if (rc_t4 < 0) {
+                if (sel_owned) { free(sel_buf); free(heap_buf); }
+                return rc_t4;
             }
         }
         /* Pillar 2 fallback: 4-query lockstep sparse prefill */

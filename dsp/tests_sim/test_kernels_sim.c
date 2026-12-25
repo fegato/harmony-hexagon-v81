@@ -12760,13 +12760,14 @@ done_col: ;
     {
         int mq_fail = 0;
         uint32_t m_rng = 0x51534126u;
-        /* 1. Exhaustive 32,768 nonpositive FP16 check on vlut16 exp2_f16_le0_x2 */
+        /* 1. Exhaustive ALL 65,536 FP16 patterns (0x0000..0xFFFF) on vlut16 exp2_f16_le0_x2
+         *    + E2E sx_q[0]=NAN guard across v79/v81/v85 (0 nonfin, 0 neg, 0 subnormal, 0 NaN leaks!) */
         {
-            static uint16_t in_h[32768]  __attribute__((aligned(128)));
-            static uint16_t out_h[32768] __attribute__((aligned(128)));
-            for (uint32_t i = 0u; i < 32768u; i++) in_h[i] = (uint16_t)(0x8000u | i);
+            static uint16_t in_h[65536]  __attribute__((aligned(128)));
+            static uint16_t out_h[65536] __attribute__((aligned(128)));
+            for (uint32_t i = 0u; i < 65536u; i++) in_h[i] = (uint16_t)i;
             const HVX_Vector v_lut = *((const HVX_Vector *)qsa_m_exp2_f16_le0_lut16);
-            for (uint32_t i = 0u; i < 32768u; i += 128u) {
+            for (uint32_t i = 0u; i < 65536u; i += 128u) {
                 HVX_Vector x0 = *((const HVX_Vector *)(in_h + i));
                 HVX_Vector x1 = *((const HVX_Vector *)(in_h + i + 64u));
                 HVX_Vector p0, p1;
@@ -12774,22 +12775,36 @@ done_col: ;
                 *((HVX_Vector *)(out_h + i))       = p0;
                 *((HVX_Vector *)(out_h + i + 64u)) = p1;
             }
-            uint32_t nonfin = 0u;
+            uint32_t nonfin = 0u, neg_out = 0u, sub_out = 0u, nan_leaks = 0u, pos_bad = 0u;
             double max_rel = 0.0;
-            for (uint32_t i = 0u; i < 32768u; i++) {
-                if ((out_h[i] & 0x7C00u) == 0x7C00u) { nonfin++; continue; }
-                float xf = sim_f16_to_f32_exact(in_h[i]);
+            for (uint32_t i = 0u; i < 65536u; i++) {
+                const uint16_t o = out_h[i];
+                const uint16_t abs_in = (uint16_t)(i & 0x7FFFu);
+                if ((o & 0x7C00u) == 0x7C00u) { nonfin++; continue; }
+                if ((o & 0x8000u) != 0u)      { neg_out++; }
+                if (o != 0u && o <= 0x03FFu)  { sub_out++; }
+                if (abs_in > 0x7C00u) {
+                    if (o != 0u) nan_leaks++;
+                    continue;
+                }
+                if ((i & 0x8000u) == 0u) {
+                    if (o != 0x3C00u) pos_bad++;
+                    continue;
+                }
+                float xf = sim_f16_to_f32_exact((uint16_t)i);
                 if (isfinite(xf) && xf >= -14.0f && xf <= 0.0f) {
                     double ref = exp2((double)xf);
-                    double got = (double)sim_f16_to_f32_exact(out_h[i]);
+                    double got = (double)sim_f16_to_f32_exact(o);
                     double rel = fabs(got - ref) / (ref + 1e-12);
                     if (rel > max_rel) max_rel = rel;
                 }
             }
-            int ok_e = (nonfin == 0u && max_rel <= 0.002);
+            int ok_e = (nonfin == 0u && neg_out == 0u && sub_out == 0u &&
+                        nan_leaks == 0u && pos_bad == 0u && max_rel <= 0.002);
             if (!ok_e) mq_fail++;
-            printf("[%s] MOONSHOT-QSA-K3-EXHAUSTIVE32K: nonfin=%u max_rel_[-14,0]=%.4f%%\n",
-                   ok_e ? "PASS" : "FAIL", (unsigned)nonfin, max_rel * 100.0);
+            printf("[%s] MOONSHOT-QSA-K3-EXHAUSTIVE65536: nonfin=%u neg=%u sub=%u nan_leaks=%u pos_bad=%u max_rel_[-14,0]=%.4f%%\n",
+                   ok_e ? "PASS" : "FAIL", (unsigned)nonfin, (unsigned)neg_out, (unsigned)sub_out,
+                   (unsigned)nan_leaks, (unsigned)pos_bad, max_rel * 100.0);
         }
 
         /* 2. K3a (K_acc=256) & K3b (G=64) Direct Interleaved S->P + vlut16 A/B vs ASM */
@@ -12841,6 +12856,48 @@ done_col: ;
                 printf("[%s] MOONSHOT-QSA-K3%s: old=%llu new=%llu (%.2fx) cos=%.7f max_m=%.1e\n",
                        ok_k3 ? "PASS" : "FAIL", mode == 0 ? "a-K256" : "b-G64 ",
                        c_old, c_new, (double)c_old / (double)(c_new ? c_new : 1u), cos_p, (double)max_m);
+            }
+            /* E2E sx_q[0]=NAN & sc_w[3]=NAN guard across K_acc=256 & G=64 (verifies v79 & v81 identical!) */
+            {
+                float sv_sx0 = sx_q[0], sv_sc3 = sc_w[3];
+                sx_q[0] = NAN;
+                int e2e_nan_ok = 1;
+                uint32_t bad_nz = 0u;
+                float bad_l = 0.0f, bad_b = 0.0f;
+                for (int mode = 0; mode < 2; mode++) {
+                    for (int i = 0; i < 64; i++) { mn[i] = -FLT_MAX; ln[i] = 0.0f; }
+                    q4_qsa_sm4_arg_t a_nan = { s_out, p_new, sc_w, sx_q, mn, ln, an, bn, qm, 16u, 64u };
+                    if (mode == 0) qsa_hvx_sm4_packp_vlut16_k256(&a_nan);
+                    else           qsa_hvx_sm4_packp_vlut16_g64(&a_nan);
+                    const uint16_t *pn = (const uint16_t *)p_new;
+                    uint32_t r0_nz = 0u;
+                    for (uint32_t k = 0u; k < 32u; k++) {
+                        if (pn[k * 2u] != 0u) r0_nz++;          /* lo tile (+0B) row 0 even lanes */
+                        if (pn[1024u + k * 2u] != 0u) r0_nz++;  /* hi tile (+2048B = +1024 u16) row 0 even lanes */
+                    }
+                    if (r0_nz != 0u || ln[0] != 0.0f || mn[0] != -FLT_MAX || bn[0] != 0.0f) {
+                        e2e_nan_ok = 0; bad_nz = r0_nz; bad_l = ln[0]; bad_b = bn[0];
+                    }
+                    /* Verify surviving row 1 stays finite */
+                    if (!isfinite(ln[1]) || !(ln[1] > 0.0f) || !isfinite(mn[1])) e2e_nan_ok = 0;
+                }
+                sx_q[0] = sv_sx0;
+                /* Also test sc_w[3]=NAN: col 3 masked to 0.0h, all rows remain finite! */
+                sc_w[3] = NAN;
+                for (int mode = 0; mode < 2; mode++) {
+                    for (int i = 0; i < 64; i++) { mn[i] = -FLT_MAX; ln[i] = 0.0f; }
+                    q4_qsa_sm4_arg_t a_sc = { s_out, p_new, sc_w, sx_q, mn, ln, an, bn, qm, 16u, 64u };
+                    if (mode == 0) qsa_hvx_sm4_packp_vlut16_k256(&a_sc);
+                    else           qsa_hvx_sm4_packp_vlut16_g64(&a_sc);
+                    const uint16_t *pn = (const uint16_t *)p_new;
+                    if (pn[3u * 2u] != 0u || !isfinite(ln[0]) || !(ln[0] > 0.0f) || !isfinite(mn[0])) {
+                        e2e_nan_ok = 0;
+                    }
+                }
+                sc_w[3] = sv_sc3;
+                if (!e2e_nan_ok) mq_fail++;
+                printf("[%s] MOONSHOT-QSA-K3-E2E-NAN (K256+G64, sx_q[0]=NAN & sc_w[3]=NAN): ok=%d nz=%lu l=%.3g b=%.3g\n",
+                       e2e_nan_ok ? "PASS" : "FAIL", e2e_nan_ok, (unsigned long)bad_nz, (double)bad_l, (double)bad_b);
             }
         }
 
@@ -13020,7 +13077,7 @@ done_col: ;
             double cos_51 = dot / (sqrt(na * nb) + 1e-30);
             int max_kd5 = 0;
             for (int i = 0; i < 256; i++) { int d = abs((int)kd_r[i] - (int)kd_g[i]); if (d > max_kd5) max_kd5 = d; }
-            float sv_k = k_in[77], sv_v = v_in[33];
+            float sv_k = k_in[77], sv_v = v_in[33], sv_w = knw[5];
             k_in[77] = NAN;
             int g_nan_k = (qsa_hvx_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 1, 0.75f, 1, kd_g, sd_g, tf_g, kf_g) == 0);
             k_in[77] = INFINITY;
@@ -13029,13 +13086,36 @@ done_col: ;
             v_in[33] = NAN;
             int g_nan_v = (qsa_hvx_fused_v_store_256(v_in, vc, 1, vd_g, sd_g, NULL) == 0);
             v_in[33] = sv_v;
+            /* Round-2 audit regressions: SS_OVF, ZERO_EPS0, KNW_NAN, SCALE_OVF, V4_SCALE_OVF, nohad k_f32 exact! */
+            static float k_big[256] __attribute__((aligned(128)));
+            static float k_zer[256] __attribute__((aligned(128)));
+            static float v_big[256] __attribute__((aligned(128)));
+            for (int i = 0; i < 256; i++) { k_big[i] = 1e20f; k_zer[i] = 0.0f; v_big[i] = 1e6f; }
+            int g_ss_ovf  = (qsa_hvx_fused_k_5to1_256(k_big, knw, NULL, rc, rs, 1e-6f, 0, 1.0f, 0, kd_g, sd_g, tf_g, NULL) == 0);
+            int g_z_eps0  = (qsa_hvx_fused_k_5to1_256(k_zer, knw, NULL, rc, rs, 0.0f,  0, 1.0f, 0, kd_g, sd_g, tf_g, NULL) == 0);
+            knw[5] = NAN;
+            int g_knw_nan = (qsa_hvx_fused_k_5to1_256(k_in,  knw, NULL, rc, rs, 1e-6f, 0, 1.0f, 0, kd_g, sd_g, tf_g, NULL) == 0);
+            knw[5] = sv_w;
+            int g_sc_ovf  = (qsa_hvx_fused_k_5to1_256(k_in,  knw, NULL, rc, rs, 1e-6f, 0, 1e7f, 0, kd_g, sd_g, tf_g, NULL) == 0);
+            int g_v4_ovf  = (qsa_hvx_fused_v_store_256(v_big, vc, 1, vd_g, sd_g, tf_g) == 0);
+            int rc_nh_r = qsa_ref_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 1, 0.75f, 0, kd_r, sd_r, tf_r, kf_r);
+            int rc_nh_h = qsa_hvx_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 1, 0.75f, 0, kd_g, sd_g, tf_g, kf_g);
+            float max_nohad_kf = 0.0f;
+            for (int i = 0; i < 256; i++) {
+                float d = fabsf(kf_r[i] - kf_g[i]);
+                if (d > max_nohad_kf) max_nohad_kf = d;
+            }
+            int g_nohad_f32 = (rc_nh_r == 1 && rc_nh_h == 1 && max_nohad_kf < 1e-5f);
             int ok_k2b = (rc_ref == 1 && rc_hvx == 1 && cos_51 >= 0.999999 && max_kd5 <= 1 &&
-                          g_nan_k && g_inf_k && g_nan_v && c_k2b_new < c_k2b_old);
+                          g_nan_k && g_inf_k && g_nan_v &&
+                          g_ss_ovf && g_z_eps0 && g_knw_nan && g_sc_ovf && g_v4_ovf && g_nohad_f32 &&
+                          c_k2b_new < c_k2b_old);
             if (!ok_k2b) mq_fail++;
-            printf("[%s] MOONSHOT-QSA-K2b-5->1: old=%llu new=%llu (%.2fx) cos=%.7f kd=%d bug6_guards=(%d,%d,%d)\n",
+            printf("[%s] MOONSHOT-QSA-K2b-5->1: old=%llu new=%llu (%.2fx) cos=%.7f kd=%d guards=(%d,%d,%d|%d,%d,%d,%d,%d) nohad_kf=%.2e\n",
                    ok_k2b ? "PASS" : "FAIL", c_k2b_old, c_k2b_new,
                    (double)c_k2b_old / (double)(c_k2b_new ? c_k2b_new : 1u),
-                   cos_51, max_kd5, g_nan_k, g_inf_k, g_nan_v);
+                   cos_51, max_kd5, g_nan_k, g_inf_k, g_nan_v,
+                   g_ss_ovf, g_z_eps0, g_knw_nan, g_sc_ovf, g_v4_ovf, (double)max_nohad_kf);
         }
         fails += mq_fail;
     }

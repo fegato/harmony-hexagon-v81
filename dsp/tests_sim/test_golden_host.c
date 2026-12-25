@@ -23046,6 +23046,41 @@ static int run_moonshot_tileweave_qsa_unit(void) {
                 if (!ok_m2) fails++;
             }
 
+            /* Case M4: Transactional error propagation on post-append cold-gather failure (no double-append!) */
+            {
+                q4_kv_paging_desc_t kvp_fail;
+                memset(&kvp_fail, 0, sizeof(kvp_fail));
+                kvp_fail.magic              = Q4_KV_PAGING_MAGIC;
+                kvp_fail.version            = Q4_KV_PAGING_VER;
+                kvp_fail.ring_cap_toks      = 1024u;
+                kvp_fail.logical_max_ctx    = 4096u;
+                kvp_fail.gather_cap_blocks  = 4096u;
+                kvp_fail.verify_runway_toks = 64u;
+                const uint32_t slot3 = (uint32_t)ctx.qsa_slot[3u];
+                st.qsa_k_idx_pending = (uint64_t)(uintptr_t)&kvp_fail;
+                ctx.qsa_evicted_pages[slot3] = 16u;
+                ctx.miss_mb = NULL;
+                hdr.qsa_top_k_tokens = 64u;
+
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 1025u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r_tw_err = q4_qsa_layer_causal_batched(&ctx, 3u, y8k, aux, 16u, 1025u, NULL, 0u, og_hvx, NULL);
+                uint32_t ix_len_tw = ix->ix_len;
+
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 1025u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r_t4_err = q4_qsa_layer_causal_batched(&ctx, 3u, y8k, aux, 4u, 1025u, NULL, 0u, og_hvx, NULL);
+                uint32_t ix_len_t4 = ix->ix_len;
+
+                st.qsa_k_idx_pending = 0ULL;
+                ctx.qsa_evicted_pages[slot3] = 0u;
+                int ok_m4 = (r_tw_err == Q4_ERR_MISS_IO_FAIL && ix_len_tw == 1041u &&
+                             r_t4_err == Q4_ERR_MISS_IO_FAIL && ix_len_t4 == 1029u);
+                printf("  [%s] M4 Transactional error propagation (tw_rc=%d len=%u, t4_rc=%d len=%u)\n",
+                       ok_m4 ? "PASS" : "FAIL", r_tw_err, ix_len_tw, r_t4_err, ix_len_t4);
+                if (!ok_m4) fails++;
+            }
+
             q4_engine_destroy(&ctx);
         }
         free(kv_k); free(kv_v); free(kv_s); free(qnw); free(knw); free(iqnw); free(iknw);
@@ -23106,14 +23141,23 @@ static int run_moonshot_tileweave_qsa_unit(void) {
                 if (r_ref != 1 || kd_mism != 0 || !(cm.cos_sim >= 0.9999999)) ok_m3 = 0;
             }
         }
-        /* BUG-6 NaN / Inf guard checks */
+        /* BUG-6 NaN / Inf + overflow/zero/knw guard checks */
         k_in[13] = NAN;
         int g_nan = qsa_ref_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 1, 1.0f, 1, kd_a, sd_a, f16_a, k_out);
         k_in[13] = 0.25f; mul[7] = INFINITY;
         int g_inf = qsa_ref_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 0, 1.0f, 0, kd_a, sd_a, f16_a, k_out);
-        if (g_nan != 0 || g_inf != 0) ok_m3 = 0;
-        printf("  [%s] M3 K2 5->1 RMSNorm+Mul+RoPE+PostScale+Hadamard+KV_Store (p1=0/1,had=0/1) + BUG-6 guards(nan=%d,inf=%d)\n",
-               ok_m3 ? "PASS" : "FAIL", g_nan, g_inf);
+        mul[7] = 1.0f;
+        float k_big[256], k_zer[256];
+        for (uint32_t i = 0u; i < 256u; ++i) { k_big[i] = 1e20f; k_zer[i] = 0.0f; }
+        int g_ovf = qsa_ref_fused_k_5to1_256(k_big, knw, NULL, rc, rs, 1e-6f, 0, 1.0f, 0, kd_a, sd_a, f16_a, k_out);
+        int g_z0  = qsa_ref_fused_k_5to1_256(k_zer, knw, NULL, rc, rs, 0.0f,  0, 1.0f, 0, kd_a, sd_a, f16_a, k_out);
+        knw[5] = NAN;
+        int g_wn  = qsa_ref_fused_k_5to1_256(k_in,  knw, NULL, rc, rs, 1e-6f, 0, 1.0f, 0, kd_a, sd_a, f16_a, k_out);
+        knw[5] = 0.5f;
+        int g_sc  = qsa_ref_fused_k_5to1_256(k_in,  knw, NULL, rc, rs, 1e-6f, 0, 1e8f, 0, kd_a, sd_a, f16_a, k_out);
+        if (g_nan != 0 || g_inf != 0 || g_ovf != 0 || g_z0 != 0 || g_wn != 0 || g_sc != 0) ok_m3 = 0;
+        printf("  [%s] M3 K2 5->1 RMSNorm+Mul+RoPE+PostScale+Hadamard+KV_Store (p1=0/1,had=0/1) + guards(nan=%d,inf=%d,ovf=%d,z0=%d,wn=%d,sc=%d)\n",
+               ok_m3 ? "PASS" : "FAIL", g_nan, g_inf, g_ovf, g_z0, g_wn, g_sc);
         if (!ok_m3) fails++;
     }
 
