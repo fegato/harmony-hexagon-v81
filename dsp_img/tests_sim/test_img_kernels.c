@@ -5482,6 +5482,30 @@ static int test_v302_dsp_perf_kernels(q4_img_session_t *sess) {
         sess->yield_checks_seen   = 0u;
         sess->preempt_flags       = 0u;
 
+        /* 5. Flag-disjointness proof (#2074): setting ALL Q4_IMG_BLK_FLAG_* (bits 12..15)
+         *    must be 0-ULP bit-identical to ZERO_MASKED_X alone (must NOT trigger MOD_PREACT bit 8!),
+         *    while explicit Q4_IMG_S3_FLAG_MOD_PREACT genuinely changes output (non-vacuous!). */
+        float *x_res    = (float *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+        float *x_preact = (float *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+        memcpy(x_res,    x_init, (size_t)n_tot * H * sizeof(float));
+        memcpy(x_preact, x_init, (size_t)n_tot * H * sizeof(float));
+        sp.x_va          = (uint64_t)(uintptr_t)x_res;
+        sp.scratch_bytes = (uint64_t)scr_big;
+        sp.flags         = Q4_IMG_BLK_FLAGS_ALL;
+        int rc_res = q4_img_s3_block_run(sess, &sp);
+
+        sp.x_va  = (uint64_t)(uintptr_t)x_preact;
+        sp.flags = Q4_IMG_S3_FLAG_MOD_PREACT | Q4_IMG_BLK_FLAG_ZERO_MASKED_X;
+        int rc_pa = q4_img_s3_block_run(sess, &sp);
+
+        const int res_exact    = (rc_res == Q4_OK && memcmp(x_res, x_1c, (size_t)n_tot * H * sizeof(float)) == 0);
+        const int preact_diffs = (rc_pa  == Q4_OK && memcmp(x_preact, x_1c, (size_t)n_tot * H * sizeof(float)) != 0);
+        const int bits_ok      = ((Q4_IMG_BLK_FLAGS_ALL &
+                                   (Q4_IMG_S3_FLAG_MOD_PREACT | Q4_IMG_TE_FLAG_BIDIRECTIONAL |
+                                    Q4_IMG_TE_VALID_KV_MASK | Q4_IMG_OP_FLAG_GELU_APPROX | 0x1Fu)) == 0u);
+        free(x_preact);
+        free(x_res);
+
         double cos_ref = 0.0; float merr_ref = 0.0f; int nans = 0;
         compute_metrics(x_1c, x_ref, (size_t)48u * H, &cos_ref, &merr_ref, &nans);
         float diff_1c_mc = 0.0f;
@@ -5498,10 +5522,11 @@ static int test_v302_dsp_perf_kernels(q4_img_session_t *sess) {
         int pre_exact = (memcmp(x_pre, x_init, (size_t)n_tot * H * sizeof(float)) == 0);
         int ok = (rc_ref == Q4_OK && rc_1c == Q4_OK && rc_mc == Q4_OK &&
                   rc_pre == Q4_IMG_ERR_PREEMPTED && pre_exact &&
+                  res_exact && preact_diffs && bits_ok &&
                   nans == 0 && masked_nz == 0 && cos_ref >= 0.999 && diff_1c_mc < 1e-5f);
-        printf("[V302] %-26s cos=%.6f mc_diff=%.1e mask_nz=%d pre_rc=%d atomic=%d %s\n",
+        printf("[V302] %-26s cos=%.6f mc_diff=%.1e mask_nz=%d pre_rc=%d atomic=%d res0ulp=%d pa_diff=%d %s\n",
                "S3_DIRECTB6_MC_MASK_PRE", cos_ref, diff_1c_mc, masked_nz, rc_pre, pre_exact,
-               ok ? "PASS" : "FAIL");
+               res_exact, preact_diffs, ok ? "PASS" : "FAIL");
         if (!ok) fails++;
 
         for (int wi = 0; wi < 5; wi++) free(wb[wi]);

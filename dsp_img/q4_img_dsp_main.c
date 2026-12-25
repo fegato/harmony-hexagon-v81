@@ -2203,15 +2203,24 @@ int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLe
     if (!s || !params || paramsLen < (int)sizeof(q4_img_double_block_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    q4_img_double_block_params_t p;
+    memcpy(&p, params, sizeof(p));
     int hvx_locked = 0;
     int enter_rc = img_rpc_enter(s, &hvx_locked);
     if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        if ((p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u) {
+            size_t ib = 0u, tb = 0u;
+            if (p.img_va && p.n_img && q4_img_f32_bytes((size_t)p.n_img, (size_t)p.hidden_size, &ib)) {
+                img_dcache_finish_io_buf(p.img_va, ib, p.flags, Q4_ERR_INVALID_ARG);
+            }
+            if (p.txt_va && p.n_txt && q4_img_f32_bytes((size_t)p.n_txt, (size_t)p.hidden_size, &tb)) {
+                img_dcache_finish_io_buf(p.txt_va, tb, p.flags, Q4_ERR_INVALID_ARG);
+            }
+        }
         *status  = (int32)enter_rc;
         *pcycles = 0ULL;
         return AEE_SUCCESS;
     }
-    q4_img_double_block_params_t p;
-    memcpy(&p, params, sizeof(p));
     uint64_t c0 = HAP_perf_get_pcycles();
     const int x_in_res    = (p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u;
     const int rope_in_res = (p.flags & Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT) != 0u;
@@ -2273,15 +2282,21 @@ int q4_img_dsp_single_block(remote_handle64 h, const uint8 *params, int paramsLe
     if (!s || !params || paramsLen < (int)sizeof(q4_img_single_block_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    q4_img_single_block_params_t p;
+    memcpy(&p, params, sizeof(p));
     int hvx_locked = 0;
     int enter_rc = img_rpc_enter(s, &hvx_locked);
     if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        if ((p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u) {
+            size_t xb = 0u;
+            if (p.x_va && p.n_tot && q4_img_f32_bytes((size_t)p.n_tot, (size_t)p.hidden_size, &xb)) {
+                img_dcache_finish_io_buf(p.x_va, xb, p.flags, Q4_ERR_INVALID_ARG);
+            }
+        }
         *status  = (int32)enter_rc;
         *pcycles = 0ULL;
         return AEE_SUCCESS;
     }
-    q4_img_single_block_params_t p;
-    memcpy(&p, params, sizeof(p));
     uint64_t c0 = HAP_perf_get_pcycles();
     const int x_in_res    = (p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u;
     const int rope_in_res = (p.flags & Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT) != 0u;
@@ -2324,15 +2339,21 @@ int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
     if (!s || !params || paramsLen < (int)sizeof(q4_img_te_layer_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    q4_img_te_layer_params_t p;
+    memcpy(&p, params, sizeof(p));
     int hvx_locked = 0;
     int enter_rc = img_rpc_enter(s, &hvx_locked);
     if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        if ((p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u) {
+            size_t xb = 0u;
+            if (p.x_va && p.n_tok && q4_img_f32_bytes((size_t)p.n_tok, (size_t)p.hidden_size, &xb)) {
+                img_dcache_finish_io_buf(p.x_va, xb, p.flags, Q4_ERR_INVALID_ARG);
+            }
+        }
         *status  = (int32)enter_rc;
         *pcycles = 0ULL;
         return AEE_SUCCESS;
     }
-    q4_img_te_layer_params_t p;
-    memcpy(&p, params, sizeof(p));
     uint64_t c0 = HAP_perf_get_pcycles();
     const int x_in_res    = (p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u;
     const int rope_in_res = (p.flags & Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT) != 0u;
@@ -2385,15 +2406,22 @@ int q4_img_dsp_s3_block(remote_handle64 h, const uint8 *params, int paramsLen,
         !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    q4_img_s3_block_params_t p;
+    memcpy(&p, params, sizeof(p));
     int hvx_locked = 0;
     int enter_rc = img_rpc_enter(s, &hvx_locked);
     if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        if ((p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u) {
+            size_t xb = 0u;
+            if (p.x_va && p.n_tot && p.hidden_size &&
+                q4_img_f32_bytes((size_t)p.n_tot, (size_t)p.hidden_size, &xb)) {
+                img_dcache_finish_io_buf(p.x_va, xb, p.flags, Q4_ERR_INVALID_ARG);
+            }
+        }
         *status  = (int32)enter_rc;
         *pcycles = 0ULL;
         return AEE_SUCCESS;
     }
-    q4_img_s3_block_params_t p;
-    memcpy(&p, params, sizeof(p));
     uint64_t c0 = HAP_perf_get_pcycles();
     const size_t hb       = (size_t)p.hidden_size * sizeof(float);
     const int x_in_res    = (p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u;

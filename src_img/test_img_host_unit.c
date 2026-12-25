@@ -5013,6 +5013,47 @@ static void test_v302_perf_and_memory_lifecycle(void) {
         CHECK(tier_ok,
               "[v302-13h] #2020 <10 GB MemTotal & <4.5 GiB avail auto Path-A-strict policy + explicit budget overrides");
     }
+
+    /* 13i. #2074 regression guards: Q4_IMG_BLK_FLAG_* bit disjointness, non-monotonic
+     *      Ming T1 sizing across n_tok=1536 vs 1600, and L2 flush helper arg validation */
+    {
+        const uint32_t blk_all = Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  |
+                                 Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT |
+                                 Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  |
+                                 Q4_IMG_BLK_FLAG_ZERO_MASKED_X;
+        const uint32_t pub_all = Q4_IMG_OP_FLAG_REF_C | Q4_IMG_OP_FLAG_ACCUM_Y |
+                                 Q4_IMG_OP_FLAG_SWIGLU | Q4_IMG_OP_FLAG_NORM_P1 |
+                                 Q4_IMG_OP_FLAG_SAGE_INT8_QK |
+                                 Q4_IMG_S3_FLAG_MOD_PREACT |
+                                 Q4_IMG_TE_FLAG_BIDIRECTIONAL |
+                                 Q4_IMG_TE_VALID_KV_MASK;
+        const bool flags_disjoint = ((blk_all & pub_all) == 0u &&
+                                     Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  == (1u << 12) &&
+                                     Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT == (1u << 13) &&
+                                     Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  == (1u << 14) &&
+                                     Q4_IMG_BLK_FLAG_ZERO_MASKED_X      == (1u << 15));
+
+        const size_t n1536_f  = q4_img_ming_dit_calc_t1_need_bytes(1536u, true,  true);
+        const size_t n1600_f  = q4_img_ming_dit_calc_t1_need_bytes(1600u, true,  true);
+        const size_t n1536_nf = q4_img_ming_dit_calc_t1_need_bytes(1536u, false, true);
+        const size_t n1600_nf = q4_img_ming_dit_calc_t1_need_bytes(1600u, false, true);
+        const size_t n1024_f  = q4_img_ming_dit_calc_t1_need_bytes(1024u, true,  true);
+        const size_t n1024_nf = q4_img_ming_dit_calc_t1_need_bytes(1024u, false, true);
+        /* Verify non-monotonic drop across 1536 (why step_vpred_layers MUST size to max(nref, layers)!) */
+        const bool t1_sizing_ok = (n1536_f > n1600_f && n1536_nf > n1600_nf && n1024_nf > n1024_f);
+
+        q4_img_fastrpc_t *rpc = q4_img_fastrpc_open(false, NULL);
+        const bool flush_ok = (rpc != NULL &&
+                               q4_img_fastrpc_flush_dsp_l2_f32(NULL, 0x10000ULL, 16u, 3840u) == Q4_IMG_ERR_ARG &&
+                               q4_img_fastrpc_flush_dsp_l2_f32(rpc,  0ULL,       16u, 3840u) == Q4_IMG_ERR_ARG &&
+                               q4_img_fastrpc_flush_dsp_l2_f32(rpc,  (1ULL<<32), 16u, 3840u) == Q4_IMG_ERR_ARG &&
+                               q4_img_fastrpc_flush_dsp_l2_f32(rpc,  0x10000ULL,  0u, 3840u) == Q4_IMG_ERR_ARG &&
+                               q4_img_fastrpc_flush_dsp_l2_f32(rpc,  0x10000ULL, 16u, 3840u) == Q4_IMG_OK);
+        q4_img_fastrpc_close(rpc);
+
+        CHECK(flags_disjoint && t1_sizing_ok && flush_ok,
+              "[v302-13i] #2074 flag bit disjointness (12..15), non-monotonic Ming T1 sizing (1536>1600) & L2 flush helper");
+    }
 }
 
 int main(void) {

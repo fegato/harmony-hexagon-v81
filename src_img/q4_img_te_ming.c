@@ -3328,9 +3328,10 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
             rc = q4_img_stream_prefetch(st, te_file, plan.conn[0].span_off, plan.conn[0].span_bytes, 0);
         }
 
-        bool conn_slot_va_ok[2] = { false, false };
-        bool conn_x_dsp_res     = false;
-        bool conn_rope_dsp_res  = false;
+        bool   conn_slot_va_ok[2] = { false, false };
+        size_t conn_slot_cap[2]   = { 0u, 0u };
+        bool   conn_x_dsp_res     = false;
+        bool   conn_rope_dsp_res  = false;
         for (uint32_t l = 0u; l < MING_CONN_LAYERS && rc == Q4_IMG_OK; l++) {
             const ming_conn_layer_idx_t *cl = &plan.conn[l];
             const int slot = (int)(l & 1u);
@@ -3340,7 +3341,8 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                 rc = q4_img_stream_wait(st, slot, &sb);
                 te_io_ms += (double)(q4_img_now_ns() - tio0) * 1e-6;
                 if (rc != Q4_IMG_OK) break;
-                if (sb.dsp_va != 0ULL) conn_slot_va_ok[slot] = true;
+                conn_slot_va_ok[slot] = (sb.dsp_va != 0ULL);
+                conn_slot_cap[slot]   = (sb.dsp_va != 0ULL) ? sb.cap_bytes : 0u;
                 if (l + 1u < MING_CONN_LAYERS && plan.conn[l + 1u].span_bytes > 0u) {
                     (void)q4_img_stream_prefetch(st, te_file, plan.conn[l + 1u].span_off,
                                                  plan.conn[l + 1u].span_bytes, slot ^ 1);
@@ -3354,63 +3356,77 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                     rels[wi] = (size_t)(te_file->tensors[w_ids[wi]].file_offset - cl->span_off);
                 }
 
-                if (conn_fused && sb.dsp_va != 0ULL) {
-                    uint8_t *tb = (uint8_t *)ct1;
-                    te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->in_norm,   HC,   (float *)(tb + co_in));
-                    te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->post_norm, HC,   (float *)(tb + co_pn));
-                    te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->q_bias,    HC,   (float *)(tb + co_qb));
-                    te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->k_bias,    256u, (float *)(tb + co_kb));
-                    te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->v_bias,    256u, (float *)(tb + co_vb));
+                if (conn_fused) {
+                    if (sb.dsp_va != 0ULL) {
+                        uint8_t *tb = (uint8_t *)ct1;
+                        te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->in_norm,   HC,   (float *)(tb + co_in));
+                        te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->post_norm, HC,   (float *)(tb + co_pn));
+                        te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->q_bias,    HC,   (float *)(tb + co_qb));
+                        te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->k_bias,    256u, (float *)(tb + co_kb));
+                        te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->v_bias,    256u, (float *)(tb + co_vb));
 
-                    const bool want_x_out_res = (l + 1u < MING_CONN_LAYERS &&
-                                                 plan.conn[l + 1u].span_bytes > 0u &&
-                                                 conn_slot_va_ok[slot ^ 1]);
-                    q4_img_te_layer_params_t tp;
-                    memset(&tp, 0, sizeof(tp));
-                    tp.x_va          = ct1_va + co_x;
-                    tp.cos_va        = ct1_va + co_cos;
-                    tp.sin_va        = ct1_va + co_sin;
-                    tp.scratch_va    = ct1_va + co_scr;
-                    tp.scratch_bytes = (uint64_t)co_scr_sz;
-                    tp.in_norm_va    = ct1_va + co_in;
-                    tp.post_norm_va  = ct1_va + co_pn;
-                    te_fill_wref(&te_file->tensors[cl->q_w],      sb.dsp_va + rels[0], ct1_va + co_qb, sb.is_va40, &tp.w_q);
-                    te_fill_wref(&te_file->tensors[cl->k_w],      sb.dsp_va + rels[1], ct1_va + co_kb, sb.is_va40, &tp.w_k);
-                    te_fill_wref(&te_file->tensors[cl->v_w],      sb.dsp_va + rels[2], ct1_va + co_vb, sb.is_va40, &tp.w_v);
-                    te_fill_wref(&te_file->tensors[cl->o_w],      sb.dsp_va + rels[3], 0ULL,           sb.is_va40, &tp.w_o);
-                    te_fill_wref(&te_file->tensors[cl->mlp_gate], sb.dsp_va + rels[4], 0ULL,           sb.is_va40, &tp.w_gate);
-                    te_fill_wref(&te_file->tensors[cl->mlp_up],   sb.dsp_va + rels[5], 0ULL,           sb.is_va40, &tp.w_up);
-                    te_fill_wref(&te_file->tensors[cl->mlp_down], sb.dsp_va + rels[6], 0ULL,           sb.is_va40, &tp.w_down);
-                    tp.n_tok         = NQ;
-                    tp.hidden_size   = HC;
-                    tp.mlp_dim       = MING_CONN_MLP;
-                    tp.n_heads       = MING_CONN_HEADS;
-                    tp.n_kv_heads    = MING_CONN_KV_HEADS;
-                    tp.head_dim      = MING_CONN_HEAD_DIM;
-                    tp.norm_eps      = MING_TE_NORM_EPS;
-                    tp.flags         = Q4_IMG_TE_FLAG_BIDIRECTIONAL |
-                                       (conn_x_dsp_res    ? Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  : 0u) |
-                                       (want_x_out_res    ? Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT : 0u) |
-                                       (conn_rope_dsp_res ? Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  : 0u);
+                        const bool want_x_out_res = (l + 1u < MING_CONN_LAYERS &&
+                                                     plan.conn[l + 1u].span_bytes > 0u &&
+                                                     conn_slot_va_ok[slot ^ 1] &&
+                                                     plan.conn[l + 1u].span_bytes <= conn_slot_cap[slot ^ 1]);
+                        q4_img_te_layer_params_t tp;
+                        memset(&tp, 0, sizeof(tp));
+                        tp.x_va          = ct1_va + co_x;
+                        tp.cos_va        = ct1_va + co_cos;
+                        tp.sin_va        = ct1_va + co_sin;
+                        tp.scratch_va    = ct1_va + co_scr;
+                        tp.scratch_bytes = (uint64_t)co_scr_sz;
+                        tp.in_norm_va    = ct1_va + co_in;
+                        tp.post_norm_va  = ct1_va + co_pn;
+                        te_fill_wref(&te_file->tensors[cl->q_w],      sb.dsp_va + rels[0], ct1_va + co_qb, sb.is_va40, &tp.w_q);
+                        te_fill_wref(&te_file->tensors[cl->k_w],      sb.dsp_va + rels[1], ct1_va + co_kb, sb.is_va40, &tp.w_k);
+                        te_fill_wref(&te_file->tensors[cl->v_w],      sb.dsp_va + rels[2], ct1_va + co_vb, sb.is_va40, &tp.w_v);
+                        te_fill_wref(&te_file->tensors[cl->o_w],      sb.dsp_va + rels[3], 0ULL,           sb.is_va40, &tp.w_o);
+                        te_fill_wref(&te_file->tensors[cl->mlp_gate], sb.dsp_va + rels[4], 0ULL,           sb.is_va40, &tp.w_gate);
+                        te_fill_wref(&te_file->tensors[cl->mlp_up],   sb.dsp_va + rels[5], 0ULL,           sb.is_va40, &tp.w_up);
+                        te_fill_wref(&te_file->tensors[cl->mlp_down], sb.dsp_va + rels[6], 0ULL,           sb.is_va40, &tp.w_down);
+                        tp.n_tok         = NQ;
+                        tp.hidden_size   = HC;
+                        tp.mlp_dim       = MING_CONN_MLP;
+                        tp.n_heads       = MING_CONN_HEADS;
+                        tp.n_kv_heads    = MING_CONN_KV_HEADS;
+                        tp.head_dim      = MING_CONN_HEAD_DIM;
+                        tp.norm_eps      = MING_TE_NORM_EPS;
+                        tp.flags         = Q4_IMG_TE_FLAG_BIDIRECTIONAL |
+                                           (conn_x_dsp_res    ? Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  : 0u) |
+                                           (want_x_out_res    ? Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT : 0u) |
+                                           (conn_rope_dsp_res ? Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  : 0u);
 
-                    uint64_t pc = 0ULL;
-                    int trc = q4_img_fastrpc_te_layer(rpc, &tp, &pc);
-                    if (trc == Q4_IMG_OK) {
-                        if (io_pcycles) *io_pcycles += pc;
-                        conn_x_dsp_res    = want_x_out_res;
-                        conn_rope_dsp_res = true;
-                        te_cmp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
-                        continue;
+                        uint64_t pc = 0ULL;
+                        int trc = q4_img_fastrpc_te_layer(rpc, &tp, &pc);
+                        if (trc == Q4_IMG_OK) {
+                            if (io_pcycles) *io_pcycles += pc;
+                            conn_x_dsp_res    = want_x_out_res;
+                            conn_rope_dsp_res = true;
+                            te_cmp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
+                            continue;
+                        }
+                        if (trc == Q4_IMG_ERR_PREEMPTED || trc == Q4_IMG_ERR_YIELDED) {
+                            /* Leave conn_x_dsp_res intact for post-loop flush! */
+                            rc = trc;
+                            te_cmp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
+                            break;
+                        }
                     }
-                    if (trc == Q4_IMG_ERR_PREEMPTED || trc == Q4_IMG_ERR_YIELDED) {
-                        rc = trc;
-                        te_cmp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
-                        break;
+                    /* Seamless fallback (either sb.dsp_va == 0 or te_layer error): drain any
+                     * DSP-resident L2 lines before pulling ct1 -> C for per-op/CPU execution! */
+                    if (conn_x_dsp_res) {
+                        if (q4_img_fastrpc_flush_dsp_l2_f32(rpc, ct1_va + co_x, NQ, HC) != Q4_IMG_OK) {
+                            q4_img_fastrpc_release_scratch(rpc);
+                            conn_x_dsp_res = false;
+                            rc = Q4_IMG_ERR_DSP;
+                            te_cmp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
+                            break;
+                        }
+                        conn_x_dsp_res = false;
                     }
-                    /* Seamless fallback to per-op execution (DSP flushed x_va on error!) */
-                    memcpy(C, tb + co_x, (size_t)NQ * HC * sizeof(float));
+                    memcpy(C, (const uint8_t *)ct1 + co_x, (size_t)NQ * HC * sizeof(float));
                     conn_fused        = false;
-                    conn_x_dsp_res    = false;
                     conn_rope_dsp_res = false;
                 }
 
@@ -3486,6 +3502,20 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                 continue;
             }
 
+            if (conn_fused && ct1) {
+                if (conn_x_dsp_res) {
+                    if (q4_img_fastrpc_flush_dsp_l2_f32(rpc, ct1_va + co_x, NQ, HC) != Q4_IMG_OK) {
+                        q4_img_fastrpc_release_scratch(rpc);
+                        conn_x_dsp_res = false;
+                        rc = Q4_IMG_ERR_DSP;
+                        break;
+                    }
+                    conn_x_dsp_res = false;
+                }
+                memcpy(C, (const uint8_t *)ct1 + co_x, (size_t)NQ * HC * sizeof(float));
+                conn_fused        = false;
+                conn_rope_dsp_res = false;
+            }
             if (!ch_buf) {
                 ch_buf = (float *)malloc((size_t)NQ * HC * sizeof(float));
                 cQ     = (float *)malloc((size_t)NQ * HC * sizeof(float));
@@ -3539,6 +3569,12 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                 q4_img_silu_inplace(cm_g, nel);
                 for (size_t i = 0u; i < nel; i++) cm_g[i] *= cm_u[i];
                 rc = te_linear_stream(st, rpc, te_file, cl->mlp_down, NULL, cm_g, C, NQ, HC, true, io_pcycles, &te_io_ms, &te_cmp_ms);
+            }
+        }
+        if (conn_x_dsp_res && ct1) {
+            if (q4_img_fastrpc_flush_dsp_l2_f32(rpc, ct1_va + co_x, NQ, HC) != Q4_IMG_OK) {
+                q4_img_fastrpc_release_scratch(rpc);
+                if (rc == Q4_IMG_OK) rc = Q4_IMG_ERR_DSP;
             }
         }
         if (conn_fused && ct1 && rc == Q4_IMG_OK) {

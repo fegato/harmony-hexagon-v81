@@ -190,6 +190,7 @@ struct q4_img_flux2_dit {
     size_t   dsp_t1_cap;
     bool     dsp_t1_va40;
     bool     dsp_t1_failed;
+    bool     dsp_t1_dirty_poison;
 
     /* Telemetry & init RAM snapshot for <10 GB auto Path-A-strict budgeting (#2020) */
     uint64_t init_mem_total_bytes;
@@ -1846,11 +1847,15 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
         const size_t need_t1 = f2_align_up(off_scr + scr_bytes, 4096u);
 
         if (need_t1 <= 512u * 1024u * 1024u) {
-            if (d->dsp_t1_buf && d->dsp_t1_cap < need_t1) {
+            if (d->dsp_t1_buf && (d->dsp_t1_cap < need_t1 || d->dsp_t1_dirty_poison)) {
                 q4_img_fastrpc_free_buf(d->rpc, d->dsp_t1_buf, d->dsp_t1_fd, d->dsp_t1_cap, d->dsp_t1_va40);
-                d->dsp_t1_buf     = NULL;
-                d->dsp_t1_cap     = 0u;
-                d->rope_t1_synced = false;
+                d->dsp_t1_buf          = NULL;
+                d->dsp_t1_fd           = -1;
+                d->dsp_t1_va           = 0ULL;
+                d->dsp_t1_cap          = 0u;
+                d->dsp_t1_va40         = false;
+                d->dsp_t1_dirty_poison = false;
+                d->rope_t1_synced      = false;
             }
             if (!d->dsp_t1_buf) {
                 if (q4_img_fastrpc_alloc_buf(d->rpc, need_t1, false,
@@ -2118,20 +2123,30 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     rope_dsp_resident = true;
                     blk_done_fused    = true;
                 } else if (drc == Q4_IMG_ERR_PREEMPTED || drc == Q4_IMG_ERR_YIELDED) {
+                    /* Leave x_dsp_resident intact for post-loop flush in case host short-circuited! */
                     rc = drc;
-                    x_dsp_resident = false;
                     blk_done_fused = true;
                 } else {
-                    x_dsp_resident    = false;
                     rope_dsp_resident = false;
                 }
             }
             if (!blk_done_fused) {
                 if (x_in_t1) {
+                    if (x_dsp_resident) {
+                        if (q4_img_fastrpc_flush_dsp_l2_f32(d->rpc, d->dsp_t1_va + off_x, n_tot, H) != Q4_IMG_OK) {
+                            d->dsp_t1_dirty_poison = true;
+                            x_dsp_resident = false;
+                            rc = Q4_IMG_ERR_DSP;
+                            d->dsp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
+                            break;
+                        }
+                        x_dsp_resident = false;
+                    }
                     if (!x_all) x_all = (float *)malloc((size_t)n_tot * H * sizeof(float));
                     if (!x_all) { rc = Q4_IMG_ERR_OOM; break; }
                     memcpy(x_all, (const uint8_t *)d->dsp_t1_buf + off_x, (size_t)n_tot * H * sizeof(float));
-                    x_in_t1 = false;
+                    x_in_t1           = false;
+                    rope_dsp_resident = false;
                 }
                 rc = f2_run_double_block_fallback(d, db, s_host, s_va, s_va40,
                                                   x_all, n_txt,
@@ -2178,20 +2193,30 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     rope_dsp_resident = true;
                     blk_done_fused    = true;
                 } else if (src_rc == Q4_IMG_ERR_PREEMPTED || src_rc == Q4_IMG_ERR_YIELDED) {
+                    /* Leave x_dsp_resident intact for post-loop flush in case host short-circuited! */
                     rc = src_rc;
-                    x_dsp_resident = false;
                     blk_done_fused = true;
                 } else {
-                    x_dsp_resident    = false;
                     rope_dsp_resident = false;
                 }
             }
             if (!blk_done_fused) {
                 if (x_in_t1) {
+                    if (x_dsp_resident) {
+                        if (q4_img_fastrpc_flush_dsp_l2_f32(d->rpc, d->dsp_t1_va + off_x, n_tot, H) != Q4_IMG_OK) {
+                            d->dsp_t1_dirty_poison = true;
+                            x_dsp_resident = false;
+                            rc = Q4_IMG_ERR_DSP;
+                            d->dsp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
+                            break;
+                        }
+                        x_dsp_resident = false;
+                    }
                     if (!x_all) x_all = (float *)malloc((size_t)n_tot * H * sizeof(float));
                     if (!x_all) { rc = Q4_IMG_ERR_OOM; break; }
                     memcpy(x_all, (const uint8_t *)d->dsp_t1_buf + off_x, (size_t)n_tot * H * sizeof(float));
-                    x_in_t1 = false;
+                    x_in_t1           = false;
+                    rope_dsp_resident = false;
                 }
                 rc = f2_run_single_block_fallback(d, sb, s_host, s_va, s_va40,
                                                   x_all, n_tot, mod_sgl, cos_tab, sin_tab, eps, io_pcycles);
@@ -2203,6 +2228,25 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
     if (cur_io_mode != F2_IO_NONE) {
         (void)f2_io_wait_ex(&d->io, NULL, NULL, NULL, NULL);
         cur_io_mode = F2_IO_NONE;
+    }
+
+    /* Drain any DSP-resident L2 lines left by an early break (IO/prefetch error, OOM, preempt,
+     * yield) before persistent dsp_t1_buf can be reused on the next step (NG-QURT-DCINVA-FLUSH). */
+    if (x_dsp_resident && d->dsp_t1_buf) {
+        if (q4_img_fastrpc_flush_dsp_l2_f32(d->rpc, d->dsp_t1_va + off_x, n_tot, H) != Q4_IMG_OK) {
+            d->dsp_t1_dirty_poison = true;
+            if (rc == Q4_IMG_OK) rc = Q4_IMG_ERR_DSP;
+        }
+    }
+    if (d->dsp_t1_dirty_poison && d->dsp_t1_buf) {
+        q4_img_fastrpc_free_buf(d->rpc, d->dsp_t1_buf, d->dsp_t1_fd, d->dsp_t1_cap, d->dsp_t1_va40);
+        d->dsp_t1_buf          = NULL;
+        d->dsp_t1_fd           = -1;
+        d->dsp_t1_va           = 0ULL;
+        d->dsp_t1_cap          = 0u;
+        d->dsp_t1_va40         = false;
+        d->dsp_t1_dirty_poison = false;
+        d->rope_t1_synced      = false;
     }
 
     /* 6. Pull target image tokens [n_txt .. n_txt + n_img_target - 1] -> AdaLNContinuous -> proj_out */

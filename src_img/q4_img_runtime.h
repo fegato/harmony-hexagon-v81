@@ -59,19 +59,42 @@ typedef enum q4_img_rc_e {
 #endif
 
 /* v3.0.2 Inter-layer DSP L2 residency & DSP-side mask zeroing flags
- * (1:1 mirror of dsp_img/q4_img_internal.h, free bits 8..11 of block params.flags). */
+ * (1:1 mirror of dsp_img/q4_img_internal.h, free bits 12..15 of block params.flags;
+ * strictly disjoint from Q4_IMG_OP_FLAG_* [0..5], Q4_IMG_S3_FLAG_MOD_PREACT [8],
+ * Q4_IMG_TE_FLAG_BIDIRECTIONAL [9], and Q4_IMG_TE_VALID_KV_MASK [16..31]). */
 #ifndef Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT
-#  define Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  (1u << 8)
+#  define Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  (1u << 12)
 #endif
 #ifndef Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT
-#  define Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT (1u << 9)
+#  define Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT (1u << 13)
 #endif
 #ifndef Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT
-#  define Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  (1u << 10)
+#  define Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  (1u << 14)
 #endif
 #ifndef Q4_IMG_BLK_FLAG_ZERO_MASKED_X
-#  define Q4_IMG_BLK_FLAG_ZERO_MASKED_X      (1u << 11)
+#  define Q4_IMG_BLK_FLAG_ZERO_MASKED_X      (1u << 15)
 #endif
+
+Q4_IMG_STATIC_ASSERT(
+    ((Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  |
+      Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT |
+      Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  |
+      Q4_IMG_BLK_FLAG_ZERO_MASKED_X) &
+     (Q4_IMG_OP_FLAG_REF_C | Q4_IMG_OP_FLAG_ACCUM_Y | Q4_IMG_OP_FLAG_SWIGLU |
+      Q4_IMG_OP_FLAG_NORM_P1 | Q4_IMG_OP_FLAG_SAGE_INT8_QK |
+      Q4_IMG_S3_FLAG_MOD_PREACT | Q4_IMG_TE_FLAG_BIDIRECTIONAL |
+      Q4_IMG_TE_VALID_KV_MASK)) == 0u,
+    "Host Q4_IMG_BLK_FLAG_* must not collide with any q4_img_format.h flag");
+Q4_IMG_STATIC_ASSERT(
+    (Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  |
+     Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT |
+     Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  |
+     Q4_IMG_BLK_FLAG_ZERO_MASKED_X) ==
+    (Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  +
+     Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT +
+     Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  +
+     Q4_IMG_BLK_FLAG_ZERO_MASKED_X),
+    "Host Q4_IMG_BLK_FLAG_* bits must be mutually distinct");
 
 /* Default 2-buffer async O_DIRECT block streaming chunk size (ComfyUI-GGUF#489) */
 #define Q4_IMG_STREAM_CHUNK_BYTES   (8u * 1024u * 1024u)
@@ -795,6 +818,13 @@ int               q4_img_fastrpc_moe_chunk(q4_img_fastrpc_t *rpc,
 int               q4_img_fastrpc_ocr_reader_run(q4_img_fastrpc_t *rpc,
                                                 const q4_img_ocr_reader_params_t *p,
                                                 uint64_t *out_pcycles);
+/* Flush+invalidate dirty DSP L2 lines for a 32-bit T1 FP32 [n_rows, row_floats] buffer
+ * left DSP-resident by a prior Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT block. Bypasses host
+ * yield/preempt gating so dirty L2 lines are drained on any error/fallback/preempt exit. */
+int               q4_img_fastrpc_flush_dsp_l2_f32(q4_img_fastrpc_t *rpc,
+                                                  uint64_t dsp_va,
+                                                  uint32_t n_rows,
+                                                  uint32_t row_floats);
 /* v2.1 Step-boundary VTCM yield/resume & zero-overhead preemption control */
 int               q4_img_fastrpc_yield_vtcm(q4_img_fastrpc_t *rpc,
                                             uint32_t flags,
@@ -846,6 +876,9 @@ void     q4_img_ming_dit_get_caption_state(const q4_img_ming_dit_t *d,
                                            uint32_t *out_n_valid,
                                            uint32_t *out_n_pad);
 bool     q4_img_ming_dit_cap_proj_resident(const q4_img_ming_dit_t *d);
+size_t   q4_img_ming_dit_calc_t1_need_bytes(uint32_t n_tok,
+                                            bool can_fuse_swiglu,
+                                            bool has_mask);
 int      q4_img_ming_dit_set_layer_count(q4_img_ming_dit_t *d, uint32_t g_cnt);
 uint32_t q4_img_ming_dit_get_layer_count(const q4_img_ming_dit_t *d);
 int      q4_img_ming_dit_prepare_caption(q4_img_ming_dit_t *d,

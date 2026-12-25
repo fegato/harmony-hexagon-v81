@@ -77,12 +77,35 @@ static inline uint32_t q4_img_vtcm_tier(size_t overlay_bytes) {
 /* v2.1 Shared GEMM epilogue flag (uses free bit 5 in q4_img_gemm_params_t.flags). */
 #define Q4_IMG_OP_FLAG_GELU_APPROX        (1u << 5)  /* L1D-fused tanh-approx GELU epilogue */
 
-/* v3.0.2 Inter-layer DSP L2 residency & DSP-side mask zeroing flags (free bits 8..11
- * across s3_block, double_block, single_block, and te_layer params.flags). */
-#define Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  (1u << 8)  /* Input x/img/txt already coherent in DSP L2 */
-#define Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT (1u << 9)  /* Keep output x/img/txt in DSP L2 on Q4_OK */
-#define Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  (1u << 10) /* cos/sin/kv_mask unchanged in DSP L2 */
-#define Q4_IMG_BLK_FLAG_ZERO_MASKED_X      (1u << 11) /* S3-DiT: zero rows where kv_mask[t]==0 on DSP */
+/* v3.0.2 Inter-layer DSP L2 residency & DSP-side mask zeroing flags (free bits 12..15
+ * across s3_block, double_block, single_block, and te_layer params.flags; strictly
+ * disjoint from Q4_IMG_OP_FLAG_* [0..5], Q4_IMG_S3_FLAG_MOD_PREACT [8],
+ * Q4_IMG_TE_FLAG_BIDIRECTIONAL [9], and Q4_IMG_TE_VALID_KV_MASK [16..31]). */
+#define Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  (1u << 12) /* Input x/img/txt already coherent in DSP L2 */
+#define Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT (1u << 13) /* Keep output x/img/txt in DSP L2 on Q4_OK */
+#define Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  (1u << 14) /* cos/sin/kv_mask unchanged in DSP L2 */
+#define Q4_IMG_BLK_FLAG_ZERO_MASKED_X      (1u << 15) /* S3-DiT: zero rows where kv_mask[t]==0 on DSP */
+
+#define Q4_IMG_BLK_FLAGS_ALL \
+    (Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  | \
+     Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT | \
+     Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  | \
+     Q4_IMG_BLK_FLAG_ZERO_MASKED_X)
+
+Q4_IMG_STATIC_ASSERT(
+    (Q4_IMG_BLK_FLAGS_ALL &
+     (Q4_IMG_OP_FLAG_REF_C | Q4_IMG_OP_FLAG_ACCUM_Y | Q4_IMG_OP_FLAG_SWIGLU |
+      Q4_IMG_OP_FLAG_NORM_P1 | Q4_IMG_OP_FLAG_SAGE_INT8_QK | Q4_IMG_OP_FLAG_GELU_APPROX |
+      Q4_IMG_S3_FLAG_MOD_PREACT | Q4_IMG_TE_FLAG_BIDIRECTIONAL |
+      Q4_IMG_TE_VALID_KV_MASK)) == 0u,
+    "Q4_IMG_BLK_FLAG_* must not collide with any q4_img_format.h or DSP op flag");
+Q4_IMG_STATIC_ASSERT(
+    Q4_IMG_BLK_FLAGS_ALL ==
+    (Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  +
+     Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT +
+     Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  +
+     Q4_IMG_BLK_FLAG_ZERO_MASKED_X),
+    "Q4_IMG_BLK_FLAG_* bits must be mutually distinct");
 
 typedef struct q4_img_session_s q4_img_session_t;
 

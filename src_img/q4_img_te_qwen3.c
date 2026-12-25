@@ -676,20 +676,29 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
                 rope_dsp_resident = true;
                 layer_done_dsp    = true;
             } else if (trc == Q4_IMG_ERR_PREEMPTED || trc == Q4_IMG_ERR_YIELDED) {
+                /* Leave x_dsp_resident intact for post-loop flush in case host short-circuited! */
                 rc = trc;
-                x_dsp_resident = false;
                 layer_done_dsp = true;
-            } else {
-                /* Seamless fallback: DSP flushed x_va on error; pull current X back to host */
-                memcpy(X, (uint8_t *)t1_buf + off_x, x_elems * sizeof(float));
-                can_fused_dsp     = false;
-                x_lives_in_t1     = false;
-                x_dsp_resident    = false;
-                rope_dsp_resident = false;
             }
         }
 
         if (!layer_done_dsp) {
+            if (x_lives_in_t1 && t1_buf) {
+                /* Drain any DSP-resident L2 lines before pulling X back to host CPU */
+                if (x_dsp_resident) {
+                    if (q4_img_fastrpc_flush_dsp_l2_f32(rpc, t1_va + off_x, n_tok, QWEN3_TE_DIM) != Q4_IMG_OK) {
+                        x_dsp_resident = false;
+                        rc = Q4_IMG_ERR_DSP;
+                        te_cmp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
+                        break;
+                    }
+                    x_dsp_resident = false;
+                }
+                memcpy(X, (uint8_t *)t1_buf + off_x, x_elems * sizeof(float));
+                can_fused_dsp     = false;
+                x_lives_in_t1     = false;
+                rope_dsp_resident = false;
+            }
             if (!h_buf) {
                 h_buf = (float *)malloc((size_t)n_tok   * QWEN3_TE_DIM     * sizeof(float));
                 Q     = (float *)malloc((size_t)n_tok   * QWEN3_TE_Q_DIM   * sizeof(float));
@@ -792,6 +801,14 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
 
     (void)qwen3_io_wait(&io);
     qwen3_io_destroy(&io);
+    /* Drain any DSP-resident L2 lines left by an early break (IO error, preempt, yield)
+     * before freeing t1_buf (NG-QURT-DCINVA-FLUSH). */
+    if (x_dsp_resident && t1_buf) {
+        if (q4_img_fastrpc_flush_dsp_l2_f32(rpc, t1_va + off_x, n_tok, QWEN3_TE_DIM) != Q4_IMG_OK &&
+            rc == Q4_IMG_OK) {
+            rc = Q4_IMG_ERR_DSP;
+        }
+    }
     free(h_buf); free(Q); free(K); free(V); free(O); free(G); free(U);
     if (t1_buf) q4_img_fastrpc_free_buf(rpc, t1_buf, t1_fd, t1_cap, t1_va40);
     qwen3_slab_free(dsp_active ? rpc : NULL, &slabs[0]);
