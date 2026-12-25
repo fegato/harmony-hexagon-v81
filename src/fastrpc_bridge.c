@@ -284,6 +284,22 @@ const char *q4_qtype_name(uint16_t qt) {
         case Q4_QT_ENGRAM_P4K_I8:       return "ENGRAM_P4K_I8";
         case Q4_QT_ENGRAM_P4K_Q4_LLOYD: return "ENGRAM_P4K_Q4_LLOYD";
         case Q4_QT_ENGRAM_P4K_Q4_SYM:   return "ENGRAM_P4K_Q4_SYM";
+        case Q4_QT_HVX_FITQ2_FQ0P5:     return "HVX_FITQ2_FQ0P5";
+        case Q4_QT_HVX_FITQ2_FQ0P75:    return "HVX_FITQ2_FQ0P75";
+        case Q4_QT_HVX_FITQ2_FQ1:       return "HVX_FITQ2_FQ1";
+        case Q4_QT_HVX_FITQ2_FQ1P25:    return "HVX_FITQ2_FQ1P25";
+        case Q4_QT_HVX_FITQ2_FQ1P5:     return "HVX_FITQ2_FQ1P5";
+        case Q4_QT_HVX_FITQ2_FQ1P75:    return "HVX_FITQ2_FQ1P75";
+        case Q4_QT_HVX_FITQ2_FQ2:       return "HVX_FITQ2_FQ2";
+        case Q4_QT_HVX_FITQ2_FQ2P5:     return "HVX_FITQ2_FQ2P5";
+        case Q4_QT_HVX_FITQ2_FQ3:       return "HVX_FITQ2_FQ3";
+        case Q4_QT_HVX_FITQ2_FQ3P5:     return "HVX_FITQ2_FQ3P5";
+        case Q4_QT_HVX_FITQ2_FQ4:       return "HVX_FITQ2_FQ4";
+        case Q4_QT_HVX_FITQ2_FQ4P5:     return "HVX_FITQ2_FQ4P5";
+        case Q4_QT_HVX_FITQ2_FQ5:       return "HVX_FITQ2_FQ5";
+        case Q4_QT_HVX_FITQ2_FQ5P5:     return "HVX_FITQ2_FQ5P5";
+        case Q4_QT_HVX_FITQ2_FQ6:       return "HVX_FITQ2_FQ6";
+        case Q4_QT_HVX_FITQ2_PLAIN8:    return "HVX_FITQ2_PLAIN8";
         default:                       return "UNKNOWN";
     }
 }
@@ -299,6 +315,7 @@ const char *q4_layout_name(uint8_t layout) {
         case Q4_LAYOUT_HVX_TRELLIS32: return "HVX_TRELLIS32";
         case Q4_LAYOUT_HVX_FITQ32:    return "HVX_FITQ32";
         case Q4_LAYOUT_HVX_P12:       return "HVX_P12";
+        case Q4_LAYOUT_HVX_FITQ2_32:  return "HVX_FITQ2_32";
         default:                      return "UNKNOWN";
     }
 }
