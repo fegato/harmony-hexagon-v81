@@ -3000,6 +3000,76 @@ static void test_v301_hardening_and_fixes(void) {
         CHECK(dctx != NULL, "#128§5 q4_ocr_dsp_create owns dsp_lib_dir copy cleanly");
         q4_ocr_dsp_destroy(dctx);
     }
+
+    /* 4f-9. #136 E-3 fuzz regressions: 0-byte stored DEFLATE block UB & 16-bit DQT JPEG DC overflow */
+    {
+        /* 0-byte stored DEFLATE block (bfinal=0,btype=0,len=0,nlen=0xFFFF) before 2x2 RGB block */
+        uint8_t raw[14];
+        memset(raw, 0, sizeof(raw));
+        raw[1] = 0x10u; raw[2] = 0x20u; raw[3] = 0x30u;
+        raw[11] = 0xD0u; raw[12] = 0xE0u; raw[13] = 0xF0u;
+        uint8_t zbuf[30];
+        zbuf[0] = 0x78u; zbuf[1] = 0x01u;
+        zbuf[2] = 0x00u; zbuf[3] = 0x00u; zbuf[4] = 0x00u; zbuf[5] = 0xFFu; zbuf[6] = 0xFFu;
+        zbuf[7] = 0x01u; zbuf[8] = 14u;   zbuf[9] = 0u;    zbuf[10] = (uint8_t)~14u; zbuf[11] = 0xFFu;
+        memcpy(zbuf + 12u, raw, 14u);
+        uint32_t s1 = 1u, s2 = 0u;
+        for (size_t i = 0u; i < 14u; i++) { s1 = (s1 + raw[i]) % 65521u; s2 = (s2 + s1) % 65521u; }
+        wr_be32_buf(zbuf + 26u, (s2 << 16) | s1);
+
+        uint8_t png[256];
+        size_t plen = build_test_png_raw_idat(png, 2u, 2u, 8u, 2u, 0u, NULL, 0u, NULL, 0u, zbuf, 30u);
+        uint8_t *rgba_o = NULL;
+        uint32_t ow = 0u, oh = 0u;
+        int rc_z = q4_ocr_decode_png_mem(png, plen, &rgba_o, &ow, &oh);
+        bool z_ok = (rc_z == Q4_OCR_OK && rgba_o != NULL && ow == 2u && oh == 2u &&
+                     rgba_o[0] == 0x10u && rgba_o[1] == 0x20u && rgba_o[2] == 0x30u &&
+                     rgba_o[12] == 0xD0u && rgba_o[13] == 0xE0u && rgba_o[14] == 0xF0u);
+        free(rgba_o);
+        CHECK(z_ok, "#136 inflate_zlib decodes leading 0-byte stored DEFLATE block with 0 UBSan NULL memcpy");
+
+        /* 16-bit DQT (qt[0]=65535) + 20 MCUs of +2047 DC delta -> dc_pred*qt[0] > INT32_MAX (0 UBSan) */
+        uint8_t jpg[512];
+        size_t jp = 0u;
+        jpg[jp++] = 0xFFu; jpg[jp++] = 0xD8u; /* SOI */
+        jpg[jp++] = 0xFFu; jpg[jp++] = 0xDBu; jpg[jp++] = 0x00u; jpg[jp++] = 131u; /* 16-bit DQT */
+        jpg[jp++] = 0x10u; /* pq=1, tq=0 */
+        for (int k = 0; k < 64; k++) { jpg[jp++] = 0xFFu; jpg[jp++] = 0xFFu; }
+        /* DHT DC 0: 1-bit '0' -> cat=11 */
+        jpg[jp++] = 0xFFu; jpg[jp++] = 0xC4u; jpg[jp++] = 0x00u; jpg[jp++] = 20u;
+        jpg[jp++] = 0x00u;
+        uint8_t dcb[16] = { 1u, 0 };
+        memcpy(jpg + jp, dcb, 16u); jp += 16u;
+        jpg[jp++] = 11u;
+        /* DHT AC 0: 1-bit '0' -> EOB 0x00 */
+        jpg[jp++] = 0xFFu; jpg[jp++] = 0xC4u; jpg[jp++] = 0x00u; jpg[jp++] = 20u;
+        jpg[jp++] = 0x10u;
+        uint8_t acb[16] = { 1u, 0 };
+        memcpy(jpg + jp, acb, 16u); jp += 16u;
+        jpg[jp++] = 0x00u;
+        /* SOF0: 160x8 (20 MCUs), 1 comp */
+        jpg[jp++] = 0xFFu; jpg[jp++] = 0xC0u; jpg[jp++] = 0x00u; jpg[jp++] = 11u;
+        jpg[jp++] = 8u; jpg[jp++] = 0u; jpg[jp++] = 8u; jpg[jp++] = 0u; jpg[jp++] = 160u;
+        jpg[jp++] = 1u; jpg[jp++] = 1u; jpg[jp++] = 0x11u; jpg[jp++] = 0u;
+        /* SOS */
+        jpg[jp++] = 0xFFu; jpg[jp++] = 0xDAu; jpg[jp++] = 0x00u; jpg[jp++] = 8u;
+        jpg[jp++] = 1u; jpg[jp++] = 1u; jpg[jp++] = 0x00u; jpg[jp++] = 0u; jpg[jp++] = 63u; jpg[jp++] = 0u;
+        t_bitw_t jbw = { jpg, jp, 0u, 0 };
+        for (int m = 0; m < 20; m++) {
+            t_jpg_bw_msb(&jbw, 0u, 1);      /* cat=11 */
+            t_jpg_bw_msb(&jbw, 0x7FFu, 11); /* +2047 */
+            t_jpg_bw_msb(&jbw, 0u, 1);      /* AC EOB */
+        }
+        if (jbw.bc > 0) t_jpg_bw_msb(&jbw, (1u << (8 - jbw.bc)) - 1u, 8 - jbw.bc);
+        jp = jbw.pos;
+        jpg[jp++] = 0xFFu; jpg[jp++] = 0xD9u; /* EOI */
+
+        rgba_o = NULL; ow = 0u; oh = 0u;
+        int rc_j = q4_ocr_decode_jpeg_mem(jpg, jp, &rgba_o, &ow, &oh);
+        bool j_ok = (rc_j == Q4_OCR_OK && rgba_o != NULL && ow == 160u && oh == 8u);
+        free(rgba_o);
+        CHECK(j_ok, "#136 q4_ocr_decode_jpeg_mem handles 16-bit DQT DC-overflow scan with 0 UBSan signed overflow");
+    }
 }
 
 /* =========================================================================

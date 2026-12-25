@@ -283,3 +283,19 @@ jobs:
           print("hw_quant/ocr headless hygiene & CLI help check: PASS")
           PYEOF
           fi
+
+  asan-ubsan-fuzz:
+    name: ASan + LSan + UBSan Adversarial Fuzz Suite (10 Targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run 10-target ASan + LSan + UBSan container, codec & HTTP fuzz harness
+        run: |
+          bash tests/run_asan_ubsan_gate.sh --cc clang --suites fuzz --fuzz-iters 2000
