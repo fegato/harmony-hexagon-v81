@@ -420,6 +420,10 @@ void q4_img_hvx_attn_oacc_slice_v81(const void *oc_half_rp0, const float *sc_v_1
                                     uint32_t o_dst_stride_b);
 void q4_img_hvx_attn_sm4_packp_sage_v81(const q4_img_attn_sm_arg_t *arg);
 void q4_img_hvx_attn_sm4_packp_fp16_v81(const q4_img_attn_sm_arg_t *arg);
+void q4_img_hvx_exp2_f16_le0_x2_v81(const uint16_t *x0_64, const uint16_t *x1_64,
+                                    uint16_t *p0_64, uint16_t *p1_64);
+void q4_img_hvx_fp8_sanitize_scales_f32_v81(float *dst, const float *src,
+                                            float mul, uint32_t n_mult32);
 float q4_img_hvx_fwht64_sign_quant_u8_v81(const float *src_f32, uint8_t *dst_u8,
                                           float *l1_tmp_f32,
                                           const uint32_t *sign_masks_64_or_null,

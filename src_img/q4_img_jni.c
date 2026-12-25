@@ -294,6 +294,9 @@ static jint jni_image_generate_impl(JNIEnv  *env,
     req.out_png_path   = out_path;
     req.progress_cb    = has_cb ? jni_progress_trampoline : NULL;
     req.progress_user  = has_cb ? &jctx : NULL;
+    /* Honor Android 8 GB / memory-tier env overrides (HARMONY_IMG_DIT_CACHE_MB,
+     * HARMONY_IMG_DISABLE_GPU_VAE) end-to-end while keeping auto-detect fallback. */
+    q4_img_gen_req_apply_env_overrides(&req);
 
     q4_img_gen_stats_t stats;
     int rc = q4_img_engine_generate(eng, &req, &stats);
@@ -307,10 +310,11 @@ static jint jni_image_generate_impl(JNIEnv  *env,
     pthread_cond_broadcast(&g_img_cv);
     pthread_mutex_unlock(&g_img_mu);
 
-    IMG_LOGI("nativeImageGenerate rc=%d steps=%u layers=%u vis=%d total=%.1f ms (te=%.1f dit=%.1f vae=%.1f)",
+    IMG_LOGI("nativeImageGenerate rc=%d steps=%u layers=%u vis=%d cache_mb=%d no_gpu_vae=%d total=%.1f ms (te=%.1f dit=%.1f vae=%.1f)",
              rc, stats.steps_completed,
              (stats.layers_generated > 0u) ? stats.layers_generated : 1u,
              stats.te_used_vision ? 1 : 0,
+             (int)req.dit_cache_mb, req.disable_gpu_vae ? 1 : 0,
              stats.total_ms, stats.stage1_te_ms, stats.stage2_dit_ms, stats.stage3_vae_ms);
     return (jint)rc;
 }

@@ -5538,15 +5538,192 @@ static int test_v302_dsp_perf_kernels(q4_img_session_t *sess) {
     return fails;
 }
 
+/* =========================================================================
+ * Test 12: Moonshot I1 (vlut16 exp2_f16_le0_x2 65,536-pattern exhaustive +
+ *          direct interleaved S->P) & I3 (Vectorized FP8_E4M3 Finite-Scale Guard)
+ * ========================================================================= */
+static int test_v7_moonshot_dsp_kernels(q4_img_session_t *sess) {
+    int fails = 0;
+
+    /* 12a. Exhaustive 65,536-pattern FP16 verification of q4_img_hvx_exp2_f16_le0_x2_v81:
+     *   - Exact max_rel_err <= 0.001 (0.088%) on [-14.0, 0.0]
+     *   - 0 NaN/Inf outputs across ALL 65,536 patterns (incl. all 2,046 qNaN/sNaN & +/-Inf!)
+     *   - 0 negative outputs, 0 subnormal outputs (< 0x0400 flushed cleanly to 0x0000)
+     *   - All x >= 0 (incl. +Inf) clamp cleanly to 1.0h (0x3C00) */
+    {
+        uint16_t x0[64] __attribute__((aligned(128)));
+        uint16_t x1[64] __attribute__((aligned(128)));
+        uint16_t p0[64] __attribute__((aligned(128)));
+        uint16_t p1[64] __attribute__((aligned(128)));
+        double max_rel = 0.0;
+        int bad_nan = 0, bad_neg = 0, bad_sub = 0, bad_pos = 0, bad_under = 0;
+        unsigned long long cyc_tot = 0ULL;
+
+        for (uint32_t base = 0u; base < 65536u; base += 128u) {
+            for (uint32_t i = 0u; i < 64u; i++) {
+                x0[i] = (uint16_t)(base + i);
+                x1[i] = (uint16_t)(base + 64u + i);
+            }
+            unsigned long long c0 = hexagon_sim_read_pcycles();
+            q4_img_hvx_exp2_f16_le0_x2_v81(x0, x1, p0, p1);
+            cyc_tot += hexagon_sim_read_pcycles() - c0;
+
+            for (uint32_t i = 0u; i < 128u; i++) {
+                const uint16_t xin = (uint16_t)(base + i);
+                const uint16_t pout = (i < 64u) ? p0[i] : p1[i - 64u];
+                const uint16_t exp_u = (pout >> 10) & 0x1Fu;
+                if (exp_u == 0x1Fu) bad_nan++;
+                if ((pout & 0x8000u) != 0u) bad_neg++;
+                if (pout != 0u && pout < 0x0400u) bad_sub++;
+
+                const uint16_t in_exp = (xin >> 10) & 0x1Fu;
+                const uint16_t in_man = xin & 0x03FFu;
+                if (in_exp == 0x1Fu && in_man != 0u) {
+                    /* Every +/-NaN MUST clamp to exact 0x0000 (0/2046 leaks!) */
+                    if (pout != 0u) bad_nan++;
+                } else if (xin == 0xFC00u) {
+                    /* -Inf MUST map to 0x0000 */
+                    if (pout != 0u) bad_under++;
+                } else if ((xin & 0x8000u) == 0u || xin == 0x8000u) {
+                    /* All x >= 0 (incl. +0, -0, +Inf) -> 1.0h (0x3C00) */
+                    if (pout != 0x3C00u) bad_pos++;
+                } else {
+                    const float xf = g_f16_lut[xin];
+                    if (xf >= -14.0f && xf <= 0.0f) {
+                        const double ref = pow(2.0, (double)xf);
+                        const double got = (double)g_f16_lut[pout];
+                        const double rel = fabs(got - ref) / ref;
+                        if (rel > max_rel) max_rel = rel;
+                    } else if (xf < -14.0f) {
+                        if (pout != 0u) bad_under++;
+                    }
+                }
+            }
+        }
+        const int ok = (bad_nan == 0 && bad_neg == 0 && bad_sub == 0 &&
+                        bad_pos == 0 && bad_under == 0 && max_rel <= 0.001);
+        printf("[V7-I1] %-25s 65536-pat max_rel=%.5f%% nan=%d sub=%d pos=%d und=%d cyc/128=%.1f %s\n",
+               "VLUT16_EXP2_F16_EXHAUST", max_rel * 100.0,
+               bad_nan, bad_sub, bad_pos, bad_under, (double)cyc_tot / 512.0,
+               ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
+    /* 12b. Vectorized FP8_E4M3 Finite-Scale Guard across HVX sanitizer, W8A8 bias,
+     *      FP8 W8A8 HMX, FP8 per-group-64 FP16-HMX, and REF-C (NaN, +/-Inf, FLT_MAX overflow!) */
+    {
+        /* Direct HVX sanitizer test */
+        float s_in[64]  __attribute__((aligned(128)));
+        float s_out[64] __attribute__((aligned(128)));
+        for (uint32_t i = 0u; i < 64u; i++) s_in[i] = 0.01f * (float)(i + 1u);
+        s_in[0]  = NAN;
+        s_in[1]  = INFINITY;
+        s_in[2]  = -INFINITY;
+        s_in[3]  = FLT_MAX;   /* overflows * 256.0f -> must become 0.0f */
+        s_in[4]  = -FLT_MAX;  /* overflows * 256.0f -> must become 0.0f */
+        s_in[33] = NAN;
+        s_in[34] = FLT_MAX;
+        q4_img_hvx_fp8_sanitize_scales_f32_v81(s_out, s_in, 256.0f, 64u);
+        int san_bad = 0;
+        for (uint32_t i = 0u; i < 64u; i++) {
+            const int is_poison = (i <= 4u || i == 33u || i == 34u);
+            if (!isfinite(s_out[i])) san_bad++;
+            if (is_poison && s_out[i] != 0.0f) san_bad++;
+            if (!is_poison && fabsf(s_out[i] - s_in[i] * 256.0f) > 1e-5f) san_bad++;
+        }
+        /* Also test non-finite multiplier -> all outputs 0.0f */
+        q4_img_hvx_fp8_sanitize_scales_f32_v81(s_out, s_in, INFINITY, 64u);
+        for (uint32_t i = 0u; i < 64u; i++) {
+            if (!isfinite(s_out[i]) || s_out[i] != 0.0f) san_bad++;
+        }
+
+        /* End-to-end FP8_E4M3 GEMM with poisoned scales: per-row W8A8 & per-group-64 FP16-HMX! */
+        const uint32_t M = 64u, N = 64u, K = 128u;
+        float   *X     = (float   *)memalign(128u, (size_t)M * K * sizeof(float));
+        float   *Y_hmx = (float   *)memalign(128u, (size_t)M * N * sizeof(float));
+        float   *Y_ref = (float   *)memalign(128u, (size_t)M * N * sizeof(float));
+        uint8_t *W_fp8 = (uint8_t *)memalign(128u, (size_t)N * K);
+        float   *sc_pr = (float   *)memalign(128u, (size_t)N * sizeof(float));
+        float   *sc_g  = (float   *)memalign(128u, (size_t)N * (K >> 6) * sizeof(float));
+        for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = rng_f32(-1.0f, 1.0f);
+        for (size_t i = 0u; i < (size_t)N * K; i++) W_fp8[i] = (uint8_t)((i * 37u + 11u) & 0x7Eu);
+        for (uint32_t n = 0u; n < N; n++) sc_pr[n] = 0.02f + 0.001f * (float)n;
+        sc_pr[0] = NAN; sc_pr[1] = INFINITY; sc_pr[2] = -INFINITY; sc_pr[3] = FLT_MAX; sc_pr[32] = -FLT_MAX;
+        for (uint32_t i = 0u; i < N * (K >> 6); i++) sc_g[i] = 0.03f;
+        sc_g[0] = NAN; sc_g[1] = FLT_MAX; sc_g[5] = INFINITY; sc_g[65] = -INFINITY;
+
+        /* Path 1: Per-row FP8 W8A8 HMX (uses q4_hvx_fill_i8_bias_hilo_f32_v81!) */
+        const size_t sc_off = ((size_t)N * K + 127u) & ~(size_t)127u;
+        uint8_t *W_pack_pr = (uint8_t *)memalign(128u, sc_off + (size_t)N * sizeof(float));
+        memcpy(W_pack_pr, W_fp8, (size_t)N * K);
+        memcpy(W_pack_pr + sc_off, sc_pr, (size_t)N * sizeof(float));
+
+        q4_img_gemm_params_t gp;
+        memset(&gp, 0, sizeof(gp));
+        gp.w.base_va64   = (uint64_t)(uintptr_t)W_pack_pr;
+        gp.w.n_rows      = N;
+        gp.w.k_cols      = K;
+        gp.w.qtype       = Q4_IMG_QT_FP8_E4M3;
+        gp.w.layout_mode = Q4_LAYOUT_ROW_MAJOR;
+        gp.w.scale_group = 0u;
+        gp.x_va          = (uint64_t)(uintptr_t)X;
+        gp.m_tokens      = M;
+        gp.y_stride      = N;
+        gp.y_va = (uint64_t)(uintptr_t)Y_ref; gp.flags = Q4_IMG_OP_FLAG_REF_C;
+        int rc1r = q4_img_gemm_run(sess, &gp);
+        gp.y_va = (uint64_t)(uintptr_t)Y_hmx; gp.flags = 0u;
+        int rc1h = q4_img_gemm_run(sess, &gp);
+
+        double cos1 = 0.0; float merr1 = 0.0f; int nan1 = 0;
+        compute_metrics(Y_hmx, Y_ref, (size_t)M * N, &cos1, &merr1, &nan1);
+        int zero_bad1 = 0;
+        for (uint32_t m = 0u; m < M; m++) {
+            const uint32_t bad_cols[5] = { 0u, 1u, 2u, 3u, 32u };
+            for (int bi = 0; bi < 5; bi++) {
+                if (Y_hmx[m * N + bad_cols[bi]] != 0.0f || Y_ref[m * N + bad_cols[bi]] != 0.0f) zero_bad1++;
+            }
+        }
+
+        /* Path 2: Per-group-64 FP8 -> FP16 HMX (uses q4_img_hvx_fp8_sanitize_scales_f32_v81!) */
+        uint8_t *W_pack_g = (uint8_t *)memalign(128u, sc_off + (size_t)N * (K >> 6) * sizeof(float));
+        memcpy(W_pack_g, W_fp8, (size_t)N * K);
+        memcpy(W_pack_g + sc_off, sc_g, (size_t)N * (K >> 6) * sizeof(float));
+        gp.w.base_va64   = (uint64_t)(uintptr_t)W_pack_g;
+        gp.w.scale_group = 64u;
+        gp.y_va = (uint64_t)(uintptr_t)Y_ref; gp.flags = Q4_IMG_OP_FLAG_REF_C;
+        int rc2r = q4_img_gemm_run(sess, &gp);
+        gp.y_va = (uint64_t)(uintptr_t)Y_hmx; gp.flags = 0u;
+        int rc2h = q4_img_gemm_run(sess, &gp);
+        double cos2 = 0.0; float merr2 = 0.0f; int nan2 = 0;
+        compute_metrics(Y_hmx, Y_ref, (size_t)M * N, &cos2, &merr2, &nan2);
+
+        const int ok = (san_bad == 0 && rc1r == Q4_OK && rc1h == Q4_OK &&
+                        rc2r == Q4_OK && rc2h == Q4_OK &&
+                        nan1 == 0 && nan2 == 0 && zero_bad1 == 0 &&
+                        cos1 >= 0.9990 && cos2 >= 0.9999);
+        printf("[V7-I3] %-25s san_bad=%d nan=%d/%d zbad=%d cos_w8a8=%.6f cos_g64=%.6f %s\n",
+               "FP8_FINITE_SCALE_GUARD", san_bad, nan1, nan2, zero_bad1, cos1, cos2,
+               ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+
+        free(W_pack_g); free(W_pack_pr); free(sc_g); free(sc_pr);
+        free(W_fp8); free(Y_ref); free(Y_hmx); free(X);
+    }
+
+    return fails;
+}
+
 int main(int argc, char **argv) {
     int ocr_only  = 0;
     int vid_only  = 0;
     int v85_only  = 0;
+    int v7_only   = 0;
     int core_only = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--ocr-only") == 0)  ocr_only  = 1;
         if (strcmp(argv[i], "--vid-only") == 0)  vid_only  = 1;
         if (strcmp(argv[i], "--v85-only") == 0)  v85_only  = 1;
+        if (strcmp(argv[i], "--v7-only") == 0)   v7_only   = 1;
         if (strcmp(argv[i], "--core-only") == 0) core_only = 1;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -5600,6 +5777,8 @@ int main(int argc, char **argv) {
     int fails = 0;
     if (v85_only) {
         fails += test_v85_vtcm_and_hazards();
+    } else if (v7_only) {
+        fails += test_v7_moonshot_dsp_kernels(&sess);
     } else {
         if (!ocr_only && !vid_only) {
             fails += test_mrope(&sess);
@@ -5613,6 +5792,7 @@ int main(int argc, char **argv) {
             fails += test_preempt_and_yield(&sess);
             fails += test_v21_shared_kernels(&sess);
             fails += test_v302_dsp_perf_kernels(&sess);
+            fails += test_v7_moonshot_dsp_kernels(&sess);
         }
         if (!vid_only && !core_only) {
             fails += test_v21_ocr_reader(&sess);

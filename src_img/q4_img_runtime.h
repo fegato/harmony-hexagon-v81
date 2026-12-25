@@ -551,6 +551,27 @@ int  q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
 /* Exact Winograd F(2x2, 3x3) host filter transform U = G g G^T (also unit-tested in CPU CI) */
 void q4_img_wino2x2_filter_transform_f32(const float g3x3[9], float u4x4[16]);
 
+/* Adreno CU wave-round LWS/GWS planner (ensures LWS is a wave multiple saturating CUs) */
+void q4_img_ocl_plan_lws_cu(uint32_t max_cu,
+                            uint32_t max_wg,
+                            uint32_t wave_sz,
+                            uint32_t total_work,
+                            size_t *out_gws,
+                            size_t *out_lws);
+
+/* Exact C11 reference parity mirror for the 6-load-for-4-output 3x3 sliding-window
+ * OpenCL kernels (vertical Halo-LM & W>=32 horizontal conv_out) -> 0-byte diff vs scalar */
+int  q4_img_ocl_conv3x3_win6_ref_f32(const float *x_chw,
+                                     const float *w_oihw,
+                                     const float *bias,
+                                     const float *res_chw,
+                                     float *y_chw,
+                                     uint32_t c_in,
+                                     uint32_t c_out,
+                                     uint32_t h,
+                                     uint32_t w,
+                                     bool horizontal_mode);
+
 /* Extended VAE decode accepting optional Hexagon FastRPC handle */
 int  q4_img_vae_decode_image_ex(const q4_img_file_t *vae_file,
                                 q4_img_fastrpc_t *rpc,
@@ -954,6 +975,25 @@ void q4_img_ming_dit_get_timing(const q4_img_ming_dit_t *d, q4_img_dit_timing_t 
 void q4_img_ming_dit_get_stream_stats(const q4_img_ming_dit_t *d,
                                       q4_img_stream_stats_t *out);
 
+/* Opt-in Token-Selective Edge & Arabic-Typography-Protected Residual Caching (default OFF) */
+struct q4_img_tokcache_cfg;
+struct q4_img_tokcache_plan;
+typedef struct q4_img_tokcache_stats {
+    uint32_t hits;
+    uint64_t tokens_reused;
+    uint64_t tokens_computed;
+    uint32_t last_reason;
+    uint32_t last_n_active;
+    uint32_t last_n_reuse;
+    float    last_edge_ratio;
+    float    last_cache_ratio;
+} q4_img_tokcache_stats_t;
+
+void q4_img_ming_dit_set_tokcache_cfg(q4_img_ming_dit_t *d,
+                                      const struct q4_img_tokcache_cfg *cfg);
+void q4_img_ming_dit_get_tokcache_stats(const q4_img_ming_dit_t *d,
+                                        q4_img_tokcache_stats_t *out);
+
 #define Q4_IMG_MING_MAX_PROMPT_TOKENS 2048u
 #define Q4_IMG_MING_TOK_ROLE_END      156895 /* <|role_end|> */
 #define Q4_IMG_MING_TOK_ROLE_START    157151 /* <role> */
@@ -1262,6 +1302,9 @@ typedef struct q4_img_gen_stats {
 } q4_img_gen_stats_t;
 
 void             q4_img_open_cfg_default(q4_img_open_cfg_t *cfg);
+/* Apply Android / CLI environment overrides (HARMONY_IMG_DIT_CACHE_MB,
+ * HARMONY_IMG_DISABLE_GPU_VAE) to a generation request. */
+void             q4_img_gen_req_apply_env_overrides(q4_img_gen_req_t *req);
 int              q4_img_engine_open(const q4_img_open_cfg_t *cfg,
                                     q4_img_engine_t **out_eng,
                                     char *err_buf,

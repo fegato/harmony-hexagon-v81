@@ -5,6 +5,7 @@
 
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
+#include "q4_img_tokcache.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -5056,6 +5057,528 @@ static void test_v302_perf_and_memory_lifecycle(void) {
     }
 }
 
+/* =========================================================================
+ * 14. Moonshot Image Gen: OpenCL 3x3 6-Load-4-Out Window Reuse, CU Wave-Round
+ *     LWS Planner & Token-Selective Arabic-Typography-Protected DiT Caching
+ * ========================================================================= */
+
+static void test_v7_moonshot_ocl_and_tokcache(void) {
+    /* 14a. OpenCL 3x3 6-load-for-4-output window reuse (vertical & horizontal W>=32) -> 0-byte diff vs scalar */
+    {
+        static const uint32_t k_ws[3]  = { 32u, 33u, 64u };
+        static const uint32_t k_hs[4]  = { 1u, 4u, 5u, 9u };
+        static const uint32_t k_cos[2] = { 4u, 8u };
+        bool exact_ok = true;
+        bool f32_ok   = true;
+
+        for (int wi = 0; wi < 3 && exact_ok && f32_ok; wi++) {
+            for (int hi = 0; hi < 4 && exact_ok && f32_ok; hi++) {
+                for (int ci_idx = 0; ci_idx < 2 && exact_ok && f32_ok; ci_idx++) {
+                    const uint32_t W = k_ws[wi], H = k_hs[hi], CIN = 8u, COUT = k_cos[ci_idx];
+                    const size_t sp = (size_t)H * (size_t)W;
+                    float *x    = (float *)malloc((size_t)CIN * sp * sizeof(float));
+                    float *w    = (float *)malloc((size_t)COUT * CIN * 9u * sizeof(float));
+                    float *bias = (float *)malloc((size_t)COUT * sizeof(float));
+                    float *res  = (float *)malloc((size_t)COUT * sp * sizeof(float));
+                    float *yref = (float *)malloc((size_t)COUT * sp * sizeof(float));
+                    float *yv   = (float *)malloc((size_t)COUT * sp * sizeof(float));
+                    float *yh   = (float *)malloc((size_t)COUT * sp * sizeof(float));
+                    if (!x || !w || !bias || !res || !yref || !yv || !yh) {
+                        exact_ok = false; f32_ok = false;
+                        free(x); free(w); free(bias); free(res); free(yref); free(yv); free(yh);
+                        continue;
+                    }
+                    /* Dyadic exact values -> 0-byte (bit-exact memcmp == 0) parity! */
+                    for (size_t i = 0u; i < (size_t)CIN * sp; i++) {
+                        x[i] = (float)((int)(i % 9u) - 4) * 0.25f;
+                    }
+                    for (size_t i = 0u; i < (size_t)COUT * CIN * 9u; i++) {
+                        w[i] = (float)((int)((i * 5u + 3u) % 7u) - 3) * 0.125f;
+                    }
+                    for (uint32_t c = 0u; c < COUT; c++) bias[c] = (float)(c + 1u) * 0.5f;
+                    for (size_t i = 0u; i < (size_t)COUT * sp; i++) {
+                        res[i] = (float)((int)(i % 5u) - 2) * 0.25f;
+                    }
+
+                    for (int with_res = 0; with_res < 2; with_res++) {
+                        const float *rp = with_res ? res : NULL;
+                        int rc0 = q4_img_wan_conv2d_last_tap(x, w, bias, rp, yref,
+                                                             CIN, COUT, H, W, 1u, 3u, 3u, 1u, 1u);
+                        int rc1 = q4_img_ocl_conv3x3_win6_ref_f32(x, w, bias, rp, yv,
+                                                                  CIN, COUT, H, W, false);
+                        int rc2 = q4_img_ocl_conv3x3_win6_ref_f32(x, w, bias, rp, yh,
+                                                                  CIN, COUT, H, W, true);
+                        if (rc0 != Q4_IMG_OK || rc1 != Q4_IMG_OK || rc2 != Q4_IMG_OK ||
+                            memcmp(yref, yv, (size_t)COUT * sp * sizeof(float)) != 0 ||
+                            memcmp(yref, yh, (size_t)COUT * sp * sizeof(float)) != 0) {
+                            exact_ok = false;
+                        }
+                    }
+
+                    /* General non-dyadic FP32 stress check */
+                    for (size_t i = 0u; i < (size_t)CIN * sp; i++) x[i] = sinf((float)i * 0.17f);
+                    for (size_t i = 0u; i < (size_t)COUT * CIN * 9u; i++) w[i] = 0.2f * cosf((float)i * 0.13f);
+                    int rc0 = q4_img_wan_conv2d_last_tap(x, w, bias, res, yref,
+                                                         CIN, COUT, H, W, 1u, 3u, 3u, 1u, 1u);
+                    int rc1 = q4_img_ocl_conv3x3_win6_ref_f32(x, w, bias, res, yv,
+                                                              CIN, COUT, H, W, false);
+                    int rc2 = q4_img_ocl_conv3x3_win6_ref_f32(x, w, bias, res, yh,
+                                                              CIN, COUT, H, W, true);
+                    if (rc0 != Q4_IMG_OK || rc1 != Q4_IMG_OK || rc2 != Q4_IMG_OK) {
+                        f32_ok = false;
+                    } else {
+                        for (size_t i = 0u; i < (size_t)COUT * sp; i++) {
+                            if (fabsf(yref[i] - yv[i]) > 1e-5f || fabsf(yref[i] - yh[i]) > 1e-5f) {
+                                f32_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    free(x); free(w); free(bias); free(res); free(yref); free(yv); free(yh);
+                }
+            }
+        }
+        CHECK(exact_ok && f32_ok,
+              "[v7-14a] OpenCL 3x3 6-load-for-4-out sliding-window (vert & W>=32 horiz): 0-byte dyadic & <=1e-5 f32 parity");
+    }
+
+    /* 14b. OpenCL CU wave-round LWS/GWS planner invariants across Adreno 840v2 & fallback configs */
+    {
+        bool lws_ok = true;
+        static const uint32_t k_works[8] = { 0u, 1u, 63u, 64u, 256u, 4096u, 65536u, 262144u };
+        static const uint32_t k_waves[2] = { 64u, 32u };
+        for (int wv = 0; wv < 2; wv++) {
+            const uint32_t wave = k_waves[wv];
+            for (int i = 0; i < 8; i++) {
+                size_t g = 0u, l = 0u;
+                q4_img_ocl_plan_lws_cu(12u, 1024u, wave, k_works[i], &g, &l);
+                if (l < wave || l > 256u || (l % wave) != 0u ||
+                    g < (size_t)(k_works[i] ? k_works[i] : wave) || (g % l) != 0u) {
+                    lws_ok = false;
+                }
+            }
+        }
+        /* Check specific Adreno 840v2 (12 CU, wave=64) scaling points */
+        size_t g_sm = 0u, l_sm = 0u, g_md = 0u, l_md = 0u, g_lg = 0u, l_lg = 0u;
+        q4_img_ocl_plan_lws_cu(12u, 1024u, 64u,    256u, &g_sm, &l_sm);
+        q4_img_ocl_plan_lws_cu(12u, 1024u, 64u,   4096u, &g_md, &l_md);
+        q4_img_ocl_plan_lws_cu(12u, 1024u, 64u, 262144u, &g_lg, &l_lg);
+        lws_ok = lws_ok && (l_sm == 64u && g_sm == 256u &&
+                            l_md == 128u && g_md == 4096u &&
+                            l_lg == 256u && g_lg == 262144u);
+        /* Respect low max_wg cap and zero max_cu fallback */
+        size_t g_cap = 0u, l_cap = 0u;
+        q4_img_ocl_plan_lws_cu(0u, 64u, 0u, 65536u, &g_cap, &l_cap);
+        lws_ok = lws_ok && (l_cap == 64u && g_cap == 65536u);
+        CHECK(lws_ok,
+              "[v7-14b] OpenCL CU wave-round LWS planner (Adreno 840v2 12-CU wave64 + fallback wave32 invariants)");
+    }
+
+    /* 14c. Token-Selective Arabic-Typography-Protected Caching: exact 0.0f max_abs_diff on Arabic glyphs & diacritics */
+    {
+        const uint32_t HP = 16u, WP = 16u, C_LAT = 16u, D = 64u;
+        const uint32_t HL = HP * 2u, WL = WP * 2u, N_TOK = HP * WP;
+        const uint32_t N_CAP = 32u, ROPE_HALF = 64u;
+        const size_t   sp_lat = (size_t)HL * (size_t)WL;
+
+        q4_img_tokcache_cfg_t cfg;
+        q4_img_tokcache_cfg_default(&cfg);
+        bool def_off_ok = (!cfg.enabled && cfg.warmup_steps == 4u && cfg.tail_steps == 2u &&
+                           cfg.max_consec_hits == 1u && cfg.halo_radius == 1u);
+        cfg.enabled = true;
+
+        q4_img_tokcache_state_t st;
+        bool ok = (def_off_ok && q4_img_tokcache_state_init(&st, HP, WP, D) == Q4_IMG_OK);
+
+        float   *lat     = (float   *)calloc((size_t)C_LAT * sp_lat, sizeof(float));
+        uint8_t *gt_gly  = (uint8_t *)calloc(N_TOK, 1u);
+        float   *u_pre0  = (float   *)calloc((size_t)(N_TOK + N_CAP) * D, sizeof(float));
+        float   *u_post0 = (float   *)calloc((size_t)(N_TOK + N_CAP) * D, sizeof(float));
+        float   *u_exact = (float   *)calloc((size_t)(N_TOK + N_CAP) * D, sizeof(float));
+        float   *u_blend = (float   *)calloc((size_t)(N_TOK + N_CAP) * D, sizeof(float));
+        float   *cos_f   = (float   *)calloc((size_t)(N_TOK + N_CAP) * ROPE_HALF, sizeof(float));
+        float   *sin_f   = (float   *)calloc((size_t)(N_TOK + N_CAP) * ROPE_HALF, sizeof(float));
+        uint8_t *msk_f   = (uint8_t *)malloc((size_t)(N_TOK + N_CAP));
+        if (!lat || !gt_gly || !u_pre0 || !u_post0 || !u_exact || !u_blend ||
+            !cos_f || !sin_f || !msk_f) {
+            ok = false;
+        }
+
+        if (ok) {
+            memset(msk_f, 1, (size_t)(N_TOK + N_CAP));
+            /* Flat matte-black / uniform background latent */
+            for (uint32_t c = 0u; c < C_LAT; c++) {
+                const float bg = 0.25f + 0.02f * (float)c;
+                for (size_t p = 0u; p < sp_lat; p++) lat[(size_t)c * sp_lat + p] = bg;
+            }
+            /* Synthetic gold-foil Arabic horizontal stroke across py=7, px=4..11 */
+            for (uint32_t px = 4u; px <= 11u; px++) {
+                gt_gly[7u * WP + px] = 1u;
+                for (uint32_t c = 0u; c < C_LAT; c++) {
+                    const float fg = (c & 1u) ? 2.4f : -1.8f;
+                    lat[(size_t)c * sp_lat + (size_t)(14u) * WL + (px * 2u + 0u)] = fg;
+                    lat[(size_t)c * sp_lat + (size_t)(14u) * WL + (px * 2u + 1u)] = fg;
+                    lat[(size_t)c * sp_lat + (size_t)(15u) * WL + (px * 2u + 0u)] = fg;
+                    lat[(size_t)c * sp_lat + (size_t)(15u) * WL + (px * 2u + 1u)] = fg;
+                }
+            }
+            /* Single-subpixel Arabic diacritic dot (nuqta/tashkeel) inside patch (py=5, px=8) ONLY! */
+            gt_gly[5u * WP + 8u] = 1u;
+            for (uint32_t c = 0u; c < C_LAT; c++) {
+                lat[(size_t)c * sp_lat + (size_t)(10u) * WL + 16u] = 2.6f;
+            }
+
+            uint32_t n_core = 0u, n_halo = 0u;
+            int mrc = q4_img_tokcache_build_edge_mask_latent(lat, C_LAT, HL, WL, NULL, &cfg, false,
+                                                             st.edge_mask, &n_core, &n_halo);
+            uint32_t missed_glyphs = 0u;
+            for (uint32_t t = 0u; t < N_TOK; t++) {
+                if (gt_gly[t] && (st.edge_mask[t] & Q4_IMG_TOKCACHE_EDGE_CORE) == 0u) missed_glyphs++;
+            }
+            /* Verify 1-patch halo around stroke is also protected */
+            const bool halo_ok = ((st.edge_mask[6u * WP + 7u] & Q4_IMG_TOKCACHE_EDGE_HALO) != 0u &&
+                                  (st.edge_mask[8u * WP + 7u] & Q4_IMG_TOKCACHE_EDGE_HALO) != 0u);
+
+            /* Populate full-compute step 2 & step 3 history (gives TaylorSeer-O1 derivative!) */
+            for (uint32_t t = 0u; t < N_TOK + N_CAP; t++) {
+                for (uint32_t d = 0u; d < D; d++) {
+                    const float base = 0.4f * sinf((float)(t * 3u + d) * 0.05f);
+                    u_pre0[(size_t)t * D + d]  = base;
+                    u_post0[(size_t)t * D + d] = base + 0.12f * cosf((float)(d + 1u) * 0.11f);
+                    u_exact[(size_t)t * D + d] = u_post0[(size_t)t * D + d] + 0.50f + 0.01f * (float)(t & 7u);
+                }
+                for (uint32_t r = 0u; r < ROPE_HALF; r++) {
+                    cos_f[(size_t)t * ROPE_HALF + r] = cosf((float)(t + 1u) * 0.03f * (float)(r + 1u));
+                    sin_f[(size_t)t * ROPE_HALF + r] = sinf((float)(t + 1u) * 0.03f * (float)(r + 1u));
+                }
+            }
+            (void)q4_img_tokcache_update_full(&st, u_pre0, u_post0, u_exact, 2u);
+            for (size_t i = 0u; i < (size_t)N_TOK * D; i++) u_exact[i] += 0.05f;
+            (void)q4_img_tokcache_update_full(&st, u_pre0, u_post0, u_exact, 3u);
+
+            /* Step 4/11: glyph tokens drift strongly (+0.9), flat bg tokens converged (<0.01 rel_L1) */
+            for (uint32_t t = 0u; t < N_TOK; t++) {
+                for (uint32_t d = 0u; d < D; d++) {
+                    const float drift = gt_gly[t] ? 0.90f : 0.0005f;
+                    u_exact[(size_t)t * D + d] += (gt_gly[t] ? 0.85f : 0.05f);
+                    u_post0[(size_t)t * D + d] += drift;
+                }
+            }
+
+            q4_img_tokcache_plan_t plan;
+            int prc = q4_img_tokcache_plan_step(&st, &cfg, u_pre0, u_post0, st.edge_mask,
+                                                4u, 11u, false, &plan);
+            /* Protected blend must preserve 100% of glyph/halo tokens with max_abs_diff == 0.0f! */
+            int brc = q4_img_tokcache_apply_protected_blend(&st, u_post0, u_exact, 4u, u_blend);
+            float glyph_max_diff = 0.0f;
+            float bg_max_diff    = 0.0f;
+            for (uint32_t t = 0u; t < N_TOK; t++) {
+                for (uint32_t d = 0u; d < D; d++) {
+                    const float diff = fabsf(u_blend[(size_t)t * D + d] - u_exact[(size_t)t * D + d]);
+                    if (gt_gly[t] || st.edge_mask[t] != 0u) {
+                        if (diff > glyph_max_diff) glyph_max_diff = diff;
+                    } else {
+                        if (diff > bg_max_diff) bg_max_diff = diff;
+                    }
+                }
+            }
+
+            /* Gather + scatter round-trip: verify exact mRoPE & active-token bit-exactness! */
+            float   *u_comp   = (float   *)calloc((size_t)(N_TOK + N_CAP) * D, sizeof(float));
+            float   *cos_comp = (float   *)calloc((size_t)(N_TOK + N_CAP) * ROPE_HALF, sizeof(float));
+            float   *sin_comp = (float   *)calloc((size_t)(N_TOK + N_CAP) * ROPE_HALF, sizeof(float));
+            uint8_t *msk_comp = (uint8_t *)calloc((size_t)(N_TOK + N_CAP), 1u);
+            float   *u_scat   = (float   *)calloc((size_t)N_TOK * D, sizeof(float));
+            bool gs_ok = (u_comp && cos_comp && sin_comp && msk_comp && u_scat);
+            if (gs_ok) {
+                uint32_t n_act_pad = 0u, n_comp_tot = 0u;
+                int grc = q4_img_tokcache_gather_active(&st, u_exact, cos_f, sin_f, msk_f,
+                                                        N_TOK, N_CAP, ROPE_HALF,
+                                                        u_comp, cos_comp, sin_comp, msk_comp,
+                                                        &n_act_pad, &n_comp_tot);
+                gs_ok = (grc == Q4_IMG_OK && (n_act_pad & 31u) == 0u &&
+                         n_comp_tot == n_act_pad + N_CAP && n_comp_tot < N_TOK + N_CAP);
+                /* Verify every active token's mRoPE row matches its original 2D grid token verbatim */
+                for (uint32_t ai = 0u; ai < st.n_active && gs_ok; ai++) {
+                    const uint32_t src_t = st.active_indices[ai];
+                    if (memcmp(cos_comp + (size_t)ai * ROPE_HALF,
+                               cos_f + (size_t)src_t * ROPE_HALF, ROPE_HALF * sizeof(float)) != 0 ||
+                        memcmp(sin_comp + (size_t)ai * ROPE_HALF,
+                               sin_f + (size_t)src_t * ROPE_HALF, ROPE_HALF * sizeof(float)) != 0 ||
+                        msk_comp[ai] != 1u) {
+                        gs_ok = false;
+                    }
+                }
+                /* Verify zeroed padding mask and intact caption tail */
+                for (uint32_t pi = st.n_active; pi < n_act_pad && gs_ok; pi++) {
+                    if (msk_comp[pi] != 0u) gs_ok = false;
+                }
+                if (gs_ok && memcmp(u_comp + (size_t)n_act_pad * D,
+                                    u_exact + (size_t)N_TOK * D,
+                                    (size_t)N_CAP * D * sizeof(float)) != 0) {
+                    gs_ok = false;
+                }
+                /* Scatter active tokens back -> exact 0.0f diff on 100% of Arabic glyph/halo tokens! */
+                int src_rc = q4_img_tokcache_scatter_and_reuse(&st, u_post0, u_comp, 4u, u_scat);
+                if (src_rc != Q4_IMG_OK) gs_ok = false;
+                for (uint32_t t = 0u; t < N_TOK && gs_ok; t++) {
+                    if (gt_gly[t] || st.edge_mask[t] != 0u) {
+                        if (memcmp(u_scat + (size_t)t * D,
+                                   u_exact + (size_t)t * D, D * sizeof(float)) != 0) {
+                            gs_ok = false;
+                        }
+                    }
+                }
+            }
+            free(u_comp); free(cos_comp); free(sin_comp); free(msk_comp); free(u_scat);
+
+            ok = (mrc == Q4_IMG_OK && prc == Q4_IMG_OK && brc == Q4_IMG_OK &&
+                  missed_glyphs == 0u && halo_ok &&
+                  plan.use_selective && plan.reason == Q4_IMG_TOKCACHE_REASON_OK_SELECTIVE &&
+                  plan.cache_ratio > 0.50f &&
+                  glyph_max_diff == 0.0f && bg_max_diff < 1e-3f && gs_ok);
+        }
+
+        /* 14d. Fail-closed safety matrix: dense doc, has_ref, NaN/Inf, warmup, tail, max_consec */
+        bool fc_ok = ok;
+        if (fc_ok) {
+            q4_img_tokcache_plan_t p_chk;
+            /* Consecutive hit limit (consec_hits == 2 >= 1 after blend+scatter) */
+            (void)q4_img_tokcache_plan_step(&st, &cfg, u_pre0, u_post0, st.edge_mask, 5u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_MAX_CONSEC) fc_ok = false;
+
+            /* Reset consec_hits via full update to test remaining gates */
+            (void)q4_img_tokcache_update_full(&st, u_pre0, u_post0, u_exact, 5u);
+
+            /* F=2 ref edit MUST fail closed! */
+            (void)q4_img_tokcache_plan_step(&st, &cfg, u_pre0, u_post0, st.edge_mask, 6u, 11u, true, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_REF_UNPROTECTED) fc_ok = false;
+
+            /* Warmup & tail MUST fail closed! */
+            (void)q4_img_tokcache_plan_step(&st, &cfg, u_pre0, u_post0, st.edge_mask, 2u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_WARMUP) fc_ok = false;
+            (void)q4_img_tokcache_plan_step(&st, &cfg, u_pre0, u_post0, st.edge_mask, 9u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_TAIL) fc_ok = false;
+
+            /* Dense full-page Arabic document (>65% edge) MUST fail closed! */
+            uint8_t dense_mask[256];
+            memset(dense_mask, Q4_IMG_TOKCACHE_EDGE_CORE, sizeof(dense_mask));
+            (void)q4_img_tokcache_plan_step(&st, &cfg, u_pre0, u_post0, dense_mask, 6u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_EDGE_RATIO_HIGH) fc_ok = false;
+
+            /* Non-finite NaN injection MUST fail closed! */
+            const float saved = u_post0[0];
+            u_post0[0] = NAN;
+            (void)q4_img_tokcache_plan_step(&st, &cfg, u_pre0, u_post0, st.edge_mask, 6u, 11u, false, &p_chk);
+            u_post0[0] = saved;
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_NONFINITE_INPUT) fc_ok = false;
+
+            /* Non-finite config thresholds (NaN max_edge_ratio / min_cache_ratio, +Inf tok_rel_l1_thresh) MUST fail closed! */
+            q4_img_tokcache_cfg_t bad_cfg = cfg;
+            bad_cfg.max_edge_ratio = NAN;
+            (void)q4_img_tokcache_plan_step(&st, &bad_cfg, u_pre0, u_post0, st.edge_mask, 6u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_DISABLED) fc_ok = false;
+            bad_cfg = cfg;
+            bad_cfg.min_cache_ratio = NAN;
+            (void)q4_img_tokcache_plan_step(&st, &bad_cfg, u_pre0, u_post0, st.edge_mask, 6u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_DISABLED) fc_ok = false;
+            bad_cfg = cfg;
+            bad_cfg.tok_rel_l1_thresh = INFINITY;
+            (void)q4_img_tokcache_plan_step(&st, &bad_cfg, u_pre0, u_post0, st.edge_mask, 6u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_DISABLED) fc_ok = false;
+
+            /* Non-finite edge_grad_thresh / subpatch_var_thresh must fall back to defaults (not bypass!) */
+            bad_cfg = cfg;
+            bad_cfg.edge_grad_thresh = INFINITY;
+            bad_cfg.subpatch_var_thresh = NAN;
+            uint32_t nf_core = 0u, nf_halo = 0u;
+            uint8_t nf_mask[256];
+            if (q4_img_tokcache_build_edge_mask_latent(lat, C_LAT, HL, WL, NULL, &bad_cfg, false,
+                                                       nf_mask, &nf_core, &nf_halo) != Q4_IMG_OK ||
+                nf_core == 0u) {
+                fc_ok = false;
+            }
+
+            /* Stale cross-generation step_idx <= last_full_step (e.g. step 0 with warmup=0) MUST fail closed! */
+            q4_img_tokcache_cfg_t w0_cfg = cfg;
+            w0_cfg.warmup_steps = 0u;
+            (void)q4_img_tokcache_plan_step(&st, &w0_cfg, u_pre0, u_post0, st.edge_mask, 0u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_NO_PREV_STATE) fc_ok = false;
+            (void)q4_img_tokcache_plan_step(&st, &w0_cfg, u_pre0, u_post0, st.edge_mask, 5u, 11u, false, &p_chk);
+            if (p_chk.use_selective || p_chk.reason != Q4_IMG_TOKCACHE_REASON_NO_PREV_STATE) fc_ok = false;
+
+            /* All-reuse (n_active == 0) scatter with NULL u_compact_out MUST succeed cleanly! */
+            uint8_t zero_mask[256];
+            memset(zero_mask, 0, sizeof(zero_mask));
+            q4_img_tokcache_cfg_t all_cfg = cfg;
+            all_cfg.tok_rel_l1_thresh = 100.0f;
+            (void)q4_img_tokcache_plan_step(&st, &all_cfg, u_pre0, u_post0, zero_mask, 6u, 11u, false, &p_chk);
+            if (!p_chk.use_selective || p_chk.n_active != 0u || p_chk.n_reuse != N_TOK) {
+                fc_ok = false;
+            } else {
+                int snull_rc = q4_img_tokcache_scatter_and_reuse(&st, u_post0, NULL, 6u, u_blend);
+                if (snull_rc != Q4_IMG_OK) fc_ok = false;
+            }
+        }
+
+        q4_img_tokcache_state_free(&st);
+        free(lat); free(gt_gly); free(u_pre0); free(u_post0); free(u_exact);
+        free(u_blend); free(cos_f); free(sin_f); free(msk_f);
+        CHECK(ok, "[v7-14c] Token-Selective Arabic glyph + 1-subpx diacritic mask: 0 missed glyphs, exact 0.0f max_abs_diff & mRoPE parity");
+        CHECK(fc_ok, "[v7-14d] Token-Selective fail-closed matrix (dense doc, has_ref, NaN/Inf thresh, stale step, warmup, tail, max_consec)");
+    }
+
+    /* 14e. End-to-End Ming S3-DiT opt-in tokcache lifecycle (default OFF, F=2 fail-closed, T2I selective) */
+    {
+        char p_dit[256];
+        snprintf(p_dit, sizeof(p_dit), "/tmp/q4img_v7_tokcache_dit_%ld.q4img", (long)getpid());
+        int wrc = write_synthetic_ming_dit_pack(p_dit, false, 0.0f, 0.0f);
+        q4_img_file_t *df = NULL;
+        char err[256] = {0};
+        int orc = (wrc == 0) ? q4_img_file_open(p_dit, false, false, &df, err, sizeof(err)) : Q4_IMG_ERR_IO;
+        q4_img_ming_dit_t *d = NULL;
+        int crc = (orc == Q4_IMG_OK) ? q4_img_ming_dit_create(df, NULL, &d) : orc;
+
+        bool dit_tc_ok = false;
+        if (crc == Q4_IMG_OK && d != NULL) {
+            q4_img_ming_dit_set_cache_budget_mb(d, -1);
+            q4_img_ming_dit_set_fbcache_thresh(d, -1.0f);
+
+            float *sc_e = (float *)calloc(2u * 2560u, sizeof(float));
+            float *cf_2 = (float *)calloc(2u * 3840u, sizeof(float));
+            /* 8x8 latent -> 4x4=16 patches (1 sharp glyph corner, 12+ flat background!) */
+            const uint32_t HL = 8u, WL = 8u;
+            const size_t   sp = (size_t)HL * WL;
+            float *lat     = (float *)calloc(16u * sp, sizeof(float));
+            float *ref_lat = (float *)calloc(16u * sp, sizeof(float));
+            float *vp_def  = (float *)calloc(16u * sp, sizeof(float));
+            float *vp_sel  = (float *)calloc(16u * sp, sizeof(float));
+            if (sc_e && cf_2 && lat && ref_lat && vp_def && vp_sel) {
+                for (uint32_t i = 0u; i < 2u * 2560u; i++) sc_e[i] = 0.1f * sinf((float)i * 0.07f);
+                for (uint32_t i = 0u; i < 2u * 3840u; i++) cf_2[i] = 0.1f * cosf((float)i * 0.05f);
+                for (size_t i = 0u; i < 16u * sp; i++) { lat[i] = 0.25f; ref_lat[i] = 0.20f; }
+                /* Single sharp corner patch at (py=0, px=0) */
+                for (uint32_t c = 0u; c < 16u; c++) lat[(size_t)c * sp + 0u] = 2.5f;
+
+                int rcap = q4_img_ming_dit_prepare_caption(d, sc_e, 2u, cf_2, 2u, NULL);
+                /* Default OFF: zero tokcache hits */
+                int r0 = (rcap == Q4_IMG_OK)
+                       ? q4_img_ming_dit_step_vpred_ex(d, lat, HL, WL, 0.7f, 4u, 8u, vp_def, NULL)
+                       : rcap;
+                q4_img_tokcache_stats_t st_off;
+                q4_img_ming_dit_get_tokcache_stats(d, &st_off);
+
+                /* Opt-in ON with F=2 ref AND allow_ref_edit_with_roi=true: MUST STILL fail closed
+                 * unconditionally in Ming DiT so F=2 ref tokens are NEVER dropped! */
+                q4_img_tokcache_cfg_t tcfg;
+                q4_img_tokcache_cfg_default(&tcfg);
+                tcfg.enabled                 = true;
+                tcfg.allow_ref_edit_with_roi = true;
+                tcfg.warmup_steps            = 1u;
+                tcfg.tail_steps              = 1u;
+                tcfg.tok_rel_l1_thresh       = 0.50f;
+                q4_img_ming_dit_set_tokcache_cfg(d, &tcfg);
+                int rref0 = q4_img_ming_dit_set_ref_latent(d, ref_lat, HL, WL);
+                int rref1 = (rref0 == Q4_IMG_OK)
+                          ? q4_img_ming_dit_step_vpred_ex(d, lat, HL, WL, 0.7f, 0u, 6u, vp_sel, NULL) : rref0;
+                int rref2 = (rref1 == Q4_IMG_OK)
+                          ? q4_img_ming_dit_step_vpred_ex(d, lat, HL, WL, 0.7f, 1u, 6u, vp_sel, NULL) : rref1;
+                q4_img_tokcache_stats_t st_ref;
+                q4_img_ming_dit_get_tokcache_stats(d, &st_ref);
+
+                /* Clear ref -> T2I step 0 (full, no prev) + step 1 (selective hit!) with warmup_steps=0
+                 * already configured BEFORE prepare_caption so we genuinely verify prepare_caption's reset! */
+                tcfg.warmup_steps = 0u;
+                q4_img_ming_dit_set_tokcache_cfg(d, &tcfg);
+                int rt0 = q4_img_ming_dit_set_ref_latent(d, NULL, 0u, 0u);
+                int rt1 = (rt0 == Q4_IMG_OK)
+                        ? q4_img_ming_dit_step_vpred_ex(d, lat, HL, WL, 0.7f, 0u, 6u, vp_sel, NULL) : rt0;
+                int rt2 = (rt1 == Q4_IMG_OK)
+                        ? q4_img_ming_dit_step_vpred_ex(d, lat, HL, WL, 0.7f, 1u, 6u, vp_sel, NULL) : rt1;
+                q4_img_tokcache_stats_t st_t2i;
+                q4_img_ming_dit_get_tokcache_stats(d, &st_t2i);
+
+                /* Multi-prompt reuse on same DiT instance WITHOUT calling set_tokcache_cfg:
+                 * prepare_caption() itself MUST reset tokcache_st so step 2 (<= prior hit, >0) fails closed! */
+                int rcap2 = q4_img_ming_dit_prepare_caption(d, sc_e, 2u, cf_2, 2u, NULL);
+                int rnew0 = (rcap2 == Q4_IMG_OK)
+                          ? q4_img_ming_dit_step_vpred_ex(d, lat, HL, WL, 0.7f, 2u, 6u, vp_sel, NULL) : rcap2;
+                q4_img_tokcache_stats_t st_newgen;
+                q4_img_ming_dit_get_tokcache_stats(d, &st_newgen);
+
+                /* All-flat latent (n_active == 0) end-to-end Ming DiT scatter-skip check:
+                 * reset via prepare_caption so step 0 seeds full state on lat_flat, then step 1
+                 * has identical flat input -> n_active == 0u selective reuse! */
+                float *lat_flat = (float *)malloc(16u * sp * sizeof(float));
+                int rflat1 = Q4_IMG_ERR_OOM;
+                if (lat_flat) {
+                    for (size_t i = 0u; i < 16u * sp; i++) lat_flat[i] = 0.25f;
+                    int rcap3  = q4_img_ming_dit_prepare_caption(d, sc_e, 2u, cf_2, 2u, NULL);
+                    int rflat0 = (rcap3 == Q4_IMG_OK)
+                               ? q4_img_ming_dit_step_vpred_ex(d, lat_flat, HL, WL, 0.7f, 0u, 6u, vp_sel, NULL) : rcap3;
+                    rflat1 = (rflat0 == Q4_IMG_OK)
+                           ? q4_img_ming_dit_step_vpred_ex(d, lat_flat, HL, WL, 0.7f, 1u, 6u, vp_sel, NULL) : rflat0;
+                }
+                q4_img_tokcache_stats_t st_flat;
+                q4_img_ming_dit_get_tokcache_stats(d, &st_flat);
+                free(lat_flat);
+
+                bool all_fin = true;
+                for (size_t i = 0u; i < 16u * sp; i++) {
+                    if (!isfinite(vp_sel[i])) { all_fin = false; break; }
+                }
+                dit_tc_ok = (r0 == Q4_IMG_OK && st_off.hits == 0u &&
+                             rref2 == Q4_IMG_OK && st_ref.hits == 0u &&
+                             st_ref.last_reason == (uint32_t)Q4_IMG_TOKCACHE_REASON_REF_UNPROTECTED &&
+                             rt2 == Q4_IMG_OK && st_t2i.hits == 1u &&
+                             st_t2i.tokens_reused > 0ULL && st_t2i.last_n_active >= 4u &&
+                             rnew0 == Q4_IMG_OK && st_newgen.hits == 0u &&
+                             st_newgen.last_reason == (uint32_t)Q4_IMG_TOKCACHE_REASON_NO_PREV_STATE &&
+                             rflat1 == Q4_IMG_OK && st_flat.hits >= 1u &&
+                             st_flat.last_n_active == 0u &&
+                             all_fin);
+            }
+            free(sc_e); free(cf_2); free(lat); free(ref_lat); free(vp_def); free(vp_sel);
+        }
+        q4_img_ming_dit_destroy(d);
+        if (df) q4_img_file_close(df);
+        unlink(p_dit);
+        CHECK(dit_tc_ok,
+              "[v7-14e] Ming S3-DiT opt-in tokcache lifecycle (default OFF, F=2 ref fail-closed, T2I selective scatter)");
+    }
+
+    /* 14f. Android 8 GB JNI env overrides (HARMONY_IMG_DIT_CACHE_MB / HARMONY_IMG_DISABLE_GPU_VAE) */
+    {
+        q4_img_gen_req_t req;
+        memset(&req, 0, sizeof(req));
+        unsetenv("HARMONY_IMG_DIT_CACHE_MB");
+        unsetenv("HARMONY_IMG_DISABLE_GPU_VAE");
+        q4_img_gen_req_apply_env_overrides(&req);
+        bool ok = (req.dit_cache_mb == 0 && !req.disable_gpu_vae);
+
+        setenv("HARMONY_IMG_DIT_CACHE_MB", "-1", 1);
+        setenv("HARMONY_IMG_DISABLE_GPU_VAE", "1", 1);
+        q4_img_gen_req_apply_env_overrides(&req);
+        ok = ok && (req.dit_cache_mb == -1 && req.disable_gpu_vae);
+
+        setenv("HARMONY_IMG_DIT_CACHE_MB", "2048", 1);
+        setenv("HARMONY_IMG_DISABLE_GPU_VAE", "false", 1);
+        q4_img_gen_req_apply_env_overrides(&req);
+        ok = ok && (req.dit_cache_mb == 2048 && !req.disable_gpu_vae);
+
+        /* Invalid strings must leave prior values untouched */
+        setenv("HARMONY_IMG_DIT_CACHE_MB", "bad_val", 1);
+        setenv("HARMONY_IMG_DISABLE_GPU_VAE", "maybe", 1);
+        q4_img_gen_req_apply_env_overrides(&req);
+        ok = ok && (req.dit_cache_mb == 2048 && !req.disable_gpu_vae);
+
+        unsetenv("HARMONY_IMG_DIT_CACHE_MB");
+        unsetenv("HARMONY_IMG_DISABLE_GPU_VAE");
+        CHECK(ok,
+              "[v7-14f] JNI env override helper (HARMONY_IMG_DIT_CACHE_MB & HARMONY_IMG_DISABLE_GPU_VAE)");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
@@ -5072,6 +5595,7 @@ int main(void) {
     test_v31_ming_vision_and_design_layer();
     test_v301_security_codec_and_robustness_fixes();
     test_v302_perf_and_memory_lifecycle();
+    test_v7_moonshot_ocl_and_tokcache();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

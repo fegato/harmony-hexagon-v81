@@ -34,6 +34,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_img_scheduler.c"
     "${SCRIPT_DIR}/q4_img_vae.c"
     "${SCRIPT_DIR}/q4_img_vae_ocl.c"
+    "${SCRIPT_DIR}/q4_img_tokcache.c"
     "${SCRIPT_DIR}/q4_img_dit_ming.c"
     "${SCRIPT_DIR}/q4_img_te_ming.c"
     "${SCRIPT_DIR}/q4_img_dit_flux2.c"

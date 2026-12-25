@@ -798,18 +798,24 @@ static void img_gemm_ref_worker(void *arg, uint32_t wid, uint32_t nw) {
                 const uint32_t ng = K >> 6;
                 const float *sr = j->fp8_scales + (size_t)ri * ng;
                 for (uint32_t g = 0u; g < ng; g++) {
-                    float s = sr[g] * inv_sh;
+                    const float raw_s = sr[g];
+                    float s = (isfinite(raw_s) && isfinite(inv_sh)) ? (raw_s * inv_sh) : 0.0f;
+                    if (!isfinite(s) || !isfinite(s * 448.0f)) s = 0.0f;
                     for (uint32_t i = 0u; i < 64u; i++) {
                         w_row[g * 64u + i] = img_fp8_e4m3_to_f32(src[g * 64u + i]) * s;
                     }
                 }
             } else {
-                float s = j->fp8_scales[ri] * inv_sh;
+                const float raw_s = j->fp8_scales[ri];
+                float s = (isfinite(raw_s) && isfinite(inv_sh)) ? (raw_s * inv_sh) : 0.0f;
+                if (!isfinite(s) || !isfinite(s * 448.0f)) s = 0.0f;
                 for (uint32_t k = 0u; k < K; k++) w_row[k] = img_fp8_e4m3_to_f32(src[k]) * s;
             }
         } else if (j->qtype == Q4_QT_HVX_Q8_G64 && j->layout_mode == Q4_LAYOUT_ROW_MAJOR) {
             const int8_t *src = (const int8_t *)(j->W_ddr + (size_t)ri * K);
-            float s = j->fp8_scales[ri] * inv_sh;
+            const float raw_s = j->fp8_scales[ri];
+            float s = (isfinite(raw_s) && isfinite(inv_sh)) ? (raw_s * inv_sh) : 0.0f;
+            if (!isfinite(s) || !isfinite(s * 127.0f)) s = 0.0f;
             for (uint32_t k = 0u; k < K; k++) w_row[k] = (float)src[k] * s;
         } else {
             const uint32_t t_idx = ri >> 5;
@@ -2209,16 +2215,22 @@ static inline void img_bf16_prep_rows(const img_bf16_pipe_t *p, const uint8_t *v
         const uint32_t n_base   = b_global << 6;
         const uint32_t ng_full  = K >> 6;
         const uint32_t g_idx    = k0 >> 6;
+        const float    sc_mul   = 256.0f * p->inv_sh;
+        if (wid == 0u) {
+            if (p->fp8_scale_group == 64u) {
+                for (uint32_t n = 0u; n < 64u; n++) {
+                    sw[n] = p->fp8_scales[(size_t)(n_base + n) * ng_full + g_idx];
+                }
+                q4_img_hvx_fp8_sanitize_scales_f32_v81(sw, sw, sc_mul, 64u);
+            } else {
+                q4_img_hvx_fp8_sanitize_scales_f32_v81(sw, p->fp8_scales + n_base, sc_mul, 64u);
+            }
+        }
         for (uint32_t n = wid; n < 64u; n += nw) {
             const uint8_t *w_row = blk_base + (size_t)n * K + k0;
             uint16_t *dst_f16    = p->tmp_w_f16 + (size_t)n * kt_pad64;
             /* Exact bit-level E4M3FN -> FP16 * (1/256), folded as * 256.0f in FP32 epilogue */
             q4_hvx_fp8_e4m3_to_f16_div256_v81(w_row, dst_f16, kt);
-            const uint32_t ng = n_base + n;
-            float sc = (p->fp8_scale_group == 64u)
-                     ? p->fp8_scales[(size_t)ng * ng_full + g_idx]
-                     : p->fp8_scales[ng];
-            sw[n] = sc * 256.0f * p->inv_sh;
         }
         return;
     }
