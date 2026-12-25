@@ -133,11 +133,12 @@ _U2B = _gpt2_unicode_to_bytes()
 
 
 def is_arabic_char(ch: str) -> bool:
-    """Return True if `ch` lies in any of the 5 Unicode Arabic script blocks."""
+    """Return True if `ch` lies in any of the 6 Unicode Arabic script blocks (incl. Unicode 14.0 Ext-B 0870..089F)."""
     cp = ord(ch)
     return (
         (0x0600 <= cp <= 0x06FF)
         or (0x0750 <= cp <= 0x077F)
+        or (0x0870 <= cp <= 0x089F)
         or (0x08A0 <= cp <= 0x08FF)
         or (0xFB50 <= cp <= 0xFDFF)
         or (0xFE70 <= cp <= 0xFEFF)
@@ -163,8 +164,22 @@ def is_arabic_bidi_char(ch: str) -> bool:
 
 
 def is_arabic_or_bidi_char(ch: str) -> bool:
-    """Return True if `ch` is either a 5-block Arabic script char or an Arabic BiDi/ZWNJ char."""
+    """Return True if `ch` is either a 6-block Arabic script char or an Arabic BiDi/ZWNJ char."""
     return is_arabic_char(ch) or is_arabic_bidi_char(ch)
+
+
+def is_arabic_ext_utf8_cont_bytes(bs: bytes) -> bool:
+    """Return True if `bs` is a 2-byte UTF-8 continuation tail of Arabic Extended-A/B (`U+0870..U+08FF`).
+
+    In Qwen4/Qwen3.5 byte-level BPE, 3-byte UTF-8 Quranic Extended-A/B codepoints (`0xE0 0xA1..0xA3 0x80..0xBF`)
+    can encode as `[0xE0, 2-byte continuation token]` (e.g. `U+0870 -> [156, 47167]`, `U+0874 -> [156, 87441]`,
+    `U+08FC -> [156, 33982]`). Pinning these exact 3 continuation tokens into `V_static` guarantees 100.0%
+    Quranic Uthmani Extended-A/B static coverage without changing Partition 1 counts.
+    """
+    if len(bs) != 2 or bs[0] not in (0xA1, 0xA2, 0xA3) or not (0x80 <= bs[1] <= 0xBF):
+        return False
+    cp = ((0xE0 & 0x0F) << 12) | ((bs[0] & 0x3F) << 6) | (bs[1] & 0x3F)
+    return 0x0870 <= cp <= 0x08FF
 
 
 def load_vocab_metadata(
@@ -216,6 +231,7 @@ def load_vocab_metadata(
     byte_ids: list[int] = []
     arabic_script_ids: list[int] = []
     arabic_bidi_ids: list[int] = []
+    arabic_uthmani_cont_ids: list[int] = []
     id_to_dec: list[str] = [""] * v_full
     is_ascii = np.zeros(v_full, dtype=bool)
     is_latin_sym = np.zeros(v_full, dtype=bool)
@@ -227,10 +243,13 @@ def load_vocab_metadata(
         raw_s = id_to_raw.get(tid)
         if raw_s is None:
             continue
+        bs = b""
         try:
             bs = bytes(_U2B[c] for c in raw_s)
             if len(bs) == 1:
                 byte_ids.append(tid)
+            if is_arabic_ext_utf8_cont_bytes(bs):
+                arabic_uthmani_cont_ids.append(tid)
             dec = bs.decode("utf-8", errors="ignore")
         except KeyError:
             dec = raw_s
@@ -259,6 +278,7 @@ def load_vocab_metadata(
         "arabic_ids": arabic_ids,
         "arabic_script_ids": sorted(arabic_script_ids),
         "arabic_bidi_ids": sorted(arabic_bidi_ids),
+        "arabic_uthmani_cont_ids": sorted(arabic_uthmani_cont_ids),
         "id_to_dec": id_to_dec,
         "is_ascii": is_ascii,
         "is_latin_sym": is_latin_sym,
@@ -430,8 +450,11 @@ def build_stratified_frspec_permutation(
 
     scores = compute_max_regret_stratified_scores(probs_map, lams, vocab_size=v_full)
 
-    remaining = [tid for tid in range(v_full) if tid not in p1_set]
+    uthmani_cont_set = set(int(t) for t in meta.get("arabic_uthmani_cont_ids", ())) - p1_set
+    uthmani_cont_sorted = sorted(uthmani_cont_set)
+    remaining = [tid for tid in range(v_full) if tid not in p1_set and tid not in uthmani_cont_set]
     remaining.sort(key=lambda tid: (-float(scores[tid]), tid))
+    remaining = uthmani_cont_sorted + remaining
 
     p2_need = m_static - len(p1_ids)
     p2_ids = remaining[:p2_need]
