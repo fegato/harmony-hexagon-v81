@@ -22,6 +22,7 @@
 #include "q4_dcvs.h"
 #include "q4_smmu_quarantine.h"
 #include "q4_vtcm_layout.h"
+#include "qsa_moonshot_hvx.h"
 #include "../../hw_quant/v4/fitq_ref.h"
 #include "../../hw_quant/v4/fitq2_ref.h"
 
@@ -22803,6 +22804,322 @@ static int run_v7_phase_d_fitq2_unit(void) {
     return fails;
 }
 
+static int run_moonshot_tileweave_qsa_unit(void) {
+    printf("\n=== [UNIT-MOONSHOT-QSA] TileWeave Br=64 + Split-KV T<=4 + K2 5->1 + BUG-4/BUG-6 Guards ===\n");
+    int fails = 0;
+    uint32_t rng = 0x71E3E641u;
+
+    /* M1: TileWeave Br=64 Sparse Prefill (HMX-sim + HVX, >=96-pool dense/sparse split,
+     *     radix sort, dynamic hash table growth, non-mult-4 budget + 3D M-RoPE, P>5120 full_stok) */
+    {
+        const uint32_t MAX_CTX = 5248u;
+        const uint32_t MAX_BLK = 1320u;
+        q4_rm_header_t hdr; memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = Q4_MAGIC_RM; hdr.version = 1u; hdr.n_layers = 4u;
+        hdr.hidden_size = 2048u; hdr.rms_norm_eps = 1e-6f;
+        hdr.qsa_attn_scale = 0.0625f; hdr.qsa_top_k_tokens = 64u;
+        hdr.qsa_layer_mask = (1ULL << 3); hdr.rope_theta = 10000000.0;
+
+        uint8_t  *kv_k  = (uint8_t  *)aligned_alloc(128u, (size_t)MAX_CTX * 512u);
+        uint8_t  *kv_v  = (uint8_t  *)aligned_alloc(128u, (size_t)MAX_CTX * 256u);
+        uint16_t *kv_s  = (uint16_t *)aligned_alloc(128u, (size_t)MAX_CTX * 16u * sizeof(uint16_t));
+        float    *qnw   = (float    *)aligned_alloc(128u, 256u * sizeof(float));
+        float    *knw   = (float    *)aligned_alloc(128u, 256u * sizeof(float));
+        float    *iqnw  = (float    *)aligned_alloc(128u, 128u * sizeof(float));
+        float    *iknw  = (float    *)aligned_alloc(128u, 128u * sizeof(float));
+        float    *vc    = (float    *)aligned_alloc(128u, 512u * sizeof(float));
+        float    *y8k   = (float    *)aligned_alloc(128u, 64u * 8192u * sizeof(float));
+        float    *aux   = (float    *)aligned_alloc(128u, 64u * 1664u * sizeof(float));
+        float    *og_hmx= (float    *)aligned_alloc(128u, 64u * 4096u * sizeof(float));
+        float    *og_hvx= (float    *)aligned_alloc(128u, 64u * 4096u * sizeof(float));
+        float    *og_ref= (float    *)aligned_alloc(128u, 64u * 4096u * sizeof(float));
+        uint16_t *ix_seed = (uint16_t *)aligned_alloc(128u, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+        int ok_alloc = (kv_k && kv_v && kv_s && qnw && knw && iqnw && iknw && vc &&
+                        y8k && aux && og_hmx && og_hvx && og_ref && ix_seed);
+        if (!ok_alloc) {
+            printf("  [FAIL] M1 OOM\n");
+            fails++;
+        } else {
+            for (size_t i = 0u; i < (size_t)MAX_CTX * 512u; ++i) { rng = rng * 1664525u + 1013904223u; kv_k[i] = (uint8_t)((int8_t)((rng >> 24) - 128)); }
+            for (size_t i = 0u; i < (size_t)MAX_CTX * 256u; ++i) { rng = rng * 1664525u + 1013904223u; kv_v[i] = (uint8_t)(rng >> 24); }
+            for (size_t i = 0u; i < (size_t)MAX_CTX * 16u;  ++i) kv_s[i] = 0x3400u;
+            for (uint32_t i = 0u; i < 256u; ++i) { qnw[i] = 0.9f; knw[i] = 0.95f; }
+            for (uint32_t i = 0u; i < 128u; ++i) { iqnw[i] = 0.9f; iknw[i] = 0.9f; }
+            for (uint32_t i = 0u; i < 512u; ++i) { rng = rng * 1664525u + 1013904223u; vc[i] = ((float)(int16_t)(rng >> 16)) * (0.15f / 32768.0f); }
+            for (size_t i = 0u; i < 64u * 8192u; ++i) { rng = rng * 1664525u + 1013904223u; y8k[i] = ((float)(int16_t)(rng >> 16)) * (0.35f / 32768.0f); }
+            for (size_t i = 0u; i < 64u * 1664u; ++i) { rng = rng * 1664525u + 1013904223u; aux[i] = ((float)(int16_t)(rng >> 16)) * (0.35f / 32768.0f); }
+            /* Shape pooled indexer keys so queries share hot blocks (dense pool) AND diverge on unique blocks (sparse pool >= 96!) */
+            for (uint32_t b = 0u; b < MAX_BLK; ++b) {
+                const float boost = (b < 8u) ? 4.0f : (((b % 17u) == 0u) ? 2.2f : 1.0f);
+                for (uint32_t d = 0u; d < 128u; ++d) {
+                    rng = rng * 1664525u + 1013904223u;
+                    float v = ((float)(int16_t)(rng >> 16)) * (0.25f * boost / 32768.0f);
+                    ix_seed[(size_t)b * 128u + d] = q4_f32_to_bf16_bits(v);
+                }
+            }
+
+            q4_state_desc_t st; memset(&st, 0, sizeof(st));
+            st.rm_header_vaddr    = (uint64_t)(uintptr_t)&hdr;
+            st.max_ctx_len        = MAX_CTX;
+            st.kv_format          = Q4_KV_FMT_K8V4_G64;
+            st.qsa_k_vaddr        = (uint64_t)(uintptr_t)kv_k;
+            st.qsa_v_vaddr        = (uint64_t)(uintptr_t)kv_v;
+            st.qsa_kv_scale_vaddr = (uint64_t)(uintptr_t)kv_s;
+
+            q4_engine_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+            q4_engine_init(&ctx, NULL, NULL, &st, NULL, 64u);
+            uint8_t dummy_w[128] __attribute__((aligned(128))) = { 1 };
+            q4_tensor_desc_t td[5]; memset(td, 0, sizeof(td));
+            td[0].n_dims = 1u; td[0].dims[0] = 256u;
+            td[1].n_dims = 1u; td[1].dims[0] = 256u;
+            td[2].n_dims = 1u; td[2].dims[0] = 128u;
+            td[3].n_dims = 1u; td[3].dims[0] = 128u;
+            td[4].n_dims = 1u; td[4].dims[0] = 512u;
+            ctx.layer_t[3][Q4_TID_ATTN_Q_NORM]    = (q4_tensor_view_t){ (const uint8_t *)qnw,  &td[0], {0}, 256u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            ctx.layer_t[3][Q4_TID_ATTN_K_NORM]    = (q4_tensor_view_t){ (const uint8_t *)knw,  &td[1], {0}, 256u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            ctx.layer_t[3][Q4_TID_INDEXER_Q_NORM] = (q4_tensor_view_t){ (const uint8_t *)iqnw, &td[2], {0}, 128u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            ctx.layer_t[3][Q4_TID_INDEXER_K_NORM] = (q4_tensor_view_t){ (const uint8_t *)iknw, &td[3], {0}, 128u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            ctx.layer_t[3][Q4_TID_KV_V_CENTER]    = (q4_tensor_view_t){ (const uint8_t *)vc,   &td[4], {0}, 512u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            ctx.layer_t[3][Q4_TID_INDEXER_Q_PROJ] = (q4_tensor_view_t){ dummy_w, NULL, {0}, 2048u, 512u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            ctx.layer_t[3][Q4_TID_INDEXER_K_PROJ] = (q4_tensor_view_t){ dummy_w, NULL, {0}, 2048u, 128u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+
+            q4_qsa_idx_state_t *ix = &ctx.qsa_idx[0];
+            ix->ix_cap_blocks      = 0u;
+            ix->ix_bf16_cap_blocks = MAX_BLK;
+            ix->ix_pooled          = NULL;
+            ix->ix_pooled_bf16     = (uint16_t *)aligned_alloc(128u, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+            ix->owns_pooled        = 1;
+
+            /* Case M1a: pos=1024, Br=64, budget=64 -> >=96-pool dense/sparse split + dead (kt,qt) skip */
+            {
+                hdr.qsa_top_k_tokens = 64u;
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 1024u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                qsa_tw64_verify_stats_t st_hmx, st_hvx;
+                memset(&st_hmx, 0, sizeof(st_hmx)); memset(&st_hvx, 0, sizeof(st_hvx));
+                int r1 = q4_qsa_tileweave64_host_verify(&ctx, 3u, y8k, aux, 1024u, 64u, NULL, 1, og_hmx, &st_hmx);
+
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 1024u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r2 = q4_qsa_tileweave64_host_verify(&ctx, 3u, y8k, aux, 1024u, 64u, NULL, 0, og_hvx, &st_hvx);
+
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 1024u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r3 = q4_qsa_layer_causal_batched(&ctx, 3u, y8k, aux, 64u, 1024u, NULL, Q4_STEP_FLAG_REF_C_KERNELS, og_ref, NULL);
+
+                cmp_stat_t chmx = cmp_f32(og_hmx, og_ref, 64u * 4096u);
+                cmp_stat_t chvx = cmp_f32(og_hvx, og_ref, 64u * 4096u);
+                int fin = 1;
+                for (uint32_t i = 0u; i < 64u * 4096u; ++i) {
+                    if (!isfinite(og_hmx[i]) || !isfinite(og_hvx[i])) { fin = 0; break; }
+                }
+                int ok = (r1 == Q4_OK && r2 == Q4_OK && r3 == Q4_OK && fin &&
+                          st_hmx.n_unique_blks >= 96u && st_hmx.n_dense_pool > 0u && st_hmx.n_sparse_pool > 0u &&
+                          st_hmx.active_qt_kt_pairs < st_hmx.total_qt_kt_pairs &&
+                          st_hvx.gen_after != st_hmx.gen_after &&
+                          chvx.cos_sim >= 0.99999 && chmx.cos_sim >= 0.9998);
+                printf("  [%s] M1a TileWeave Br=64 (P=1024,B=64,vc): uniq=%u(dense=%u,sparse=%u) pairs=%u/%u hvx_cos=%.7f hmx_cos=%.7f gen=%u->%u\n",
+                       ok ? "PASS" : "FAIL", st_hmx.n_unique_blks, st_hmx.n_dense_pool, st_hmx.n_sparse_pool,
+                       st_hmx.active_qt_kt_pairs, st_hmx.total_qt_kt_pairs,
+                       chvx.cos_sim, chmx.cos_sim, (unsigned)st_hmx.gen_after, (unsigned)st_hvx.gen_after);
+                if (!ok) fails++;
+            }
+
+            /* Case M1b: pos=4096, Br=64, budget=128 -> dynamic hash table grow + 2-pass DDR radix sort */
+            {
+                hdr.qsa_top_k_tokens = 128u;
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 4096u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                qsa_tw64_verify_stats_t st4k; memset(&st4k, 0, sizeof(st4k));
+                int r1 = q4_qsa_tileweave64_host_verify(&ctx, 3u, y8k, aux, 4096u, 64u, NULL, 1, og_hmx, &st4k);
+
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 4096u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r2 = q4_qsa_tileweave64_host_verify(&ctx, 3u, y8k, aux, 4096u, 64u, NULL, 0, og_hvx, NULL);
+
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 4096u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r3 = q4_qsa_layer_causal_batched(&ctx, 3u, y8k, aux, 64u, 4096u, NULL, Q4_STEP_FLAG_REF_C_KERNELS, og_ref, NULL);
+
+                cmp_stat_t chmx = cmp_f32(og_hmx, og_ref, 64u * 4096u);
+                cmp_stat_t chvx = cmp_f32(og_hvx, og_ref, 64u * 4096u);
+                int ok = (r1 == Q4_OK && r2 == Q4_OK && r3 == Q4_OK &&
+                          st4k.n_unique_blks >= 96u && chvx.cos_sim >= 0.99999 && chmx.cos_sim >= 0.9998);
+                printf("  [%s] M1b TileWeave Br=64 (P=4096,B=128): uniq=%u(d=%u,s=%u) cells=%u hvx_cos=%.7f hmx_cos=%.7f\n",
+                       ok ? "PASS" : "FAIL", st4k.n_unique_blks, st4k.n_dense_pool, st4k.n_sparse_pool,
+                       st4k.n_cells, chvx.cos_sim, chmx.cos_sim);
+                if (!ok) fails++;
+            }
+
+            /* Case M1c: Non-mult-4 budget=66 + 3D M-RoPE across partial R=4 boundary (pos=1025, K=16) + BUG-4 */
+            {
+                int32_t pos3d[16 * 3];
+                for (uint32_t t = 0u; t < 16u; ++t) {
+                    pos3d[t * 3u + 0u] = (int32_t)(1025u + t);
+                    pos3d[t * 3u + 1u] = (int32_t)(10u + (t & 3u));
+                    pos3d[t * 3u + 2u] = (int32_t)(20u + (t >> 2));
+                }
+                hdr.qsa_top_k_tokens = 66u;
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 1025u; ix->ix_tail_pos3d_valid = 0u;
+                memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r1 = q4_qsa_tileweave64_host_verify(&ctx, 3u, y8k, aux, 1025u, 16u, pos3d, 1, og_hmx, NULL);
+                int b4_ok = (ix->ix_len == 1041u && ix->ix_tail_pos3d_valid == 1u &&
+                             ix->ix_tail_pos3d[0] == pos3d[15u * 3u + 0u] &&
+                             ix->ix_tail_pos3d[1] == pos3d[15u * 3u + 1u] &&
+                             ix->ix_tail_pos3d[2] == pos3d[15u * 3u + 2u]);
+
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 1025u; ix->ix_tail_pos3d_valid = 0u;
+                memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r2 = q4_qsa_tileweave64_host_verify(&ctx, 3u, y8k, aux, 1025u, 16u, pos3d, 0, og_hvx, NULL);
+
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 1025u; ix->ix_tail_pos3d_valid = 0u;
+                memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r3 = q4_qsa_layer_causal_batched(&ctx, 3u, y8k, aux, 16u, 1025u, pos3d, Q4_STEP_FLAG_REF_C_KERNELS, og_ref, NULL);
+
+                cmp_stat_t chmx = cmp_f32(og_hmx, og_ref, 16u * 4096u);
+                cmp_stat_t chvx = cmp_f32(og_hvx, og_ref, 16u * 4096u);
+                int ok = (r1 == Q4_OK && r2 == Q4_OK && r3 == Q4_OK && b4_ok &&
+                          chvx.cos_sim >= 0.99999 && chmx.cos_sim >= 0.9998);
+                printf("  [%s] M1c TileWeave non-mult4(B=66)+3D-MRoPE+R=4-boundary: bug4=%d hvx_cos=%.7f hmx_cos=%.7f\n",
+                       ok ? "PASS" : "FAIL", b4_ok, chvx.cos_sim, chmx.cos_sim);
+                if (!ok) fails++;
+            }
+
+            /* Case M1d: Live qsa_layer_causal_full_stok P>5120 -> TileWeave Br=64 route */
+            {
+                hdr.qsa_top_k_tokens = 64u;
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 5120u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r1 = q4_qsa_layer_causal_batched(&ctx, 3u, y8k, aux, 16u, 5120u, NULL, Q4_STEP_FLAG_USE_HMX, og_hmx, NULL);
+
+                memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                ix->ix_len = 5120u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                int r2 = q4_qsa_layer_causal_batched(&ctx, 3u, y8k, aux, 16u, 5120u, NULL, Q4_STEP_FLAG_REF_C_KERNELS, og_ref, NULL);
+
+                cmp_stat_t cmp5k = cmp_f32(og_hmx, og_ref, 16u * 4096u);
+                int ok = (r1 == Q4_OK && r2 == Q4_OK && cmp5k.cos_sim >= 0.99999);
+                printf("  [%s] M1d Live full_stok P=5120 (>5120 TileWeave route, K=16, B=64): cos=%.7f max_abs=%.2e\n",
+                       ok ? "PASS" : "FAIL", cmp5k.cos_sim, (double)cmp5k.max_abs);
+                if (!ok) fails++;
+            }
+
+            /* Case M2: Batched T=2,3,4 Split-KV Sparse Decode (K8V4_G64+vc AND INT8_SYM) */
+            {
+                uint8_t *kv_v8 = (uint8_t *)aligned_alloc(128u, (size_t)MAX_CTX * 512u);
+                int ok_m2 = (kv_v8 != NULL);
+                double worst_cos = 1.0;
+                if (ok_m2) {
+                    for (size_t i = 0u; i < (size_t)MAX_CTX * 512u; ++i) {
+                        rng = rng * 1664525u + 1013904223u;
+                        kv_v8[i] = (uint8_t)((int8_t)((rng >> 24) - 128));
+                    }
+                    hdr.qsa_top_k_tokens = 64u;
+                    for (int fi = 0; fi < 2; ++fi) {
+                        st.kv_format   = (fi == 0) ? Q4_KV_FMT_K8V4_G64 : Q4_KV_FMT_INT8_SYM;
+                        st.qsa_v_vaddr = (uint64_t)(uintptr_t)((fi == 0) ? kv_v : kv_v8);
+                        for (uint32_t tc = 2u; tc <= 4u; ++tc) {
+                            memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                            ix->ix_len = 1025u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                            int rf = q4_qsa_layer_causal_batched(&ctx, 3u, y8k, aux, tc, 1025u, NULL, 0u, og_hvx, NULL);
+
+                            memcpy(ix->ix_pooled_bf16, ix_seed, (size_t)MAX_BLK * 128u * sizeof(uint16_t));
+                            ix->ix_len = 1025u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail)); memset(ix->ix_dead_bf16, 0, sizeof(ix->ix_dead_bf16));
+                            int rr = q4_qsa_layer_causal_batched(&ctx, 3u, y8k, aux, tc, 1025u, NULL, Q4_STEP_FLAG_REF_C_KERNELS, og_ref, NULL);
+
+                            cmp_stat_t cm = cmp_f32(og_hvx, og_ref, (size_t)tc * 4096u);
+                            if (cm.cos_sim < worst_cos) worst_cos = cm.cos_sim;
+                            for (uint32_t i = 0u; i < tc * 4096u; ++i) {
+                                if (!isfinite(og_hvx[i])) { ok_m2 = 0; break; }
+                            }
+                            if (rf != Q4_OK || rr != Q4_OK || !(cm.cos_sim >= 0.999999)) ok_m2 = 0;
+                        }
+                    }
+                    free(kv_v8);
+                }
+                st.kv_format = Q4_KV_FMT_K8V4_G64;
+                st.qsa_v_vaddr = (uint64_t)(uintptr_t)kv_v;
+                printf("  [%s] M2 Batched T=2,3,4 Split-KV Sparse Decode (K8V4+vc & INT8_SYM, P=1025): worst_cos=%.7f\n",
+                       ok_m2 ? "PASS" : "FAIL", worst_cos);
+                if (!ok_m2) fails++;
+            }
+
+            q4_engine_destroy(&ctx);
+        }
+        free(kv_k); free(kv_v); free(kv_s); free(qnw); free(knw); free(iqnw); free(iknw);
+        free(vc); free(y8k); free(aux); free(og_hmx); free(og_hvx); free(og_ref); free(ix_seed);
+    }
+
+    /* M3: K2 5->1 RMSNorm+Mul+RoPE+PostScale+Hadamard+KV_Store reference + BUG-6 NaN/Inf guards */
+    {
+        float k_in[256], knw[256], mul[256], rc[32], rs[32], k_out[256], k_chk[256];
+        int8_t kd_a[256], kd_b[256];
+        uint16_t sd_a[4], sd_b[4], f16_a[256];
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            rng = rng * 1664525u + 1013904223u; k_in[i] = ((float)(int16_t)(rng >> 16)) * (1.2f / 32768.0f);
+            rng = rng * 1664525u + 1013904223u; knw[i]  = ((float)(int16_t)(rng >> 16)) * (0.4f / 32768.0f);
+            rng = rng * 1664525u + 1013904223u; mul[i]  = 0.5f + ((float)(int16_t)(rng >> 16)) * (0.3f / 32768.0f);
+        }
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            float th = 0.03f * (float)(i + 1u);
+            rc[i] = cosf(th); rs[i] = sinf(th);
+        }
+        int ok_m3 = 1;
+        for (int p1 = 0; p1 < 2; ++p1) {
+            for (int had = 0; had < 2; ++had) {
+                int r_ref = qsa_ref_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, p1, 0.75f, had,
+                                                     kd_a, sd_a, f16_a, k_out);
+                /* Independent step-by-step oracle */
+                float ss = 0.0f;
+                for (uint32_t i = 0u; i < 256u; ++i) ss += k_in[i] * k_in[i];
+                float ir = 1.0f / sqrtf(ss * (1.0f / 256.0f) + 1e-6f);
+                for (uint32_t i = 0u; i < 256u; ++i) {
+                    k_chk[i] = k_in[i] * (ir * 0.75f) * (p1 ? (1.0f + knw[i]) : knw[i]) * mul[i];
+                }
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    float a = k_chk[i], b = k_chk[32u + i];
+                    k_chk[i] = a * rc[i] - b * rs[i];
+                    k_chk[32u + i] = b * rc[i] + a * rs[i];
+                }
+                if (had) {
+                    for (uint32_t g = 0u; g < 4u; ++g) qsa_m_fwht64_ref(k_chk + (size_t)g * 64u);
+                }
+                for (uint32_t g = 0u; g < 4u; ++g) {
+                    float am = 0.0f;
+                    for (uint32_t i = 0u; i < 64u; ++i) { float v = fabsf(k_chk[g * 64u + i]); if (v > am) am = v; }
+                    sd_b[g] = q4_f32_to_f16_bits(am * (1.0f / 127.0f));
+                    float s = q4_f16_to_f32_bits(sd_b[g]);
+                    float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+                    for (uint32_t i = 0u; i < 64u; ++i) {
+                        int32_t q = (int32_t)lrintf(k_chk[g * 64u + i] * inv);
+                        if (q > 127) q = 127;
+                        if (q < -127) q = -127;
+                        kd_b[g * 64u + i] = (int8_t)q;
+                    }
+                }
+                cmp_stat_t cm = cmp_f32(k_out, k_chk, 256u);
+                int kd_mism = 0;
+                for (uint32_t i = 0u; i < 256u; ++i) if (kd_a[i] != kd_b[i]) kd_mism++;
+                for (uint32_t g = 0u; g < 4u; ++g) if (sd_a[g] != sd_b[g]) kd_mism++;
+                if (r_ref != 1 || kd_mism != 0 || !(cm.cos_sim >= 0.9999999)) ok_m3 = 0;
+            }
+        }
+        /* BUG-6 NaN / Inf guard checks */
+        k_in[13] = NAN;
+        int g_nan = qsa_ref_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 1, 1.0f, 1, kd_a, sd_a, f16_a, k_out);
+        k_in[13] = 0.25f; mul[7] = INFINITY;
+        int g_inf = qsa_ref_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 0, 1.0f, 0, kd_a, sd_a, f16_a, k_out);
+        if (g_nan != 0 || g_inf != 0) ok_m3 = 0;
+        printf("  [%s] M3 K2 5->1 RMSNorm+Mul+RoPE+PostScale+Hadamard+KV_Store (p1=0/1,had=0/1) + BUG-6 guards(nan=%d,inf=%d)\n",
+               ok_m3 ? "PASS" : "FAIL", g_nan, g_inf);
+        if (!ok_m3) fails++;
+    }
+
+    return fails;
+}
+
 int main(int argc, char **argv) {
     const char *models_dir = "/work/models";
     int use_df_q4 = 0;
@@ -22845,7 +23162,8 @@ int main(int argc, char **argv) {
                     + run_eg_b5_dfly2_unit()
                     + run_v7_dsp_multimodal_opt_unit()
                     + run_v302_cdsp_sleep_gdn_unit()
-                    + run_v7_phase_d_fitq2_unit();
+                    + run_v7_phase_d_fitq2_unit()
+                    + run_moonshot_tileweave_qsa_unit();
     if (unit_only) {
         printf("UNIT SUMMARY: total_fails=%d\n", total_fails);
         return (total_fails == 0) ? 0 : 1;

@@ -13,6 +13,7 @@
 #include <hexagon_types.h>
 #include <hexagon_protos.h>
 #include "q4_dsp_internal.h"
+#include "qsa_moonshot_hvx.h"
 #include "q4_act_l1d.h"
 #include "q4_fitq_v81.h"
 #include "../../hw_quant/v4/fitq_ref.h"
@@ -12749,6 +12750,294 @@ done_col: ;
         }
 
         fails += vis302_fail;
+    }
+
+    /* =====================================================================
+     * MOONSHOT-QSA: K3 (vlut16 direct interleaved S->P), K1 (2-cell Q8_0
+     * vrmpy + 8H dealt HVX_VectorPair PV), K2 (5->1 RMSNorm+MUL+RoPE+Scale+
+     * FWHT64+KV_STORE + BUG-6 NaN/Inf guard) — parity & exact v81 cycle A/B!
+     * ===================================================================== */
+    {
+        int mq_fail = 0;
+        uint32_t m_rng = 0x51534126u;
+        /* 1. Exhaustive 32,768 nonpositive FP16 check on vlut16 exp2_f16_le0_x2 */
+        {
+            static uint16_t in_h[32768]  __attribute__((aligned(128)));
+            static uint16_t out_h[32768] __attribute__((aligned(128)));
+            for (uint32_t i = 0u; i < 32768u; i++) in_h[i] = (uint16_t)(0x8000u | i);
+            const HVX_Vector v_lut = *((const HVX_Vector *)qsa_m_exp2_f16_le0_lut16);
+            for (uint32_t i = 0u; i < 32768u; i += 128u) {
+                HVX_Vector x0 = *((const HVX_Vector *)(in_h + i));
+                HVX_Vector x1 = *((const HVX_Vector *)(in_h + i + 64u));
+                HVX_Vector p0, p1;
+                qsa_m_exp2_f16_le0_x2(x0, x1, v_lut, &p0, &p1);
+                *((HVX_Vector *)(out_h + i))       = p0;
+                *((HVX_Vector *)(out_h + i + 64u)) = p1;
+            }
+            uint32_t nonfin = 0u;
+            double max_rel = 0.0;
+            for (uint32_t i = 0u; i < 32768u; i++) {
+                if ((out_h[i] & 0x7C00u) == 0x7C00u) { nonfin++; continue; }
+                float xf = sim_f16_to_f32_exact(in_h[i]);
+                if (isfinite(xf) && xf >= -14.0f && xf <= 0.0f) {
+                    double ref = exp2((double)xf);
+                    double got = (double)sim_f16_to_f32_exact(out_h[i]);
+                    double rel = fabs(got - ref) / (ref + 1e-12);
+                    if (rel > max_rel) max_rel = rel;
+                }
+            }
+            int ok_e = (nonfin == 0u && max_rel <= 0.002);
+            if (!ok_e) mq_fail++;
+            printf("[%s] MOONSHOT-QSA-K3-EXHAUSTIVE32K: nonfin=%u max_rel_[-14,0]=%.4f%%\n",
+                   ok_e ? "PASS" : "FAIL", (unsigned)nonfin, max_rel * 100.0);
+        }
+
+        /* 2. K3a (K_acc=256) & K3b (G=64) Direct Interleaved S->P + vlut16 A/B vs ASM */
+        {
+            static uint8_t s_out[32768] __attribute__((aligned(2048)));
+            static uint8_t p_old[8192]  __attribute__((aligned(2048)));
+            static uint8_t p_new[8192]  __attribute__((aligned(2048)));
+            static float   sc_w[256]    __attribute__((aligned(128)));
+            static float   sx_q[256]    __attribute__((aligned(128)));
+            static float   mo[64], lo[64], ao[64], bo[64];
+            static float   mn[64], ln[64], an[64], bn[64];
+            static uint64_t qm[8] = {
+                ~0ULL, 0x0000FFFFFFFFFFFFULL, ~0ULL, 0ULL,
+                ~0ULL, 0xF0F0F0F0F0F0F0F0ULL, ~0ULL, ~0ULL
+            };
+            for (uint32_t i = 0u; i < 32768u; i++) s_out[i] = (uint8_t)(0x78u + ((i * 37u) & 0x0Fu));
+            for (uint32_t i = 0u; i < 256u; i++) {
+                sc_w[i] = 0.002f + 0.0001f * (float)(i & 15u);
+                sx_q[i] = 0.03f  + 0.002f  * (float)(i & 7u);
+            }
+            for (int mode = 0; mode < 2; mode++) {
+                for (int i = 0; i < 64; i++) { mo[i] = mn[i] = -0.5f; lo[i] = ln[i] = 1.2f; }
+                q4_qsa_sm4_arg_t a_old = { s_out, p_old, sc_w, sx_q, mo, lo, ao, bo, qm, 16u, 64u };
+                q4_qsa_sm4_arg_t a_new = { s_out, p_new, sc_w, sx_q, mn, ln, an, bn, qm, 16u, 64u };
+                unsigned long long t0 = hexagon_sim_read_pcycles();
+                if (mode == 0) q4_hvx_qsa_sm4_packp_k256_v81(&a_old);
+                else           q4_hvx_qsa_sm4_packp_v81(&a_old);
+                unsigned long long c_old = hexagon_sim_read_pcycles() - t0;
+                t0 = hexagon_sim_read_pcycles();
+                if (mode == 0) qsa_hvx_sm4_packp_vlut16_k256(&a_new);
+                else           qsa_hvx_sm4_packp_vlut16_g64(&a_new);
+                unsigned long long c_new = hexagon_sim_read_pcycles() - t0;
+
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                float max_m = 0.0f;
+                const uint16_t *po = (const uint16_t *)p_old, *pn = (const uint16_t *)p_new;
+                for (int i = 0; i < 4096; i++) {
+                    double a = (double)sim_f16_to_f32_exact(po[i]);
+                    double b = (double)sim_f16_to_f32_exact(pn[i]);
+                    dot += a * b; na += a * a; nb += b * b;
+                }
+                for (int i = 0; i < 64; i++) {
+                    float dm = fabsf(mo[i] - mn[i]);
+                    if (dm > max_m) max_m = dm;
+                }
+                double cos_p = dot / (sqrt(na * nb) + 1e-30);
+                int ok_k3 = (cos_p >= 0.99999 && max_m == 0.0f && c_new < c_old);
+                if (!ok_k3) mq_fail++;
+                printf("[%s] MOONSHOT-QSA-K3%s: old=%llu new=%llu (%.2fx) cos=%.7f max_m=%.1e\n",
+                       ok_k3 ? "PASS" : "FAIL", mode == 0 ? "a-K256" : "b-G64 ",
+                       c_old, c_new, (double)c_old / (double)(c_new ? c_new : 1u), cos_p, (double)max_m);
+            }
+        }
+
+        /* 3. K1a (INT8_SYM) & K1b (K8V4_G64 + v_center): 65 cells (32x 2-cell + 1x 1-cell tail!) */
+        {
+            const uint32_t NC = 65u;
+            static float   q_f[8 * 256]   __attribute__((aligned(128)));
+            static int8_t  qq[8 * 256]    __attribute__((aligned(128)));
+            static float   qd_sc[32]      __attribute__((aligned(128)));
+            static int8_t  k_i8[65 * 256] __attribute__((aligned(128)));
+            static float   k_sc[65 * 4]   __attribute__((aligned(128)));
+            static int8_t  v_i8[65 * 256] __attribute__((aligned(128)));
+            static uint8_t v_u4[65 * 128] __attribute__((aligned(128)));
+            static float   v_sc[65 * 4]   __attribute__((aligned(128)));
+            static float   vc[256]        __attribute__((aligned(128)));
+            static float   v_tmp[256]     __attribute__((aligned(128)));
+            static float   acc_o[8 * 256] __attribute__((aligned(128)));
+            static float   acc_n[8 * 256] __attribute__((aligned(128)));
+            static float   ml_o[128]      __attribute__((aligned(128)));
+            static float   ml_n[128]      __attribute__((aligned(128)));
+            for (uint32_t i = 0u; i < 8u * 256u; i++) {
+                m_rng = m_rng * 1664525u + 1013904223u;
+                q_f[i] = ((float)(int16_t)(m_rng >> 16)) * (2.0f / 32768.0f);
+            }
+            for (uint32_t i = 0u; i < 256u; i++) {
+                m_rng = m_rng * 1664525u + 1013904223u;
+                vc[i] = ((float)(int16_t)(m_rng >> 16)) * (0.5f / 32768.0f);
+            }
+            for (uint32_t i = 0u; i < NC * 256u; i++) {
+                m_rng = m_rng * 1664525u + 1013904223u; k_i8[i] = (int8_t)((int)((m_rng >> 16) % 255u) - 127);
+                m_rng = m_rng * 1664525u + 1013904223u; v_i8[i] = (int8_t)((int)((m_rng >> 16) % 255u) - 127);
+            }
+            for (uint32_t i = 0u; i < NC * 128u; i++) {
+                m_rng = m_rng * 1664525u + 1013904223u; v_u4[i] = (uint8_t)(m_rng >> 24);
+            }
+            for (uint32_t i = 0u; i < NC * 4u; i++) {
+                k_sc[i] = 0.015f + 0.002f * (float)(i & 3u);
+                v_sc[i] = 0.025f + 0.003f * (float)(i & 3u);
+            }
+            w2a_quant_q8_g64_8h(q_f, 0.0625f, qq, qd_sc);
+            for (int is_v4 = 0; is_v4 < 2; is_v4++) {
+                memset(acc_o, 0, sizeof(acc_o)); memset(acc_n, 0, sizeof(acc_n));
+                memset(ml_o, 0, sizeof(ml_o));   memset(ml_n, 0, sizeof(ml_n));
+                for (int h = 0; h < 8; h++) ml_o[h] = ml_n[h] = -FLT_MAX;
+                unsigned long long t0 = hexagon_sim_read_pcycles();
+                for (uint32_t c = 0u; c < NC; c++) {
+                    if (is_v4) q4_hvx_dequant_v4_g64_256_v81(v_u4 + c * 128u, v_sc + c * 4u, vc, v_tmp);
+                    else       q4_hvx_dequant_i8_g64_256_v81(v_i8 + c * 256u, v_sc + c * 4u, v_tmp);
+                    q4_qsa_k8_step_arg_t ka = { qq, qd_sc, k_i8 + c * 256u, k_sc + c * 4u, v_tmp, ml_o, acc_o };
+                    q4_hvx_qsa_gqa8_k8_vrmpy_step_v81(&ka);
+                }
+                unsigned long long c_old = hexagon_sim_read_pcycles() - t0;
+                t0 = hexagon_sim_read_pcycles();
+                for (uint32_t c = 0u; c + 2u <= NC; c += 2u) {
+                    const void *v0 = is_v4 ? (const void *)(v_u4 + c * 128u) : (const void *)(v_i8 + c * 256u);
+                    const void *v1 = is_v4 ? (const void *)(v_u4 + (c + 1u) * 128u) : (const void *)(v_i8 + (c + 1u) * 256u);
+                    qsa_hvx_gqa8_dealt_step_2cell(qq, qd_sc,
+                        k_i8 + c * 256u, k_sc + c * 4u, v0, v_sc + c * 4u,
+                        k_i8 + (c + 1u) * 256u, k_sc + (c + 1u) * 4u, v1, v_sc + (c + 1u) * 4u,
+                        is_v4, ml_n, acc_n);
+                }
+                qsa_hvx_gqa8_dealt_step_1cell(qq, qd_sc,
+                    k_i8 + 64u * 256u, k_sc + 64u * 4u,
+                    is_v4 ? (const void *)(v_u4 + 64u * 128u) : (const void *)(v_i8 + 64u * 256u),
+                    v_sc + 64u * 4u, is_v4, ml_n, acc_n);
+                for (uint32_t h = 0u; h < 8u; h++) {
+                    if (is_v4) qsa_m_undeal_v4_256_inplace(acc_n + h * 256u, vc, ml_n[96u + h]);
+                    else       qsa_m_undeal_i8_256_inplace(acc_n + h * 256u);
+                }
+                unsigned long long c_new = hexagon_sim_read_pcycles() - t0;
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (uint32_t h = 0u; h < 8u; h++) {
+                    for (uint32_t d = 0u; d < 256u; d++) {
+                        double a = (double)(acc_o[h * 256u + d] / ml_o[8u + h]);
+                        double b = (double)(acc_n[h * 256u + d] / ml_n[8u + h]);
+                        dot += a * b; na += a * a; nb += b * b;
+                    }
+                }
+                double cos_k1 = dot / (sqrt(na * nb) + 1e-30);
+                int ok_k1 = (cos_k1 >= 0.999999 && c_new < c_old);
+                if (!ok_k1) mq_fail++;
+                printf("[%s] MOONSHOT-QSA-K1%s(65c): old=%llu new=%llu (%.2fx) cos=%.7f\n",
+                       ok_k1 ? "PASS" : "FAIL", is_v4 ? "b-V4" : "a-I8",
+                       c_old, c_new, (double)c_old / (double)(c_new ? c_new : 1u), cos_k1);
+            }
+        }
+
+        /* 4. K2a (KV store) & K2b (full 5->1 w/ mul + post_scale + FWHT64 + BUG-6 NaN/Inf guard) */
+        {
+            static float k_in[512]   __attribute__((aligned(128)));
+            static float v_in[512]   __attribute__((aligned(128)));
+            static float knw[256]    __attribute__((aligned(128)));
+            static float knw_p1[256] __attribute__((aligned(128)));
+            static float mul[256]    __attribute__((aligned(128)));
+            static float vc[512]     __attribute__((aligned(128)));
+            static float rc[32]      __attribute__((aligned(128)));
+            static float rs[32]      __attribute__((aligned(128)));
+            static float k_tmp[512]  __attribute__((aligned(128)));
+            static float kf_r[256]   __attribute__((aligned(128)));
+            static float kf_g[256]   __attribute__((aligned(128)));
+            static int8_t   kd_r[512] __attribute__((aligned(128))), kd_g[512] __attribute__((aligned(128)));
+            static uint8_t  vd_r[256] __attribute__((aligned(128))), vd_g[256] __attribute__((aligned(128)));
+            static uint16_t sd_r[16], sd_g[16];
+            static uint16_t tf_r[512] __attribute__((aligned(128))), tf_g[512] __attribute__((aligned(128)));
+            for (int i = 0; i < 512; i++) {
+                m_rng = m_rng * 1664525u + 1013904223u; k_in[i] = ((float)(int16_t)(m_rng >> 16)) * (2.0f / 32768.0f);
+                m_rng = m_rng * 1664525u + 1013904223u; v_in[i] = ((float)(int16_t)(m_rng >> 16)) * (2.0f / 32768.0f);
+                m_rng = m_rng * 1664525u + 1013904223u; vc[i]   = ((float)(int16_t)(m_rng >> 16)) * (0.4f / 32768.0f);
+            }
+            for (int i = 0; i < 256; i++) {
+                knw[i] = 0.85f + 0.001f * (float)i; knw_p1[i] = 1.0f + knw[i];
+                mul[i] = 0.90f + 0.001f * (float)(i & 63);
+            }
+            for (int i = 0; i < 32; i++) { float a = 0.1f * (float)i; rc[i] = cosf(a); rs[i] = sinf(a); }
+
+            unsigned long long t0 = hexagon_sim_read_pcycles();
+            for (int it = 0; it < 8; it++) {
+                float ak8[8], av8[8], sk8[8], sv8[8];
+                q4_hvx_rmsnorm_neox_rope_256_f32_v81(k_tmp +   0, k_in +   0, knw, rc, rs, 1e-6f);
+                q4_hvx_rmsnorm_neox_rope_256_f32_v81(k_tmp + 256, k_in + 256, knw, rc, rs, 1e-6f);
+                q4_hvx_kv_amax8_f32_v81(k_tmp, NULL, NULL, ak8);
+                q4_hvx_kv_amax8_f32_v81(v_in,  vc,   NULL, av8);
+                for (int g = 0; g < 8; g++) {
+                    sd_r[g]      = q4_f32_to_f16_bits(ak8[g] / 127.0f);
+                    sd_r[8 + g]  = q4_f32_to_f16_bits(av8[g] / 7.5f);
+                    sk8[g] = q4_f16_to_f32_bits(sd_r[g]);
+                    sv8[g] = q4_f16_to_f32_bits(sd_r[8 + g]);
+                }
+                q4_hvx_kv_quant_k8_512_v81(k_tmp, sk8, kd_r);
+                q4_hvx_kv_quant_v4_512_v81(v_in, vc, sv8, vd_r);
+                q4_hvx_f32_to_f16_v81(k_tmp, tf_r, 512u);
+            }
+            unsigned long long c_k2a_old = hexagon_sim_read_pcycles() - t0;
+            t0 = hexagon_sim_read_pcycles();
+            for (int it = 0; it < 8; it++) {
+                qsa_hvx_fused_k_5to1_256(k_in +   0, knw, NULL, rc, rs, 1e-6f, 0, 1.0f, 0, kd_g +   0, sd_g +  0, tf_g +   0, NULL);
+                qsa_hvx_fused_k_5to1_256(k_in + 256, knw, NULL, rc, rs, 1e-6f, 0, 1.0f, 0, kd_g + 256, sd_g +  4, tf_g + 256, NULL);
+                qsa_hvx_fused_v_store_256(v_in +   0, vc +   0, 1, vd_g +   0, sd_g +  8, NULL);
+                qsa_hvx_fused_v_store_256(v_in + 256, vc + 256, 1, vd_g + 128, sd_g + 12, NULL);
+            }
+            unsigned long long c_k2a_new = hexagon_sim_read_pcycles() - t0;
+            int max_kd = 0, max_vd = 0;
+            for (int i = 0; i < 512; i++) { int d = abs((int)kd_r[i] - (int)kd_g[i]); if (d > max_kd) max_kd = d; }
+            for (int i = 0; i < 256; i++) {
+                int d0 = abs((int)(vd_r[i] & 0xF) - (int)(vd_g[i] & 0xF));
+                int d1 = abs((int)(vd_r[i] >> 4)  - (int)(vd_g[i] >> 4));
+                if (d0 > max_vd) max_vd = d0;
+                if (d1 > max_vd) max_vd = d1;
+            }
+            int ok_k2a = (max_kd <= 1 && max_vd <= 1 && c_k2a_new < c_k2a_old);
+            if (!ok_k2a) mq_fail++;
+            printf("[%s] MOONSHOT-QSA-K2a-KV: old=%llu new=%llu (%.2fx) max_kd=%d max_vd=%d\n",
+                   ok_k2a ? "PASS" : "FAIL", c_k2a_old, c_k2a_new,
+                   (double)c_k2a_old / (double)(c_k2a_new ? c_k2a_new : 1u), max_kd, max_vd);
+
+            t0 = hexagon_sim_read_pcycles();
+            for (int it = 0; it < 8; it++) {
+                float ak4[8], sk4[8];
+                q4_hvx_rmsnorm_neox_rope_256_f32_v81(k_tmp, k_in, knw_p1, rc, rs, 1e-6f);
+                for (int i = 0; i < 256; i++) k_tmp[i] = k_tmp[i] * mul[i] * 0.75f;
+                q4_hvx_fwht64_f32_v81(k_tmp, 4u);
+                q4_hvx_kv_amax8_f32_v81(k_tmp, NULL, NULL, ak4);
+                for (int g = 0; g < 4; g++) { sd_r[g] = q4_f32_to_f16_bits(ak4[g] / 127.0f); sk4[g] = q4_f16_to_f32_bits(sd_r[g]); }
+                q4_hvx_kv_quant_k8_512_v81(k_tmp, sk4, kd_r);
+                q4_hvx_f32_to_f16_v81(k_tmp, tf_r, 256u);
+            }
+            unsigned long long c_k2b_old = hexagon_sim_read_pcycles() - t0;
+            int rc_ref = qsa_ref_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 1, 0.75f, 1, kd_r, sd_r, tf_r, kf_r);
+            int rc_hvx = 0;
+            t0 = hexagon_sim_read_pcycles();
+            for (int it = 0; it < 8; it++) {
+                rc_hvx = qsa_hvx_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 1, 0.75f, 1, kd_g, sd_g, tf_g, kf_g);
+            }
+            unsigned long long c_k2b_new = hexagon_sim_read_pcycles() - t0;
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int i = 0; i < 256; i++) { dot += (double)kf_r[i] * (double)kf_g[i]; na += (double)kf_r[i] * (double)kf_r[i]; nb += (double)kf_g[i] * (double)kf_g[i]; }
+            double cos_51 = dot / (sqrt(na * nb) + 1e-30);
+            int max_kd5 = 0;
+            for (int i = 0; i < 256; i++) { int d = abs((int)kd_r[i] - (int)kd_g[i]); if (d > max_kd5) max_kd5 = d; }
+            float sv_k = k_in[77], sv_v = v_in[33];
+            k_in[77] = NAN;
+            int g_nan_k = (qsa_hvx_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 1, 0.75f, 1, kd_g, sd_g, tf_g, kf_g) == 0);
+            k_in[77] = INFINITY;
+            int g_inf_k = (qsa_hvx_fused_k_5to1_256(k_in, knw, mul, rc, rs, 1e-6f, 1, 0.75f, 1, kd_g, sd_g, tf_g, kf_g) == 0);
+            k_in[77] = sv_k;
+            v_in[33] = NAN;
+            int g_nan_v = (qsa_hvx_fused_v_store_256(v_in, vc, 1, vd_g, sd_g, NULL) == 0);
+            v_in[33] = sv_v;
+            int ok_k2b = (rc_ref == 1 && rc_hvx == 1 && cos_51 >= 0.999999 && max_kd5 <= 1 &&
+                          g_nan_k && g_inf_k && g_nan_v && c_k2b_new < c_k2b_old);
+            if (!ok_k2b) mq_fail++;
+            printf("[%s] MOONSHOT-QSA-K2b-5->1: old=%llu new=%llu (%.2fx) cos=%.7f kd=%d bug6_guards=(%d,%d,%d)\n",
+                   ok_k2b ? "PASS" : "FAIL", c_k2b_old, c_k2b_new,
+                   (double)c_k2b_old / (double)(c_k2b_new ? c_k2b_new : 1u),
+                   cos_51, max_kd5, g_nan_k, g_inf_k, g_nan_v);
+        }
+        fails += mq_fail;
     }
 
     printf("SIM SUMMARY: fails=%d dot_i8=%ld dot_u8=%ld dot_f16=%.4f dot_bf16=%.4f dot_f32=%.4f w1=%ld ssq=%.4f stream_cs=0x%08lx\n",
