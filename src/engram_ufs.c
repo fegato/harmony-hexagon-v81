@@ -2802,7 +2802,17 @@ int64_t q4_engram_load_warmseed_file(q4_engram_ctx_t *ctx, const char *q4ws_path
         q4_ple_row_lru_stats_t ps;
         q4_ple_row_lru_get_stats(ctx->ple_lru, &ps);
         if (ps.warmseed_loaded && !ps.is_shrunk) {
-            atomic_fetch_add_explicit(&ctx->stat_warmseed_rows, (uint64_t)seeded, memory_order_relaxed);
+            uint64_t prev = atomic_load_explicit(&ctx->stat_warmseed_rows, memory_order_relaxed);
+            for (;;) {
+                uint64_t next = (prev <= UINT64_MAX - (uint64_t)seeded)
+                              ? (prev + (uint64_t)seeded) : UINT64_MAX;
+                if (next > (uint64_t)ps.used_rows) next = (uint64_t)ps.used_rows;
+                if (atomic_compare_exchange_weak_explicit(
+                        &ctx->stat_warmseed_rows, &prev, next,
+                        memory_order_relaxed, memory_order_relaxed)) {
+                    break;
+                }
+            }
             atomic_store_explicit(&ctx->warmseed_loaded, true, memory_order_release);
         }
     }
@@ -2846,9 +2856,11 @@ void q4_engram_get_lru_stats(const q4_engram_ctx_t *ctx, q4_engram_lru_stats_t *
         out->evictions       = ps.evictions;
         out->warmseed_loaded = ps.warmseed_loaded &&
                                atomic_load_explicit(&ctx->warmseed_loaded, memory_order_acquire);
-        out->warmseed_rows   = out->warmseed_loaded
-                             ? atomic_load_explicit(&ctx->stat_warmseed_rows, memory_order_relaxed)
-                             : 0ULL;
+        uint64_t ws_rows = out->warmseed_loaded
+                         ? atomic_load_explicit(&ctx->stat_warmseed_rows, memory_order_relaxed)
+                         : 0ULL;
+        if (ws_rows > (uint64_t)ps.used_rows) ws_rows = (uint64_t)ps.used_rows;
+        out->warmseed_rows = ws_rows;
     } else {
         q4_engram_ctx_t *m = (q4_engram_ctx_t *)ctx;
         pthread_mutex_lock(&m->cache_mu);

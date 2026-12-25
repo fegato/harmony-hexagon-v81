@@ -1014,7 +1014,8 @@ int main(int argc, char **argv) {
             char *endp = NULL;
             errno = 0;
             unsigned long mb = strtoul(env_lru_mb, &endp, 10);
-            if (env_lru_mb[0] == '-' || errno == ERANGE || !endp || *endp != '\0' ||
+            if (!(env_lru_mb[0] >= '0' && env_lru_mb[0] <= '9') ||
+                errno == ERANGE || !endp || *endp != '\0' ||
                 mb > (unsigned long)Q4_PLE_LRU_MAX_BUDGET_MB) {
                 fprintf(stderr, "Invalid HARMONY_ENGRAM_LRU_MB='%s' (use 0..%u)\n",
                         env_lru_mb, Q4_PLE_LRU_MAX_BUDGET_MB);
@@ -1190,7 +1191,8 @@ int main(int argc, char **argv) {
             char *endp = NULL;
             errno = 0;
             unsigned long mb = strtoul(mv, &endp, 10);
-            if (!mv[0] || mv[0] == '-' || errno == ERANGE || !endp || *endp != '\0' ||
+            if (!(mv[0] >= '0' && mv[0] <= '9') ||
+                errno == ERANGE || !endp || *endp != '\0' ||
                 mb > (unsigned long)Q4_PLE_LRU_MAX_BUDGET_MB) {
                 fprintf(stderr, "Invalid %s '%s' (use 0..%u)\n",
                         a, mv, Q4_PLE_LRU_MAX_BUDGET_MB);
@@ -1741,8 +1743,17 @@ int main(int argc, char **argv) {
         q4_sys_info_t si_lru;
         q4_read_sys_info(&si_lru);
         uint32_t ram_mb = (si_lru.mem_total_mb > 0.0) ? (uint32_t)si_lru.mem_total_mb : 0u;
-        ecfg.engram_cache_mb          = q4_engram_lru_default_mb(ram_mb);
-        ecfg.engram_cache_mb_explicit = true;
+        if (ecfg.ram_budget_mb > 0u) {
+            /* Respect explicit --ram-budget-mb: keep engram_cache_mb_explicit=false so
+             * q4_resolve_engram_cache_mb() applies P0-2 low-RAM tier clamping cleanly
+             * (8 MiB <= 4200 MB, 16 MiB <= 6500 MB, 64 MiB > 6500 MB). */
+            ecfg.engram_cache_mb = (ecfg.ram_budget_mb <= Q4_LOW_RAM_8GB_BUDGET_MB)
+                                 ? Q4_PLE_LRU_DEFAULT_8GB_MB
+                                 : q4_engram_lru_default_mb(ram_mb);
+        } else {
+            ecfg.engram_cache_mb          = q4_engram_lru_default_mb(ram_mb);
+            ecfg.engram_cache_mb_explicit = true;
+        }
     }
     if ((ecfg.prefix_cache_dir && ecfg.prefix_cache_dir[0]) ||
         (ecfg.state_cache_dir && ecfg.state_cache_dir[0])) {
