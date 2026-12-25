@@ -464,7 +464,7 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
     def test_05_pack_3codes_fused_gate_up_cluster_cap_and_4code_rejection(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fitq2_pack_") as td:
             tdp = Path(td)
-            # A) Standalone multi-shard fused gate_up_proj with 3 mixed expert codes + PMI clustering
+            # A) Expert-only checkpoint MUST fail closed by default (P0-2), and pack cleanly with allow_experts_only=True
             ckpt_fused = tdp / "ckpt_fused"
             recs_f = _make_synthetic_fitq2_moe_records(
                 n_layers=1, n_experts=4, hidden=64, inter=32,
@@ -473,7 +473,13 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             )
             f2r.write_fitq2_checkpoint(ckpt_fused, recs_f, max_shard_bytes=1024)
             out_q4rm = tdp / "v7_fused.q4rm"
-            rep = p2q.pack_fitq2_to_q4rm(ckpt_fused, out_q4rm, max_expert_codes=3, verify_bitexact=True)
+            with self.assertRaises(f2r.Fitq2FormatError, msg="P0-2: expert-only checkpoint must fail closed by default!"):
+                p2q.pack_fitq2_to_q4rm(ckpt_fused, out_q4rm, max_expert_codes=3)
+            self.assertFalse(out_q4rm.exists())
+
+            rep = p2q.pack_fitq2_to_q4rm(
+                ckpt_fused, out_q4rm, max_expert_codes=3, verify_bitexact=True, allow_experts_only=True
+            )
             self.assertTrue(rep["passed"])
             self.assertEqual(rep["bitexact_matrices_checked"], 12)
             self.assertEqual(rep["per_layer_codes"]["0"], ["fq1p5", "fq2", "fq3"])
@@ -491,7 +497,9 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
 
             # B) Hard cap enforcement (must refuse when cap < file size)
             with self.assertRaises(f2r.Fitq2FormatError):
-                p2q.pack_fitq2_to_q4rm(ckpt_fused, tdp / "overcap.q4rm", max_q4rm_bytes=4096)
+                p2q.pack_fitq2_to_q4rm(
+                    ckpt_fused, tdp / "overcap.q4rm", max_q4rm_bytes=4096, allow_experts_only=True
+                )
             self.assertFalse((tdp / "overcap.q4rm").exists())
 
             # C) Reject 4 distinct expert codes in one layer under --max-expert-codes 3
@@ -502,12 +510,12 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             )
             f2r.write_fitq2_checkpoint(ckpt_4c, recs_4, max_shard_bytes=0)
             with self.assertRaises(f2r.Fitq2FormatError):
-                p2q.pack_fitq2_to_q4rm(ckpt_4c, None, max_expert_codes=3, dry_run=True)
+                p2q.pack_fitq2_to_q4rm(ckpt_4c, None, max_expert_codes=3, dry_run=True, allow_experts_only=True)
             # Succeeds when --max-expert-codes 0 (unconstrained)
-            rep_unlim = p2q.pack_fitq2_to_q4rm(ckpt_4c, None, max_expert_codes=0, dry_run=True)
+            rep_unlim = p2q.pack_fitq2_to_q4rm(ckpt_4c, None, max_expert_codes=0, dry_run=True, allow_experts_only=True)
             self.assertTrue(rep_unlim["passed"])
 
-            # D) Base-splice mode: splice new FITQ 2.0 experts into existing `.q4rm` base
+            # D) Base-splice mode: splice new FITQ 2.0 experts into matching base, refuse mismatched Agent-Venus / healed!
             ckpt_new = tdp / "ckpt_new"
             recs_n = _make_synthetic_fitq2_moe_records(
                 n_layers=1, n_experts=4, hidden=64, inter=32,
@@ -515,6 +523,11 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
                 seed=99999,
             )
             f2r.write_fitq2_checkpoint(ckpt_new, recs_n, max_shard_bytes=1024)
+            with self.assertRaises(f2r.Fitq2FormatError, msg="P0-2: Agent-Venus splice onto Qwen4 base must fail closed!"):
+                p2q.pack_fitq2_to_q4rm(
+                    ckpt_new, tdp / "bad_venus_splice.q4rm", base_q4rm=out_q4rm,
+                    parent_model="inclusionAI/Agent-Venus-35BA3B",
+                )
             spliced_q4rm = tdp / "v7_spliced.q4rm"
             rep_sp = p2q.pack_fitq2_to_q4rm(
                 ckpt_new, spliced_q4rm, base_q4rm=out_q4rm, max_expert_codes=3, verify_bitexact=True
@@ -523,9 +536,19 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             self.assertTrue(rep_sp["passed"])
             self.assertEqual(rep_sp["per_layer_codes"]["0"], ["fq2", "fq2p5", "fq4"])
 
+            # Refusal on `fitq heal`-marked checkpoint spliced onto stale base
+            ckpt_healed = tdp / "ckpt_healed"
+            f2r.write_fitq2_checkpoint(
+                ckpt_healed, recs_n, max_shard_bytes=0, source_files={"heal_report.json": b'{"healed":true}\n'}
+            )
+            with self.assertRaises(f2r.Fitq2FormatError, msg="P0-2: healed checkpoint base splice must fail closed!"):
+                p2q.pack_fitq2_to_q4rm(ckpt_healed, tdp / "bad_heal_splice.q4rm", base_q4rm=out_q4rm)
+
             # E) Hexagon v81 Barbell banned-code enforcement (`--ban-codes fq2p5` rejects HARD NO-GO fq2p5!)
             with self.assertRaises(f2r.Fitq2FormatError):
-                p2q.pack_fitq2_to_q4rm(ckpt_new, None, max_expert_codes=3, ban_codes=("fq2p5",), dry_run=True)
+                p2q.pack_fitq2_to_q4rm(
+                    ckpt_new, None, max_expert_codes=3, ban_codes=("fq2p5",), dry_run=True, allow_experts_only=True
+                )
             vr_ban_fail = p2q.verify_fitq2_q4rm(spliced_q4rm, max_expert_codes=3, ban_codes=("fq2p5",))
             self.assertFalse(vr_ban_fail["passed"])
             self.assertTrue(any("banned FITQ2 code 'fq2p5'" in iss for iss in vr_ban_fail["issues"]))
@@ -542,7 +565,9 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             )
             f2r.write_fitq2_checkpoint(ckpt_p8, recs_p8, max_shard_bytes=0)
             q4_p8 = tdp / "v7_plain8.q4rm"
-            rep_p8 = p2q.pack_fitq2_to_q4rm(ckpt_p8, q4_p8, max_expert_codes=3, verify_bitexact=True)
+            rep_p8 = p2q.pack_fitq2_to_q4rm(
+                ckpt_p8, q4_p8, max_expert_codes=3, verify_bitexact=True, allow_experts_only=True
+            )
             self.assertTrue(rep_p8["passed"])
             self.assertEqual(rep_p8["bitexact_matrices_checked"], 6)
             reader_p8 = f2r.Fitq2CheckpointReader(ckpt_p8, verify_all_tensors=True)
@@ -598,21 +623,35 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             "v2.0.0",
             "fitq probe",
             "fitq plan",
+            "--drafter",
             "--vision",
             "--table",
             "fitq convert",
+            "--seq-len",
+            "--no-coverage-pad",
+            "--low-disk-noresume",
             "--max-expert-codes",
             "--heal",
-            "--eval",
             "fitq verify",
-            "fitq drafter",
+            "--suite",
+            "--dump-flips",
+            "train_codistill_v5.py",
+            "pack_dflash2_v5_gsq.py",
             "pack_v7_fitq2_q4rm.py",
+            "--require-complete-trunk",
             "cluster_v7_experts.py",
             "build_stratified_frspec_vocab.py",
             "eval_v7_agentic_gate.py",
+            "--check-arabic-script-leakage",
+            "MBZUAI/ArabicMMLU",
+            "asas-ai/AraTrust",
+            "lsadouk1111/ArabFuncBench",
+            "Arabic-gsm8k",
+            "GDRIVE_CKPT_DIR",
             "harmony_v7_core_pack.json",
             "12168454144",
             "Agent-Venus-35BA3B",
+            "8,829",
         ):
             self.assertIn(needle, txt, f"run_v7_fitq2_master.sh missing {needle!r}")
 
@@ -633,10 +672,18 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
         res_dry = subprocess.run(prefix + [bash_path, "--dry-run"], capture_output=True, text=True, timeout=30)
         self.assertEqual(res_dry.returncode, 0, f"--dry-run failed: {res_dry.stderr}")
         self.assertIn("Harmony V7 FITQ 2.0.0 Pipeline Done (DRY_RUN=1)", res_dry.stdout)
-        self.assertIn("--role-widths core=fq4,experts=fq1p5,fq3", res_dry.stdout)
+        self.assertIn("--drafter omit", res_dry.stdout)
+        self.assertIn("--size 12.0G", res_dry.stdout)
+        self.assertIn("--role-widths core=fq4,fq5,fq6,8,experts=fq1p5,fq3", res_dry.stdout)
         self.assertIn("--ban-codes fq2p5", res_dry.stdout)
+        self.assertIn("--seq-len 4096", res_dry.stdout)
+        self.assertIn("--no-coverage-pad", res_dry.stdout)
+        self.assertIn("--low-disk-noresume", res_dry.stdout)
         self.assertIn("--single-node", res_dry.stdout)
         self.assertIn("--activation a16", res_dry.stdout)
+        self.assertIn("--scale-mult 3 --pack-mode single-doc", res_dry.stdout)
+        self.assertNotIn("--personalize", res_dry.stdout)
+        self.assertIn("train_codistill_v5.py", res_dry.stdout)
         self.assertIn("--static-size 60000", res_dry.stdout)
         self.assertIn("frspec_vocab_perm_65536.q4vp", res_dry.stdout)
         self.assertNotIn("--m-static", res_dry.stdout)
@@ -663,7 +710,7 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
         self.assertEqual(res_biling.returncode, 0, f"Bilingual dry-run failed: {res_biling.stderr}")
         self.assertIn("bilingual=/tmp/bilingual_ar_en.jsonl.gz", res_biling.stdout)
         self.assertIn("--domain-weights bilingual=0.8,cua_ar=0.2", res_biling.stdout)
-        self.assertIn("eval_fitq2_arabic_heldout.json", res_biling.stdout)
+        self.assertIn("--suite arabic_heldout=/tmp/arabic_heldout.jsonl.gz", res_biling.stdout)
 
         res_auto = subprocess.run(
             prefix + [
@@ -761,12 +808,16 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             engram = tdp / "qwen4_engram_q4lloyd.q4e2"
             vision = tdp / "qwen4_vision_vit.q4v"
             ocr = tdp / "waraqa_turath_h96_q8.q4ocr"
+            ocr_comp = tdp / "waraqa_turath_h96_q8.q4ocr.json"
             drafter = tdp / "dflash2_harmony_v7.q4d"
             tok = tdp / "qwen4_bpe.q4t"
+            lm_ov = tdp / "lm_head_2bit_fwht128_v7.q4sc"
+            reflex = tdp / "qwen35_0.8b_reflex_v1.q4rf"
             q4vp = tdp / "v7_frspec_vocab_64k.q4vp"
             q4ep = tdp / "v7_fitq2_expert_perm.q4ep"
-            for idx, p in enumerate((trunk, engram, vision, ocr, drafter, tok, q4vp, q4ep)):
+            for idx, p in enumerate((trunk, engram, vision, ocr, drafter, tok, lm_ov, reflex, q4vp, q4ep)):
                 p.write_bytes(bytes([idx + 1]) * (4096 + idx * 128))
+            ocr_comp.write_text('{"charset":"ar_en_v1"}\n', encoding="utf-8")
 
             out_json = tdp / "harmony_v7_core_pack.json"
             m = p2q.emit_v7_core_pack_manifest(
@@ -777,6 +828,8 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
                 ocr_q4ocr=ocr,
                 drafter_q4d=drafter,
                 tokenizer_q4t=tok,
+                lm_head_overlay_q4sc=lm_ov,
+                reflex_q4rf=reflex,
                 vocab_q4vp=q4vp,
                 expert_perm_q4ep=q4ep,
                 fitq2_weights_sha256=f2r.NORMATIVE_WEIGHTS_SHA256_V2,
@@ -787,14 +840,31 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             self.assertEqual(m["pack_tier"], "mandatory_core")
             self.assertTrue(m["ready_for_1click_download"])
             self.assertEqual(m["missing_required_roles"], [])
-            self.assertEqual(len(m["artifacts"]), 8)
-            self.assertEqual(m["total_bytes"], sum(a["bytes"] for a in m["artifacts"]))
+            self.assertEqual(len(m["artifacts"]), 10)
+            # P0-6: flat repo root relative_path == filename (0 404s!) + companion_* + non-null strings
+            for art in m["artifacts"]:
+                self.assertEqual(art["relative_path"], art["filename"])
+                self.assertIsInstance(art["companion_filename"], str)
+                self.assertIsInstance(art["companion_sha256"], str)
+                self.assertIsInstance(art["companion_size_bytes"], int)
+                self.assertTrue(art["description"])
+            ocr_art = next(a for a in m["artifacts"] if a["role"] == "arabic_ocr")
+            self.assertEqual(ocr_art["companion_filename"], ocr_comp.name)
+            self.assertEqual(ocr_art["companion_size_bytes"], ocr_comp.stat().st_size)
+            self.assertEqual(len(ocr_art["companion_sha256"]), 64)
+            self.assertEqual(
+                m["total_bytes"],
+                sum(a["bytes"] + a["companion_size_bytes"] for a in m["artifacts"]),
+            )
             self.assertEqual(json.loads(out_json.read_text(encoding="utf-8")), m)
 
-            # Missing required role -> ready_for_1click_download=False; strict=True fails closed
+            # P0-6: omitted fitq2_weights_sha256 MUST serialize as "" (NEVER JSON null!)
             m_partial = p2q.emit_v7_core_pack_manifest(None, trunk_q4rm=trunk, strict=False)
             self.assertFalse(m_partial["ready_for_1click_download"])
-            self.assertEqual(len(m_partial["missing_required_roles"]), 5)
+            self.assertEqual(m_partial["fitq2_weights_sha256"], "")
+            self.assertEqual(len(m_partial["missing_required_roles"]), 7)
+            self.assertIn("lm_head_overlay", m_partial["missing_required_roles"])
+            self.assertIn("reflex", m_partial["missing_required_roles"])
             with self.assertRaises(f2r.Fitq2FormatError):
                 p2q.emit_v7_core_pack_manifest(None, trunk_q4rm=trunk, strict=True)
 
@@ -802,7 +872,7 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             with self.assertRaises(f2r.Fitq2FormatError):
                 p2q.emit_v7_core_pack_manifest(None, trunk_q4rm=trunk, max_q4rm_bytes=1024)
 
-            # CLI standalone emission smoke test
+            # CLI standalone emission smoke test (all 8 mandatory roles -> strict pass)
             cli_out = tdp / "cli_core_pack.json"
             r_cli = subprocess.run(
                 [
@@ -814,12 +884,114 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
                     "--ocr-q4ocr", str(ocr),
                     "--drafter-q4d", str(drafter),
                     "--tokenizer-q4t", str(tok),
+                    "--lm-head-overlay-q4sc", str(lm_ov),
+                    "--reflex-q4rf", str(reflex),
                     "--strict-core-pack",
                 ],
                 capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
-            self.assertTrue(json.loads(cli_out.read_text(encoding="utf-8"))["ready_for_1click_download"])
+            cli_m = json.loads(cli_out.read_text(encoding="utf-8"))
+            self.assertTrue(cli_m["ready_for_1click_download"])
+            self.assertEqual(cli_m["fitq2_weights_sha256"], "")
+
+    def test_08_p0_canonical_qwen4_exp_full_trunk_and_optional_shard(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fitq2_full_trunk_") as td:
+            tdp = Path(td)
+            ckpt_dir = tdp / "qwen4_exp_full"
+            out_q4rm = tdp / "qwen4_exp_full.q4rm"
+            recs = p2q._build_synthetic_full_trunk_qwen4_exp_records(
+                n_layers=2, n_experts=4, hidden=64, inter=32, vocab=128,
+                codes_cycle=("fq1p5", "fq3", "fq4", "fq1p5"),
+                canonical_qwen4_exp_names=True,
+            )
+            # Also plant a `mtp.layers.0.mlp.experts.0.down` tensor to verify MTP never overwrites trunk L0!
+            spec3 = f2r.FQ2_CODES["fq3"]
+            rng = np.random.default_rng(42)
+            st_m = rng.integers(0, 1 << 32, size=(2, 4, spec3.W), dtype=np.uint64).astype("<u4")
+            sr_m = np.linspace(0.03, 0.09, 64, dtype="<f4")
+            recs.append({
+                "name": "mtp.layers.0.mlp.experts.0.down",
+                "record": {
+                    "kind": "packed", "layer": 40, "role": "mtp_experts", "shape": [64, 32],
+                    "code": "fq3", "effort": "1x", "rot_in": 1, "rot_out": 1,
+                    "sign_in": None, "tile_order": "input_major", "unit": spec3.default_unit_f32,
+                },
+                "part_blobs": {
+                    "streams": ("mtp.layers.0.mlp.experts.0.down.streams", "U32", st_m.shape, st_m.tobytes()),
+                    "s_row": ("mtp.layers.0.mlp.experts.0.down.s_row", "F32", sr_m.shape, sr_m.tobytes()),
+                },
+            })
+            f2r.write_fitq2_checkpoint(ckpt_dir, recs, max_shard_bytes=4096)
+
+            # P0-1 + P0-2: Pack complete standalone trunk WITHOUT allow_experts_only and verify bit-exact!
+            rep = p2q.pack_fitq2_to_q4rm(
+                ckpt_dir, out_q4rm, max_expert_codes=3, ban_codes=("fq2p5",), verify_bitexact=True
+            )
+            self.assertTrue(rep["passed"])
+            self.assertTrue(rep["complete_trunk"])
+            self.assertGreater(rep["dense_tensors_packed"], 40)
+            self.assertTrue(rep["has_lm_head"] and rep["has_embed_tokens"])
+            self.assertGreater(rep["bitexact_matrices_checked"], 40)
+
+            vr = p2q.verify_fitq2_q4rm(out_q4rm, require_complete_trunk=True, ban_codes=("fq2p5",))
+            self.assertTrue(vr["passed"], vr["issues"])
+            self.assertGreater(vr["dense_bytes"], 0)
+            self.assertGreater(vr["lm_head_bytes"], 0)
+            self.assertGreater(vr["embd_bytes"], 0)
+            self.assertGreater(vr["dense_ftq2_headers_checked"], 10)
+
+            # Inspect header flags (GDN_PAIR_GROUPED, SSM_A_NEGATED, HAS_TOKEN_EMBD, SPLIT_*) & norm transforms
+            with out_q4rm.open("rb") as f:
+                hdr = f.read(p2q.Q4_HEADER_BYTES)
+                mflags = struct.unpack_from("<I", hdr, 12)[0]
+                for fl in (
+                    p2q.Q4_MODEL_FLAG_GDN_PAIR_GROUPED,
+                    p2q.Q4_MODEL_FLAG_HAS_TOKEN_EMBD,
+                    p2q.Q4_MODEL_FLAG_SSM_A_NEGATED,
+                    p2q.Q4_MODEL_FLAG_HAS_SPLIT_HC,
+                    p2q.Q4_MODEL_FLAG_HAS_SPLIT_QKVZ,
+                    p2q.Q4_MODEL_FLAG_HAS_SPLIT_BA,
+                ):
+                    self.assertNotEqual(mflags & fl, 0, f"Missing expected header flag {fl:#x}")
+                segs = struct.unpack_from("<16Q", hdr, 192)
+                f.seek(segs[0])
+                traw = f.read(segs[1] * 128)
+                tmap = {}
+                for i in range(segs[1]):
+                    td = struct.unpack_from(p2q._TDESC_FMT, traw, i * 128)
+                    tmap[(td[23], td[22])] = td
+                # Verify Gemma norm folded (+1.0 -> all 1.0), direct ssm_norm stayed 1.0 (NOT 2.0!), ssm_a < 0!
+                td_hc_n = tmap[(0, p2q.Q4_TID_HC_ATTN_NORM)]
+                f.seek(td_hc_n[0])
+                np.testing.assert_allclose(np.frombuffer(f.read(td_hc_n[1]), dtype="<f4"), 1.0)
+                td_ssm_n = tmap[(0, p2q.Q4_TID_SSM_NORM)]
+                f.seek(td_ssm_n[0])
+                np.testing.assert_allclose(np.frombuffer(f.read(td_ssm_n[1]), dtype="<f4"), 1.0)
+                td_ssm_a = tmap[(0, p2q.Q4_TID_SSM_A)]
+                f.seek(td_ssm_a[0])
+                self.assertTrue(np.all(np.frombuffer(f.read(td_ssm_a[1]), dtype="<f4") < 0.0))
+
+            # P2-1: Optional "shard" key allowed on single-shard checkpoint, rejected on multi-shard!
+            d_single = tdp / "single_opt_shard"
+            f2r.write_fitq2_checkpoint(d_single, recs[:4], max_shard_bytes=0)
+            m_obj = json.loads((d_single / "fitq_manifest.json").read_text(encoding="ascii"))
+            for rec in m_obj["tensors"].values():
+                rec.pop("shard", None)
+            (d_single / "fitq_manifest.json").write_bytes(f2r.serialize_signed_manifest(m_obj))
+            (d_single / "fitq_manifest.json.sha256").unlink(missing_ok=True)
+            r_opt = f2r.Fitq2CheckpointReader(d_single, verify_all_tensors=True)
+            self.assertTrue(r_opt.summary["passed"])
+
+            d_multi_bad = tdp / "multi_missing_shard"
+            shutil.copytree(ckpt_dir, d_multi_bad)
+            mm = json.loads((d_multi_bad / "fitq_manifest.json").read_text(encoding="ascii"))
+            first_k = next(iter(mm["tensors"]))
+            mm["tensors"][first_k].pop("shard", None)
+            (d_multi_bad / "fitq_manifest.json").write_bytes(f2r.serialize_signed_manifest(mm))
+            (d_multi_bad / "fitq_manifest.json.sha256").unlink(missing_ok=True)
+            with self.assertRaises(f2r.Fitq2FormatError):
+                f2r.Fitq2CheckpointReader(d_multi_bad)
 
 
 if __name__ == "__main__":

@@ -58,13 +58,16 @@ import test_v6_plan as tv6  # noqa: E402
 
 
 def _make_synthetic_vocab_meta(v_full: int = 2048, n_ctrl: int = 20, n_arabic: int = 120) -> dict[str, Any]:
-    """Build a self-contained synthetic vocab metadata dict with ctrl, bytes, high-ID Arabic, and CUA/JSON."""
+    """Build a self-contained synthetic vocab metadata dict with ctrl, bytes, high-ID Arabic + 3 Bidi/ZWNJ, and CUA/JSON."""
     base_sz = v_full - n_ctrl
     ctrl_ids = list(range(base_sz, v_full))
     byte_ids = list(range(256))
-    # Place 95% of Arabic tokens in the upper tail (mirroring Qwen4's [131K..247K] layout!)
+    # Place 95% of Arabic tokens + 3 Bidi/ZWNJ tokens in the upper tail (mirroring Qwen4's [131K..247K] layout!)
     ar_start = base_sz - n_arabic - 10
-    arabic_ids = list(range(ar_start, ar_start + n_arabic))
+    arabic_script_ids = list(range(ar_start, ar_start + n_arabic))
+    bidi_start = ar_start - 3
+    arabic_bidi_ids = [bidi_start, bidi_start + 1, bidi_start + 2]
+    arabic_ids = sorted(set(arabic_script_ids) | set(arabic_bidi_ids))
 
     id_to_dec = [""] * v_full
     is_ascii = np.zeros(v_full, dtype=bool)
@@ -78,9 +81,12 @@ def _make_synthetic_vocab_meta(v_full: int = 2048, n_ctrl: int = 20, n_arabic: i
             is_latin_sym[b] = True
 
     cua_list = sorted(frv.CORE_CUA_TOOL_KEYWORDS)
+    bidi_chars = (" \u200e", "\u200e", "\u200c")
     for tid in range(256, base_sz):
         if ar_start <= tid < ar_start + n_arabic:
             id_to_dec[tid] = "\u0627\u0644" + chr(0x0628 + ((tid - ar_start) % 24))
+        elif bidi_start <= tid < bidi_start + 3:
+            id_to_dec[tid] = bidi_chars[tid - bidi_start]
         elif tid - 256 < len(cua_list):
             id_to_dec[tid] = cua_list[tid - 256]
             is_ascii[tid] = True
@@ -105,6 +111,8 @@ def _make_synthetic_vocab_meta(v_full: int = 2048, n_ctrl: int = 20, n_arabic: i
         "base_bpe_size": base_sz,
         "ctrl_ids": ctrl_ids,
         "byte_ids": byte_ids,
+        "arabic_script_ids": arabic_script_ids,
+        "arabic_bidi_ids": arabic_bidi_ids,
         "arabic_ids": arabic_ids,
         "id_to_dec": id_to_dec,
         "is_ascii": is_ascii,
@@ -323,13 +331,17 @@ class TestStratifiedFrSpecVocab(unittest.TestCase):
             m_static=896,
             cua_core_target=180,
         )
-        # 100.0% Arabic pinned in P1 & inside [0..m_static)
+        # 100.0% Arabic + Bidi/ZWNJ pinned in P1 & inside [0..m_static) (P0-5!)
         self.assertEqual(plan["arabic_in_static_pct"], 100.0)
+        self.assertEqual(plan["arabic_cold_misses"], 0)
+        self.assertEqual(plan["bidi_cold_misses"], 0)
         self.assertEqual(plan["p1_counts"]["ctrl"], 20)
         self.assertEqual(plan["p1_counts"]["byte"], 256)
-        self.assertEqual(plan["p1_counts"]["arabic"], 120)
+        self.assertEqual(plan["p1_counts"]["arabic"], 123)
+        self.assertEqual(plan["p1_counts"]["arabic_script"], 120)
+        self.assertEqual(plan["p1_counts"]["arabic_bidi"], 3)
         self.assertEqual(plan["p1_counts"]["cua_json_digits"], 180)
-        self.assertEqual(plan["p1_counts"]["total"], 20 + 256 + 120 + 180)
+        self.assertEqual(plan["p1_counts"]["total"], 20 + 256 + 123 + 180)
         self.assertEqual(plan["p2_count"], 896 - plan["p1_counts"]["total"])
         self.assertEqual(plan["p3_max_slots"], 1024 - 896)
 
@@ -341,6 +353,8 @@ class TestStratifiedFrSpecVocab(unittest.TestCase):
         self.assertTrue(np.array_equal(n2o[o2n], np.arange(2048, dtype=np.uint32)))
         for ar_tid in meta["arabic_ids"]:
             self.assertLess(int(o2n[ar_tid]), 896)
+        for bidi_tid in meta["arabic_bidi_ids"]:
+            self.assertLess(int(o2n[bidi_tid]), 896)
 
         # Q4VP binary round-trip + CRC32 fail-closed check
         with tempfile.TemporaryDirectory() as td:
@@ -392,14 +406,21 @@ class TestStratifiedFrSpecVocab(unittest.TestCase):
         self.assertEqual(meta["vocab_size"], 248_320)
         self.assertEqual(len(meta["ctrl_ids"]), 276)
         self.assertEqual(len(meta["byte_ids"]), 256)
-        self.assertEqual(len(meta["arabic_ids"]), 8_826)
+        self.assertEqual(len(meta["arabic_script_ids"]), 8_826)
+        self.assertEqual(len(meta["arabic_bidi_ids"]), 3)
+        self.assertEqual(set(meta["arabic_bidi_ids"]), {51766, 75557, 86288})
+        self.assertEqual(len(meta["arabic_ids"]), 8_829)
 
         for v_eff, exp_static in ((65_536, 60_000), (32_768, 29_984)):
             plan = frv.build_stratified_frspec_permutation(meta, v_eff=v_eff)
             self.assertEqual(plan["m_static"], exp_static)
             self.assertEqual(plan["m_static"] % 32, 0)
-            self.assertEqual(plan["p1_counts"]["total"], 11_158)
+            self.assertEqual(plan["p1_counts"]["total"], 11_161)
             self.assertEqual(plan["arabic_in_static_pct"], 100.0)
+            self.assertEqual(plan["arabic_cold_misses"], 0)
+            self.assertEqual(plan["bidi_cold_misses"], 0)
+            for b_tid in (51766, 75557, 86288):
+                self.assertLess(int(plan["old_to_new"][b_tid]), exp_static)
             self.assertEqual(plan["memory_accounting"]["lm_head_split_w6_hi2_extra_ram_bytes"], 0)
 
 

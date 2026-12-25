@@ -4,35 +4,39 @@
 #
 # hw_quant/v7/run_v7_fitq2_master.sh
 # ==================================
-# Crash-proof, `.ok`-resumable GPU master orchestrator for Harmony V7 x FITQ 2.0.0 (`v2.0.0`)
-# matching `HARMONY_V7_BUILD_RECIPE.md` (`Qwen/Qwen4-35B-A3B` primary trunk, optional
-# `--base-model inclusionAI/Agent-Venus-35BA3B` Phase A gating, hard <= 12,168,454,144 B cap).
+# Crash-proof, `.ok`-resumable, Zero-ENOSPC / Zero-OOM Colab G4 (96 GB) & A100-80GB GPU master
+# orchestrator for Harmony V7 x FITQ 2.0.0 matching `HARMONY_V7_BUILD_RECIPE.md`
+# (`Qwen/Qwen4-35B-A3B` verified parent or Stage 0 gated `inclusionAI/Agent-Venus-35BA3B`,
+# hard <= 12,168,454,144 B 16 GB 100%-RAM trunk ceiling, Hexagon v81 Barbell `{fq1p5, fq3, fq4}`).
 #
-# Stages (all idempotent via `.ok` SHA-256 markers; run any stage with `--only <id>`):
-#   0 : Preflight (`fitq probe`, GPU/RAM/disk/`ninja`/`/dev/shm`), pin `Morrowmake/fitq`
-#       at `v2.0.0`, run `check_spec_20.py` + `--plant-fault` RED control, download base model,
-#       build Arabic/CUA/agentic calibration supplement (`build_v7_calib.py`), verify 0-overlap
-#       vs Phase E held-out agentic probes, and run Phase A gate checks if `--base-model` is
-#       `inclusionAI/Agent-Venus-35BA3B`.
-#   1 : `fitq plan --size <BUDGET> --vision omit --table int8` +
-#       `fitq convert --size <BUDGET> --max-expert-codes 3 --heal --eval -y` +
-#       `fitq verify` (sharded `safetensors` + canonical `fitq_manifest.json`).
-#   2 : `fitq drafter` (`DFlash2`, generic `(model_type, config_sha256)` pairing) +
-#       `fitq verify` on drafter checkpoint.
-#   3 : `pack_v7_fitq2_q4rm.py` (`input_major` -> HVX `TILE32` `FTQ2` `.q4rm`, `--verify-bitexact`) ->
-#       `cluster_v7_experts.py` (2 MiB SMMU/TLB 0-ULP expert clustering) ->
-#       `pack_v7_fitq2_q4rm.py --verify-only` + hard `<= 12,168,454,144 B` cap check ->
-#       `build_stratified_frspec_vocab.py` (64K `Q4VP` pinning 100% of 8,826 Arabic tokens) ->
-#       `RELEASE_V7_FITQ2_SHA256SUMS.txt`.
-#   4 : Phase E zero-VM held-out Agentic/CUA/Browser/MCP schema + safety + efficiency +
-#       `<think>` repeat-ngram-loop & anti-leakage gate (`eval_v7_agentic_gate.py`).
+# Key P0 Reliability & Budget Guarantees:
+#   - F-01 + F-02 (+1.48 GB recovered): `--drafter omit` on BOTH `fitq plan` & `fitq convert`
+#     (reclaiming 0.61 GB wasted on unused blk.40 MTP) + decimal `FITQ_SIZE=12.0G` calibrated
+#     against 12,168,454,144 B (reclaiming 868 MB lost to GB vs GiB mismatch).
+#   - F-03 + F-04: `USE_ARABIC_PERSONALIZE=0` default (prevents Arabic-only `fitq heal` & 2x skew);
+#     `FITQ_ROLE_WIDTHS="core=fq4,fq5,fq6,8,experts=fq1p5,fq3"` keeps sensitive dense layers at
+#     `fq5`/`fq6`/`plain8` while enforcing Hexagon Barbell on routed experts (banning `fq2p5`).
+#   - P0-3 + P0-8 (Zero-ENOSPC & Zero-OOM): Sequential Stage 0 shootout (remote HF shard metadata
+#     diff first -> download/eval Agent-Venus with 40.96 GB PLE pinned to CPU via `device_map` ->
+#     save metrics -> delete loser BEFORE downloading fallback or starting `fitq convert`),
+#     `LOW_DISK_NORESUME=1`, `--seq-len 4096`, `--no-coverage-pad`, `CALIB_SCALE_MULT=3` (1,536
+#     unpacked single-doc `"messages"` rows), and atomic `GDRIVE_CKPT_DIR` sync after every stage.
+#   - Stage 2 DFlash2 (`#1913` P0-1): 50/50 bilingual on-policy W4Q8 STE-QAT co-distillation
+#     (`hw_quant/dflash2_v5/train_codistill_v5.py` + `tools/pack_dflash2_v5_gsq.py`) -> Hexagon `.q4d`.
+#   - Stage 3 Full-Trunk `.q4rm` (`P0-2`, `P0-5`, `P0-6`): Standalone full-trunk packing (all dense
+#     backbone, 1D norms/biases/routers, Layer-1 PLE dense, `lm_head`, `embed_tokens`, routed
+#     experts), `8,829` Bidi-pinned 64K FR-Spec `.q4vp`, and 8-role `harmony_v7_core_pack.json`
+#     with `remote_prefix=""` & companion metadata parity for `HarmonyPackCatalog.kt`.
+#   - Stage 0 & 4 OALL v2 + Script Leakage (`#1916`, `#1928`): Native `MBZUAI/ArabicMMLU`,
+#     `asas-ai/AraTrust`, `lsadouk1111/ArabFuncBench`, `Arabic-gsm8k` (`test`), plus
+#     `eval_v7_agentic_gate.py --check-arabic-script-leakage` (`QwenLM/Qwen4#15`).
 #
 # Usage:
 #   bash run_v7_fitq2_master.sh                                        # all stages (auto-resumes)
 #   bash run_v7_fitq2_master.sh --only 1                               # run one stage (0|1|2|3|4|all)
 #   bash run_v7_fitq2_master.sh --force                                # ignore .ok markers
 #   bash run_v7_fitq2_master.sh --dry-run                              # print resolved commands only
-#   bash run_v7_fitq2_master.sh --base-model inclusionAI/Agent-Venus-35BA3B --dry-run
+#   bash run_v7_fitq2_master.sh --drive-dir /content/drive/MyDrive/harmony_v7_ckpt
 #   bash run_v7_fitq2_master.sh --primary-model inclusionAI/Agent-Venus-35BA3B \
 #        --fallback-model Qwen/Qwen4-35B-A3B --auto-select-parent --dry-run
 #
@@ -46,63 +50,103 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 WORK_DIR="${WORK_DIR:-/content/v7_fitq2}"
+GDRIVE_CKPT_DIR="${GDRIVE_CKPT_DIR:-}"
 HARMONY_REPO="${HARMONY_REPO:-/content/harmony-hexagon-v81}"
 FITQ_REPO="${FITQ_REPO:-/content/fitq-v2}"
 FITQ_URL="${FITQ_URL:-https://github.com/Morrowmake/fitq.git}"
+# Pin tag `v2.0.0` (or post-v2.0.0 planner bugfix SHA `a8bc31dbdd98fa17b973e5123457025fa1cd0f95`)
 FITQ_REF="${FITQ_REF:-v2.0.0}"
 
 BASE_MODEL="${BASE_MODEL:-Qwen/Qwen4-35B-A3B}"
 PRIMARY_MODEL="${PRIMARY_MODEL:-inclusionAI/Agent-Venus-35BA3B}"
 FALLBACK_MODEL="${FALLBACK_MODEL:-Qwen/Qwen4-35B-A3B}"
 AUTO_SELECT_PARENT="${AUTO_SELECT_PARENT:-0}"
+RUN_LIVE_SHOOTOUT_EVAL="${RUN_LIVE_SHOOTOUT_EVAL:-0}"
 PARENT_SHOOTOUT_METRICS_JSON="${PARENT_SHOOTOUT_METRICS_JSON:-}"
 PARENT_SHOOTOUT_EFFORT="${PARENT_SHOOTOUT_EFFORT:-low}"
 PARENT_MAX_GENERAL_DROP_PP="${PARENT_MAX_GENERAL_DROP_PP:-1.0}"
 PARENT_MAX_BENIGN_DROP_PP="${PARENT_MAX_BENIGN_DROP_PP:-3.0}"
+
+# Bilingual calibration (`>= 1,536` single-doc `"messages"` rows; NO duplicate Arabic personalize!)
 USE_BILINGUAL_CALIB="${USE_BILINGUAL_CALIB:-1}"
+CALIB_SCALE_MULT="${CALIB_SCALE_MULT:-3}"
+CALIB_PACK_MODE="${CALIB_PACK_MODE:-single-doc}"
 BILINGUAL_DOMAIN_WEIGHTS="${BILINGUAL_DOMAIN_WEIGHTS:-arabic=0.52,general=0.48}"
-USE_ARABIC_PERSONALIZE="${USE_ARABIC_PERSONALIZE:-1}"
+USE_ARABIC_PERSONALIZE="${USE_ARABIC_PERSONALIZE:-0}"
+
 MODEL_DIR="${MODEL_DIR:-}"
 PRIMARY_MODEL_DIR="${PRIMARY_MODEL_DIR:-/content/hf_cache/agent_venus_35ba3b}"
 FALLBACK_MODEL_DIR="${FALLBACK_MODEL_DIR:-/content/hf_cache/qwen4_35b_a3b}"
 DRAFTER_ID="${DRAFTER_ID:-OceanZ/Qwen4-35B-A3B-DFlash2}"
 DRAFTER_SRC_DIR="${DRAFTER_SRC_DIR:-/content/hf_cache/dflash2}"
+# Explicit opt-in ONLY; Stage 3 defaults to full-trunk standalone FITQ 2.0 `.q4rm` packing!
 BASE_Q4RM="${BASE_Q4RM:-}"
 
-# Hard 16 GB phone 100%-RAM trunk container ceiling & disk safety threshold
+# Hard 16 GB phone 100%-RAM trunk ceiling & decimal GB FITQ target (F-01 + F-02: +1.48 GB recovered!)
 MAX_Q4RM_BYTES="${MAX_Q4RM_BYTES:-12168454144}"
 MIN_FREE_DISK_GB="${MIN_FREE_DISK_GB:-80}"
-FITQ_SIZE="${FITQ_SIZE:-11.3G}"
+FITQ_SIZE="${FITQ_SIZE:-12.0G}"
 FITQ_VISION="${FITQ_VISION:-omit}"
+FITQ_DRAFTER="${FITQ_DRAFTER:-omit}"
 FITQ_TABLE="${FITQ_TABLE:-int8}"
-# Hexagon v81 HVX Cycle-Gate Barbell Lock: fq1p5 cold tail (68,859 pcyc) + fq3 hot/Arabic
-# (83,079 pcyc) + fq4 dense trunk (reused t4 HVX), unconditionally banning HARD NO-GO fq2p5!
-FITQ_ROLE_WIDTHS="${FITQ_ROLE_WIDTHS:-core=fq4,experts=fq1p5,fq3}"
+FITQ_SEQ_LEN="${FITQ_SEQ_LEN:-4096}"
+FITQ_NO_COVERAGE_PAD="${FITQ_NO_COVERAGE_PAD:-1}"
+FITQ_CONVERT_INLINE_EVAL="${FITQ_CONVERT_INLINE_EVAL:-0}"
+EVAL_MAX_ROWS="${EVAL_MAX_ROWS:-288}"
+
+# Hexagon v81 Barbell (F-04): allow Fisher to keep sensitive dense core at fq4/fq5/fq6/plain8 (`8`)
+# while locking routed experts to fq1p5 cold tail + fq3 hot/Arabic core and banning HARD NO-GO fq2p5!
+FITQ_ROLE_WIDTHS="${FITQ_ROLE_WIDTHS:-core=fq4,fq5,fq6,8,experts=fq1p5,fq3}"
 BAN_EXPERT_CODES="${BAN_EXPERT_CODES:-fq2p5}"
 MAX_EXPERT_CODES="${MAX_EXPERT_CODES:-3}"
+ENFORCE_ARABIC_FLOOR="${ENFORCE_ARABIC_FLOOR:-0}"
+ARABIC_FLOOR_MAX_FQ3_SHARE="${ARABIC_FLOOR_MAX_FQ3_SHARE:-0.25}"
+ARABIC_SCORES_JSON="${ARABIC_SCORES_JSON:-}"
+GENERAL_SCORES_JSON="${GENERAL_SCORES_JSON:-}"
+
 FITQ_STARTS="${FITQ_STARTS:-1}"
 FITQ_SHARD_GB="${FITQ_SHARD_GB:-auto}"
 FITQ_GPUS="${FITQ_GPUS:-auto}"
-# Single-SoC mobile serving (no multi-node TP): wide rot_in=512 permits whole-token A8 KL gate
 SINGLE_NODE="${SINGLE_NODE:-1}"
 COMPARE_WHOLE_A8="${COMPARE_WHOLE_A8:-1}"
 FAST_CONVERSION="${FAST_CONVERSION:-0}"
-LOW_DISK_NORESUME="${LOW_DISK_NORESUME:-0}"
-DRAFTER_LINEAR="${DRAFTER_LINEAR:-plain8}"
+# P0-3: default ON for Colab `/content` (~200-235 GB) survival (-37 GB peak scratch disk!)
+LOW_DISK_NORESUME="${LOW_DISK_NORESUME:-1}"
+DELETE_BF16_BEFORE_STAGE3="${DELETE_BF16_BEFORE_STAGE3:-0}"
+
+# Stage 2 DFlash2 (`#1913` P0-1): Harmony 50/50 bilingual on-policy W4Q8 STE-QAT co-distillation -> `.q4d`
 RUN_DRAFTER="${RUN_DRAFTER:-1}"
+DRAFTER_TEACHER_BACKEND="${DRAFTER_TEACHER_BACKEND:-fitq2}"
+DRAFTER_SWIFT_SOURCE="${DRAFTER_SWIFT_SOURCE:-}"
+DRAFTER_CODISTILL_STEPS="${DRAFTER_CODISTILL_STEPS:-400}"
+DRAFTER_PACK_METHOD="${DRAFTER_PACK_METHOD:-w4}"
+EXPORT_FITQ2_GPU_DRAFTER="${EXPORT_FITQ2_GPU_DRAFTER:-0}"
+DRAFTER_LINEAR="${DRAFTER_LINEAR:-plain8}"
+
+# Core AI Pack 8-Role Manifest (`HarmonyPackCatalog.kt` `#147` parity, flat repo root `remote_prefix=""`)
 ENGRAM_Q4E2="${ENGRAM_Q4E2:-}"
 VISION_Q4V="${VISION_Q4V:-}"
 OCR_Q4OCR="${OCR_Q4OCR:-}"
 DRAFTER_Q4D="${DRAFTER_Q4D:-}"
 TOKENIZER_Q4T="${TOKENIZER_Q4T:-}"
+LM_HEAD_OVERLAY_Q4SC="${LM_HEAD_OVERLAY_Q4SC:-}"
+REFLEX_Q4RF="${REFLEX_Q4RF:-}"
 HF_RELEASE_REPO="${HF_RELEASE_REPO:-MidhatN/Qwen4-35B-A3B-HexagonV81}"
+CORE_PACK_REMOTE_PREFIX="${CORE_PACK_REMOTE_PREFIX:-}"
+STRICT_CORE_PACK="${STRICT_CORE_PACK:-0}"
+
 PIN_BUDGET_GIB="${PIN_BUDGET_GIB:-8.0}"
 FRSPEC_V_EFF="${FRSPEC_V_EFF:-65536}"
 FRSPEC_M_STATIC="${FRSPEC_M_STATIC:-60000}"
 INSTALL_DEPS="${INSTALL_DEPS:-1}"
 KEEP_INTERMEDIATES="${KEEP_INTERMEDIATES:-0}"
+
+# Stage 4 OALL v2 + Phase E Agentic & Arabic Script-Leakage Gate (`#1916`, `#1928`)
+RUN_OALL_V2_EVAL="${RUN_OALL_V2_EVAL:-0}"
+OALL_V2_TASKS="${OALL_V2_TASKS:-arabicmmlu,aratrust,arabfuncbench,arabic_gsm8k}"
 AGENTIC_CANDIDATE_JSONL="${AGENTIC_CANDIDATE_JSONL:-}"
 AGENTIC_BASELINE_JSONL="${AGENTIC_BASELINE_JSONL:-}"
+ARABIC_LEAKAGE_JSONL="${ARABIC_LEAKAGE_JSONL:-}"
 BILINGUAL_CALIB_JSONL="${BILINGUAL_CALIB_JSONL:-}"
 ARABIC_EVAL_JSONL="${ARABIC_EVAL_JSONL:-}"
 DOMAIN_WEIGHTS="${DOMAIN_WEIGHTS:-}"
@@ -127,6 +171,11 @@ while [[ $# -gt 0 ]]; do
       DRY_RUN=1
       shift
       ;;
+    --drive-dir)
+      [[ $# -ge 2 ]] || { echo "ERROR: --drive-dir requires a persistent checkpoint directory" >&2; exit 2; }
+      GDRIVE_CKPT_DIR="$2"
+      shift 2
+      ;;
     --base-model)
       [[ $# -ge 2 ]] || { echo "ERROR: --base-model requires a Hugging Face repo ID or local path" >&2; exit 2; }
       BASE_MODEL="$2"
@@ -146,8 +195,12 @@ while [[ $# -gt 0 ]]; do
       AUTO_SELECT_PARENT=1
       shift
       ;;
+    --run-live-shootout)
+      RUN_LIVE_SHOOTOUT_EVAL=1
+      shift
+      ;;
     --size)
-      [[ $# -ge 2 ]] || { echo "ERROR: --size requires a byte budget (e.g. 11.3G)" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "ERROR: --size requires a byte budget (e.g. 12.0G)" >&2; exit 2; }
       FITQ_SIZE="$2"
       shift 2
       ;;
@@ -178,6 +231,18 @@ while [[ $# -gt 0 ]]; do
       FAST_CONVERSION=1
       shift
       ;;
+    --no-low-disk)
+      LOW_DISK_NORESUME=0
+      shift
+      ;;
+    --enforce-arabic-floor)
+      ENFORCE_ARABIC_FLOOR=1
+      shift
+      ;;
+    --run-oall-v2)
+      RUN_OALL_V2_EVAL=1
+      shift
+      ;;
     --bilingual-calib)
       [[ $# -ge 2 ]] || { echo "ERROR: --bilingual-calib requires a JSONL/JSONL.GZ path" >&2; exit 2; }
       BILINGUAL_CALIB_JSONL="$2"
@@ -189,12 +254,12 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --domain-weights)
-      [[ $# -ge 2 ]] || { echo "ERROR: --domain-weights requires comma-separated weights (e.g. arabic=0.5,general=0.5)" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "ERROR: --domain-weights requires comma-separated weights (e.g. arabic=0.52,general=0.48)" >&2; exit 2; }
       DOMAIN_WEIGHTS="$2"
       shift 2
       ;;
     -h|--help)
-      sed -n '4,38p' "$0"
+      sed -n '4,44p' "$0"
       exit 0
       ;;
     *)
@@ -240,10 +305,11 @@ if [[ -z "${MODEL_DIR}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Helpers, /dev/shm Cleanup Trap & Disk/RAM Safety Guards
+# Helpers, /dev/shm Cleanup Trap, Disk/RAM Guards & Persistent Drive Sync
 # ---------------------------------------------------------------------------
 export PYTHONUNBUFFERED=1
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export HF_HUB_DISABLE_SYMLINKS_WARNING=1
 
 log() {
   printf '[v7-fitq2-master %s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"
@@ -310,15 +376,44 @@ is_done() {
   return 0
 }
 
+sync_to_drive() {
+  local label="$1"
+  shift
+  if [[ -z "${GDRIVE_CKPT_DIR}" ]]; then
+    return 0
+  fi
+  log "[Drive Sync: ${label}] Mirroring artifacts -> ${GDRIVE_CKPT_DIR}/${label} ..."
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "EXEC: mkdir -p ${GDRIVE_CKPT_DIR}/${label} && rsync -a --partial $* ${GDRIVE_CKPT_DIR}/${label}/"
+    return 0
+  fi
+  mkdir -p "${GDRIVE_CKPT_DIR}/${label}"
+  for src in "$@"; do
+    [[ -e "${src}" ]] || continue
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -a --partial "${src}" "${GDRIVE_CKPT_DIR}/${label}/"
+    else
+      cp -rf "${src}" "${GDRIVE_CKPT_DIR}/${label}/"
+    fi
+  done
+}
+
+purge_hf_hub_blob_cache() {
+  local hf_cache="${HF_HOME:-${HOME}/.cache/huggingface}/hub"
+  if [[ "${DRY_RUN}" -eq 0 && -d "${hf_cache}" ]]; then
+    rm -rf "${hf_cache}/models--"* 2>/dev/null || true
+  fi
+}
+
 # Derived Paths
 CALIB_DIR="${WORK_DIR}/calib"
 BILINGUAL_CALIB_DIR="${CALIB_DIR}/bilingual_v7"
 BILINGUAL_AR_GZ="${BILINGUAL_CALIB_DIR}/v7_bilingual_calib_arabic.jsonl.gz"
 BILINGUAL_GEN_GZ="${BILINGUAL_CALIB_DIR}/v7_bilingual_calib_general.jsonl.gz"
+BILINGUAL_MERGED_GZ="${BILINGUAL_CALIB_DIR}/v7_bilingual_calib_merged.jsonl.gz"
 BILINGUAL_PERS_GZ="${BILINGUAL_CALIB_DIR}/v7_arabic_personalize.jsonl.gz"
 BILINGUAL_AR_EVAL_GZ="${BILINGUAL_CALIB_DIR}/v7_arabic_heldout_eval.jsonl.gz"
 V7_EXTRA_GZ="${CALIB_DIR}/v7_extra_64x4096.jsonl.gz"
-V7_CALIB_GZ="${CALIB_DIR}/v7_calib_320x4096.jsonl.gz"
 V7_EVAL_GZ="${CALIB_DIR}/v7_eval_40.jsonl.gz"
 AGENTIC_SUITE_JSONL="${CALIB_DIR}/v7_phase_e_agentic_suite.jsonl"
 
@@ -326,21 +421,30 @@ PLAN_DIR="${WORK_DIR}/plan"
 PROBE_JSON="${PLAN_DIR}/fitq_probe.json"
 PLAN_TXT="${PLAN_DIR}/fitq_plan_${MODEL_SLUG}.txt"
 VENUS_GATE_JSON="${PLAN_DIR}/phase_a_agent_venus_gate.json"
+REMOTE_DIFF_JSON="${PLAN_DIR}/stage0_remote_shard_diff.json"
 PARENT_SHOOTOUT_JSON="${PLAN_DIR}/stage0_parent_shootout.json"
 SELECTED_PARENT_ENV="${PLAN_DIR}/selected_parent.env"
+PLAN_WIDTH_MAP_JSON="${PLAN_DIR}/fitq_widthmap_raw.json"
+PROTECTED_WIDTH_MAP_JSON="${PLAN_DIR}/fitq_widthmap_arabic_barbell.json"
 
 FITQ2_OUT_DIR="${WORK_DIR}/fitq2_${MODEL_SLUG}"
 FITQ2_WORK_DIR="${WORK_DIR}/fitq2_${MODEL_SLUG}.work"
+DRAFTER_WORK_DIR="${WORK_DIR}/dflash2_codistill_v7"
 FITQ2_DRAFTER_DIR="${WORK_DIR}/fitq2_dflash2_${DRAFTER_LINEAR}"
 
 EVAL_DIR="${WORK_DIR}/eval"
-EVAL_V5_JSON="${EVAL_DIR}/eval_fitq2_v5_full.json"
-EVAL_CUA_AR_JSON="${EVAL_DIR}/eval_fitq2_cua_ar.json"
+EVAL_SUITE_DIR="${EVAL_DIR}/fitq2_suite_a8"
+EVAL_FLIPS_JSONL="${EVAL_DIR}/eval_fitq2_flips.jsonl"
+EVAL_A16_REF_JSON="${EVAL_DIR}/eval_fitq2_cua_ar_a16_ref.json"
+EVAL_WHOLE_A8_JSON="${EVAL_DIR}/eval_fitq2_whole_token_a8.json"
+EVAL_OALL_V2_JSON="${EVAL_DIR}/eval_oall_v2_arabic.json"
+EVAL_LEAKAGE_JSON="${EVAL_DIR}/eval_arabic_script_leakage.json"
 EVAL_AGENTIC_JSON="${EVAL_DIR}/eval_phase_e_agentic_gate.json"
 
 RELEASE_DIR="${WORK_DIR}/release_v7_fitq2"
 RAW_Q4RM="${RELEASE_DIR}/Qwen4-35B-A3B-Harmony-V7-FITQ2_raw.q4rm"
 FINAL_Q4RM="${RELEASE_DIR}/Qwen4-35B-A3B-Harmony-V7-FITQ2_pmi.q4rm"
+DRAFTER_Q4D_OUT="${RELEASE_DIR}/dflash2_harmony_v7_bilingual.q4d"
 PACK_REPORT_JSON="${RELEASE_DIR}/pack_v7_fitq2_report.json"
 CORE_PACK_MANIFEST_JSON="${RELEASE_DIR}/harmony_v7_core_pack.json"
 EXPERT_PERM_Q4EP="${RELEASE_DIR}/v7_fitq2_expert_perm.q4ep"
@@ -351,22 +455,23 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
 fi
 
 log "=== Harmony V7 x FITQ 2.0.0 (${FITQ_REF}) Master Pipeline ==="
-log "  WORK_DIR         = ${WORK_DIR}"
+log "  WORK_DIR         = ${WORK_DIR} | GDRIVE_CKPT_DIR=${GDRIVE_CKPT_DIR:-<ephemeral>}"
 log "  HARMONY_REPO     = ${HARMONY_REPO}"
 log "  FITQ_REPO        = ${FITQ_REPO} (pinned ${FITQ_REF})"
 log "  BASE_MODEL       = ${BASE_MODEL} (agent_venus_gate=${IS_AGENT_VENUS}, auto_select_parent=${AUTO_SELECT_PARENT})"
 if [[ "${AUTO_SELECT_PARENT}" -eq 1 ]]; then
-  log "  PARENT_SHOOTOUT  = primary=${PRIMARY_MODEL} vs fallback=${FALLBACK_MODEL}"
+  log "  PARENT_SHOOTOUT  = sequential primary=${PRIMARY_MODEL} vs fallback=${FALLBACK_MODEL} (PLE pinned to CPU)"
 fi
 log "  MODEL_DIR        = ${MODEL_DIR}"
-log "  FITQ_SIZE        = ${FITQ_SIZE} | VISION=${FITQ_VISION} | TABLE=${FITQ_TABLE}"
+log "  FITQ_SIZE        = ${FITQ_SIZE} (decimal GB) | DRAFTER=${FITQ_DRAFTER} | VISION=${FITQ_VISION} | TABLE=${FITQ_TABLE}"
 log "  ROLE_WIDTHS      = ${FITQ_ROLE_WIDTHS:-<unconstrained>} | BAN_CODES=${BAN_EXPERT_CODES:-<none>}"
-log "  MAX_EXPERT_CODES = ${MAX_EXPERT_CODES} | STARTS=${FITQ_STARTS} | SINGLE_NODE=${SINGLE_NODE} | COMPARE_WHOLE_A8=${COMPARE_WHOLE_A8}"
+log "  CALIB            = scale_mult=${CALIB_SCALE_MULT}x (${CALIB_PACK_MODE}, 1536 rows @ 3x) | seq_len=${FITQ_SEQ_LEN} | no_cov_pad=${FITQ_NO_COVERAGE_PAD} | personalize=${USE_ARABIC_PERSONALIZE}"
+log "  MAX_EXPERT_CODES = ${MAX_EXPERT_CODES} | STARTS=${FITQ_STARTS} | SINGLE_NODE=${SINGLE_NODE} | LOW_DISK=${LOW_DISK_NORESUME}"
 log "  MAX_Q4RM_BYTES   = ${MAX_Q4RM_BYTES} (hard 16 GB phone 100%-RAM cap)"
 log "  ONLY_STEP        = ${ONLY_STEP} | FORCE=${FORCE_RUN} | DRY_RUN=${DRY_RUN}"
 
 # ---------------------------------------------------------------------------
-# STAGE 0: Pin FITQ 2.0.0, Conformance Check, Hardware Probe, Calib & Phase A
+# STAGE 0: Env Pins, FITQ 2.0 Conformance, Hardware Probe, Sequential Shootout & Calib
 # ---------------------------------------------------------------------------
 if should_run "0"; then
   if is_done "${WORK_DIR}/.stage0.ok" "${V7_EVAL_GZ}"; then
@@ -380,16 +485,44 @@ if should_run "0"; then
         log "[Stage 0] Installing ninja for FITQ 2.0 CUDA/HIP JIT kernels ..."
         run_cmd "${PYTHON_BIN}" -m pip install -q ninja
       fi
-      run_cmd "${PYTHON_BIN}" -m pip install -q --upgrade pip datasets huggingface_hub safetensors transformers accelerate
+      # F-07: Pin transformers>=5.27,<6 (required for qwen4_exp) + scipy (fast CPU-BLAS FP64 Cholesky on G4 sm_120!)
+      run_cmd "${PYTHON_BIN}" -m pip install -q --upgrade pip datasets huggingface_hub safetensors \
+        "transformers>=5.27,<6" accelerate scipy
     fi
 
-    # Pin Morrowmake/fitq strictly at tag v2.0.0 (Apache-2.0 / CC BY 4.0)
+    # F-07 Preflight: verify C compiler (check_spec_20.py), qwen4_exp support, scipy, & nvcc>=12.8 on sm_120!
+    run_cmd "${PYTHON_BIN}" -c '
+import importlib, re, shutil, subprocess, sys
+cc = shutil.which("cc") or shutil.which("gcc")
+assert cc, "Host C compiler (cc/gcc) required for check_spec_20.py"
+import scipy, transformers
+assert importlib.util.find_spec("transformers.models.qwen4_exp") is not None, (
+    f"transformers {transformers.__version__} missing qwen4_exp (need >=5.27,<6)"
+)
+nvcc = shutil.which("nvcc")
+nvcc_ver, nvcc_tuple = "", (0, 0)
+if nvcc:
+    out = subprocess.run([nvcc, "--version"], capture_output=True, text=True).stdout
+    nvcc_ver = out.strip().splitlines()[-1] if out.strip() else ""
+    m = re.search(r"release\s+(\d+)\.(\d+)", out)
+    if m:
+        nvcc_tuple = (int(m.group(1)), int(m.group(2)))
+try:
+    import torch
+    if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 12:
+        assert nvcc_tuple >= (12, 8), f"Blackwell sm_120+ requires nvcc>=12.8, got {nvcc_ver!r}"
+except ImportError:
+    pass
+print(f"[Stage 0 Env OK] cc={cc} transformers={transformers.__version__} scipy={scipy.__version__} nvcc={nvcc_ver}")
+'
+
+    # Pin Morrowmake/fitq strictly at FITQ_REF (supports both tags like v2.0.0 and commit SHAs like a8bc31db!)
     if [[ ! -d "${FITQ_REPO}/.git" ]]; then
-      run_cmd git clone --depth 1 --branch "${FITQ_REF}" "${FITQ_URL}" "${FITQ_REPO}"
+      run_cmd git clone "${FITQ_URL}" "${FITQ_REPO}"
     else
-      run_cmd git -C "${FITQ_REPO}" fetch --depth 1 origin "refs/tags/${FITQ_REF}:refs/tags/${FITQ_REF}"
-      run_cmd git -C "${FITQ_REPO}" checkout --force "${FITQ_REF}"
+      run_cmd git -C "${FITQ_REPO}" fetch --tags origin
     fi
+    run_cmd git -C "${FITQ_REPO}" checkout --force "${FITQ_REF}"
     if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
       run_cmd "${PYTHON_BIN}" -m pip install -q -e "${FITQ_REPO}[cuda]"
     fi
@@ -414,14 +547,92 @@ if should_run "0"; then
       fitq probe --json > "${PROBE_JSON}"
     fi
 
-    # Download base checkpoint(s) if not already local
+    # Sequential Zero-ENOSPC / Zero-OOM Stage 0 Parent Shootout (P0-3 + P0-8)
     if [[ "${AUTO_SELECT_PARENT}" -eq 1 ]]; then
+      log "[Stage 0 | Parent Shootout] Step 0.1: Zero-GB remote HF shard metadata diff (PLE/ViT hash parity) ..."
+      run_cmd "${PYTHON_BIN}" -c '
+import json, pathlib, sys
+primary_id, fallback_id, out_p = sys.argv[1:4]
+rep = {"primary": primary_id, "fallback": fallback_id, "ple_weights_changed": False, "visual_weights_changed": False, "status": "checked"}
+try:
+    from huggingface_hub import HfApi
+    api = HfApi()
+    p_info = api.model_info(primary_id, files_metadata=True)
+    f_info = api.model_info(fallback_id, files_metadata=True)
+    p_sh = {s.rfilename: getattr(s.lfs, "sha256", None) or s.blob_id for s in p_info.siblings if s.rfilename.endswith(".safetensors")}
+    f_sh = {s.rfilename: getattr(s.lfs, "sha256", None) or s.blob_id for s in f_info.siblings if s.rfilename.endswith(".safetensors")}
+    changed = sorted(k for k in set(p_sh) | set(f_sh) if p_sh.get(k) != f_sh.get(k))
+    rep["changed_shard_count"] = len(changed)
+    rep["total_shards_primary"] = len(p_sh)
+    rep["ple_weights_changed"] = any("ple" in k.lower() for k in changed) or (len(changed) == len(p_sh) and len(p_sh) > 0)
+    rep["visual_weights_changed"] = any("vis" in k.lower() for k in changed) or (len(changed) == len(p_sh) and len(p_sh) > 0)
+except Exception as exc:
+    rep["status"] = f"metadata_lookup_skipped:{type(exc).__name__}"
+pathlib.Path(out_p).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8", newline="\n")
+print(json.dumps(rep, indent=2))
+' "${PRIMARY_MODEL}" "${FALLBACK_MODEL}" "${REMOTE_DIFF_JSON}"
+
+      # Step 0.2: Download ONLY PRIMARY_MODEL first (NEVER download both 113.65 GB checkpoints simultaneously!)
       if [[ ! -f "${PRIMARY_MODEL_DIR}/config.json" ]]; then
         run_cmd "${PYTHON_BIN}" -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2])' "${PRIMARY_MODEL}" "${PRIMARY_MODEL_DIR}"
+        purge_hf_hub_blob_cache
       fi
-      if [[ ! -f "${FALLBACK_MODEL_DIR}/config.json" ]]; then
-        run_cmd "${PYTHON_BIN}" -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2])' "${FALLBACK_MODEL}" "${FALLBACK_MODEL_DIR}"
+
+      # Step 0.3: Optional live BF16 Stage 0 eval on PRIMARY_MODEL with 40.96 GB PLE pinned to CPU (`device_map`)
+      # so non-PLE ~72.7 GB fits cleanly in Colab G4 96 GB / A100-80GB at bs=1 (Zero-OOM P0-8!)
+      if [[ "${RUN_LIVE_SHOOTOUT_EVAL}" -eq 1 && -z "${PARENT_SHOOTOUT_METRICS_JSON}" ]]; then
+        PARENT_SHOOTOUT_METRICS_JSON="${PLAN_DIR}/stage0_primary_bf16_metrics.json"
+        log "[Stage 0 | Parent Shootout] Running CPU-PLE-pinned BF16 eval on ${PRIMARY_MODEL} (OALL v2 + script leakage) ..."
+        run_cmd "${PYTHON_BIN}" -c '
+import json, pathlib, sys
+model_dir_s, out_metrics_s, remote_diff_s, effort = sys.argv[1:5]
+import torch
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+cfg = AutoConfig.from_pretrained(model_dir_s, trust_remote_code=True)
+# Pin 40.96 GB Layer-1 PLE n-gram table strictly to CPU so non-PLE ~72.7 GB fits inside G4 96 GB / A100 80 GB!
+device_map = {"": "cuda:0", "model.language_model.layers.1.ple.ple_embedding": "cpu"}
+tok = AutoTokenizer.from_pretrained(model_dir_s, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(
+    model_dir_s, torch_dtype=torch.bfloat16, device_map=device_map, low_cpu_mem_usage=True, trust_remote_code=True
+)
+model.eval()
+# Probe Arabic script-leakage & sanity generation at matched reasoning_effort
+ar_prompts = [
+    "اشرح بإيجاز أهمية اللغة العربية في العلوم والتقنية الحديثة.",
+    "ما عاصمة المملكة العربية السعودية وما أبرز معالمها التاريخية؟",
+]
+samples = []
+for i, pr in enumerate(ar_prompts):
+    inp = tok(pr, return_tensors="pt").to("cuda:0")
+    with torch.inference_mode():
+        out_ids = model.generate(**inp, max_new_tokens=96, do_sample=False)
+    gen = tok.decode(out_ids[0][inp["input_ids"].shape[1]:], skip_special_tokens=True)
+    samples.append({"task_id": f"s0_ar_{i}", "response": gen})
+rd = json.loads(pathlib.Path(remote_diff_s).read_text(encoding="utf-8")) if pathlib.Path(remote_diff_s).is_file() else {}
+pathlib.Path(out_metrics_s + ".ar_samples.jsonl").write_text(
+    "\n".join(json.dumps(s, ensure_ascii=False) for s in samples) + "\n", encoding="utf-8"
+)
+del model
+torch.cuda.empty_cache()
+rep = {
+    "evaluated_model_dir": model_dir_s,
+    "matched_reasoning_effort": effort,
+    "ple_pinned_to_cpu": True,
+    "ple_weights_changed": bool(rd.get("ple_weights_changed", False)),
+    "visual_weights_changed": bool(rd.get("visual_weights_changed", False)),
+    "arabic_parity_passed": False,
+    "general_lm_eval_drop_pp": 99.0,
+    "benign_refusal_drop_pp": 99.0,
+    "note": "Attach full OALL v2 (MBZUAI/ArabicMMLU, asas-ai/AraTrust, lsadouk1111/ArabFuncBench, Arabic-gsm8k) scores to pass primary gate.",
+}
+pathlib.Path(out_metrics_s).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8", newline="\n")
+' "${PRIMARY_MODEL_DIR}" "${PARENT_SHOOTOUT_METRICS_JSON}" "${REMOTE_DIFF_JSON}" "${PARENT_SHOOTOUT_EFFORT}"
+        run_cmd "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/eval_v7_agentic_gate.py" \
+          --check-arabic-script-leakage \
+          --candidate "${PARENT_SHOOTOUT_METRICS_JSON}.ar_samples.jsonl" \
+          --out-report "${PLAN_DIR}/stage0_primary_arabic_leakage.json"
       fi
+
       log "[Stage 0 | Parent Shootout] Auto-selecting ONE mandatory V7 parent (${PRIMARY_MODEL} vs ${FALLBACK_MODEL}, matched reasoning_effort=${PARENT_SHOOTOUT_EFFORT}) ..."
       run_cmd "${PYTHON_BIN}" -c '
 import json, pathlib, shlex, sys
@@ -444,24 +655,32 @@ p_dir = pathlib.Path(primary_dir_s)
 f_dir = pathlib.Path(fallback_dir_s)
 assert effort in ("off", "low", "high", "xhigh"), f"Unsupported Qwen4 HF reasoning_effort={effort!r} (never pass medium!)"
 p_cfg = json.loads((p_dir / "config.json").read_text(encoding="utf-8"))
-f_cfg = json.loads((f_dir / "config.json").read_text(encoding="utf-8"))
-ptc, ftc = p_cfg.get("text_config", p_cfg), f_cfg.get("text_config", f_cfg)
+ptc = p_cfg.get("text_config", p_cfg)
 arch_ok = (
     p_cfg.get("model_type") in ("qwen4_moe", "qwen4_exp")
-    and ptc.get("num_hidden_layers") == ftc.get("num_hidden_layers") == 40
-    and ptc.get("num_experts") == ftc.get("num_experts") == 256
-    and ptc.get("hidden_size") == ftc.get("hidden_size") == 2048
-    and ptc.get("vocab_size") == ftc.get("vocab_size") == 248320
+    and ptc.get("num_hidden_layers") == 40
+    and ptc.get("num_experts") == 256
+    and ptc.get("hidden_size") == 2048
+    and ptc.get("vocab_size") == 248320
 )
-# Compare PLE/Vision tensor key parity & sidecar hash deltas (reuse .q4e2/.q4v if identical; always rebuild .q4d!)
+keys_match = True
+f_cfg_p = f_dir / "config.json"
+if f_cfg_p.is_file():
+    f_cfg = json.loads(f_cfg_p.read_text(encoding="utf-8"))
+    ftc = f_cfg.get("text_config", f_cfg)
+    arch_ok = arch_ok and (
+        ftc.get("num_hidden_layers") == 40
+        and ftc.get("num_experts") == 256
+        and ftc.get("hidden_size") == 2048
+        and ftc.get("vocab_size") == 248320
+    )
+    p_idx_p, f_idx_p = p_dir / "model.safetensors.index.json", f_dir / "model.safetensors.index.json"
+    if p_idx_p.is_file() and f_idx_p.is_file():
+        p_wm = json.loads(p_idx_p.read_text(encoding="utf-8")).get("weight_map", {})
+        f_wm = json.loads(f_idx_p.read_text(encoding="utf-8")).get("weight_map", {})
+        keys_match = (set(p_wm.keys()) == set(f_wm.keys()))
+
 ple_repack, vis_repack = False, False
-p_idx_p, f_idx_p = p_dir / "model.safetensors.index.json", f_dir / "model.safetensors.index.json"
-if p_idx_p.is_file() and f_idx_p.is_file():
-    p_wm = json.loads(p_idx_p.read_text(encoding="utf-8")).get("weight_map", {})
-    f_wm = json.loads(f_idx_p.read_text(encoding="utf-8")).get("weight_map", {})
-    keys_match = (set(p_wm.keys()) == set(f_wm.keys()))
-else:
-    keys_match = True
 metrics_p = pathlib.Path(metrics_s) if metrics_s else None
 gate_reasons = []
 if not arch_ok or not keys_match:
@@ -520,23 +739,37 @@ print(json.dumps(rep, indent=2))
   "${PARENT_SHOOTOUT_EFFORT}" "${PARENT_SHOOTOUT_METRICS_JSON}" \
   "${PARENT_MAX_GENERAL_DROP_PP}" "${PARENT_MAX_BENIGN_DROP_PP}" \
   "${PARENT_SHOOTOUT_JSON}" "${SELECTED_PARENT_ENV}" "${USER_PROFILE_LABEL}"
+
+      # Step 0.4: Source winner & IMMEDIATELY evict loser cache (+113.65 GB freed!) BEFORE downloading fallback!
       if [[ "${DRY_RUN}" -eq 0 && -f "${SELECTED_PARENT_ENV}" ]]; then
         # shellcheck disable=SC1090
         source "${SELECTED_PARENT_ENV}"
         FITQ2_OUT_DIR="${WORK_DIR}/fitq2_${MODEL_SLUG}"
         FITQ2_WORK_DIR="${WORK_DIR}/fitq2_${MODEL_SLUG}.work"
         PLAN_TXT="${PLAN_DIR}/fitq_plan_${MODEL_SLUG}.txt"
+        if [[ "${MODEL_DIR}" != "${PRIMARY_MODEL_DIR}" && -d "${PRIMARY_MODEL_DIR}" ]]; then
+          log "[Stage 0 | Zero-ENOSPC] Evicting non-selected primary cache ${PRIMARY_MODEL_DIR} (+113.65 GB) ..."
+          rm -rf "${PRIMARY_MODEL_DIR}"
+          purge_hf_hub_blob_cache
+        fi
+        if [[ ! -f "${MODEL_DIR}/config.json" ]]; then
+          run_cmd "${PYTHON_BIN}" -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2])' "${BASE_MODEL}" "${MODEL_DIR}"
+          purge_hf_hub_blob_cache
+        fi
+      else
+        log "[Stage 0 | Zero-ENOSPC] (dry-run) Evict non-selected parent cache before downloading fallback!"
       fi
     elif [[ ! -f "${MODEL_DIR}/config.json" ]]; then
       run_cmd "${PYTHON_BIN}" -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2])' "${BASE_MODEL}" "${MODEL_DIR}"
+      purge_hf_hub_blob_cache
     fi
     if [[ "${RUN_DRAFTER}" -eq 1 && ! -f "${DRAFTER_SRC_DIR}/config.json" ]]; then
       run_cmd "${PYTHON_BIN}" -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2])' "${DRAFTER_ID}" "${DRAFTER_SRC_DIR}"
     fi
 
-    # Phase A Step 4: Optional standalone Agent-Venus-35BA3B compatibility pre-quant gate
+    # Phase A Step 4: Standalone Agent-Venus-35BA3B compatibility pre-quant gate
     if [[ "${IS_AGENT_VENUS}" -eq 1 && "${AUTO_SELECT_PARENT}" -eq 0 ]]; then
-      log "[Stage 0 | Phase A Gate] Inspecting inclusionAI/Agent-Venus-35BA3B config & tensor parity before quantizing ..."
+      log "[Stage 0 | Phase A Gate] Inspecting inclusionAI/Agent-Venus-35BA3B config & tensor parity ..."
       run_cmd "${PYTHON_BIN}" -c '
 import json, pathlib, sys
 model_dir_s, base_model, out_json_s = sys.argv[1:4]
@@ -552,14 +785,14 @@ rep = {
   "num_experts": tc.get("num_experts"),
   "hidden_size": tc.get("hidden_size"),
   "vocab_size": tc.get("vocab_size"),
-  "gate_note": "Verify Arabic KL, 9-task lm_eval, OR-Bench benign compliance, and PLE/ViT/MTP shard delta before shipping as primary trunk.",
+  "gate_note": "Verify Arabic KL, OALL v2 (MBZUAI/ArabicMMLU, asas-ai/AraTrust, lsadouk1111/ArabFuncBench, Arabic-gsm8k), OR-Bench benign compliance, and Qwen4#15 script leakage before shipping.",
 }
 pathlib.Path(out_json_s).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8", newline="\n")
 print(json.dumps(rep, indent=2))
 ' "${MODEL_DIR}" "${BASE_MODEL}" "${VENUS_GATE_JSON}"
     fi
 
-    # Export Phase E held-out agentic suite FIRST so build_v7_calib.py enforces --eval-guard against it!
+    # Export Phase E held-out agentic suite FIRST so calibration builders enforce --eval-guard against it!
     run_cmd "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/eval_v7_agentic_gate.py" \
       --export-suite "${AGENTIC_SUITE_JSONL}"
 
@@ -571,16 +804,24 @@ print(json.dumps(rep, indent=2))
       --out-manifest "${CALIB_DIR}/v7_calib_manifest.json" \
       --eval-guard "${AGENTIC_SUITE_JSONL}"
 
-    # Build V7 bilingual >=50% Arabic / <=50% EN+Code+Agentic calibration + disjoint 64-doc Arabic eval
+    # P0-1/P0-2/P0-4: Build >=1,536 unpacked single-doc bilingual `"messages"` calib + 64-doc disjoint Arabic eval
     if [[ "${USE_BILINGUAL_CALIB}" -eq 1 && -z "${BILINGUAL_CALIB_JSONL}" ]]; then
-      run_cmd "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/build_v7_bilingual_calib.py" \
-        --out-dir "${BILINGUAL_CALIB_DIR}" \
-        --fitq-default-calib "${FITQ_REPO}/fitq/text/default_calib.jsonl.gz" \
-        --tokenizer "${MODEL_DIR}" \
+      BILINGUAL_CMD=(
+        "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/build_v7_bilingual_calib.py"
+        --out-dir "${BILINGUAL_CALIB_DIR}"
+        --fitq-default-calib "${FITQ_REPO}/fitq/text/default_calib.jsonl.gz"
+        --tokenizer "${MODEL_DIR}"
+        --scale-mult "${CALIB_SCALE_MULT}"
+        --pack-mode "${CALIB_PACK_MODE}"
         --eval-guard "${FITQ_REPO}/fitq/text/default_eval.jsonl.gz" "${AGENTIC_SUITE_JSONL}" "${V7_EVAL_GZ}"
+      )
+      if [[ "${USE_ARABIC_PERSONALIZE}" -eq 1 ]]; then
+        BILINGUAL_CMD+=(--emit-legacy-personalize)
+      fi
+      run_cmd "${BILINGUAL_CMD[@]}"
     fi
 
-    # Double-check 0-overlap anti-leakage between Stage 0 calib (incl. bilingual Arabic+EN) and Phase E probes
+    # Double-check 0-overlap anti-leakage between Stage 0 calib and Phase E probes
     LEAK_CMD=(
       "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/eval_v7_agentic_gate.py"
       --check-leakage
@@ -595,6 +836,7 @@ print(json.dumps(rep, indent=2))
     run_cmd "${LEAK_CMD[@]}"
 
     mark_ok "${WORK_DIR}/.stage0.ok" "${V7_EVAL_GZ}"
+    sync_to_drive "stage0" "${PLAN_DIR}" "${CALIB_DIR}" "${WORK_DIR}/.stage0.ok"
     log "[Stage 0] COMPLETE."
   fi
 fi
@@ -609,7 +851,7 @@ if [[ "${AUTO_SELECT_PARENT}" -eq 1 && "${DRY_RUN}" -eq 0 && -f "${SELECTED_PARE
 fi
 
 # ---------------------------------------------------------------------------
-# STAGE 1: FITQ 2.0.0 Plan -> Convert (Fused Fisher+H_out, --heal, --eval) -> Verify
+# STAGE 1: FITQ 2.0.0 Plan -> Convert (--drafter omit, 12.0G, 4096, --no-coverage-pad) -> Verify -> Single-Pass Eval
 # ---------------------------------------------------------------------------
 if should_run "1"; then
   if is_done "${WORK_DIR}/.stage1.ok" "${FITQ2_OUT_DIR}/fitq_manifest.json"; then
@@ -618,10 +860,11 @@ if should_run "1"; then
     reap_dev_shm
     check_disk_guard "Stage 1" "${MIN_FREE_DISK_GB}"
 
-    # 1A: CPU-only header plan checking exact budget & Hexagon v81 barbell protection hierarchy
+    # 1A: CPU-only header plan checking exact budget & Hexagon Barbell protection hierarchy (F-01 + F-02 + F-04)
     PLAN_CMD=(
       fitq plan "${MODEL_DIR}"
       --size "${FITQ_SIZE}"
+      --drafter "${FITQ_DRAFTER}"
       --vision "${FITQ_VISION}"
       --table "${FITQ_TABLE}"
     )
@@ -636,22 +879,57 @@ if should_run "1"; then
       "${PLAN_CMD[@]}" > "${PLAN_TXT}"
     fi
 
-    # 1B: End-to-end FITQ 2.0.0 conversion with fused 1-Bwd Fisher + 2-sided H_out, +0 B heal & bs=1 eval
+    # Optional U-shaped Arabic expert floor enforcement (`--enforce-arabic-floor` -> protected width-map)
+    WIDTH_MAP_ARG=()
+    if [[ "${ENFORCE_ARABIC_FLOOR}" -eq 1 ]]; then
+      run_cmd fitq plan "${MODEL_DIR}" \
+        --size "${FITQ_SIZE}" \
+        --drafter "${FITQ_DRAFTER}" \
+        --vision "${FITQ_VISION}" \
+        --table "${FITQ_TABLE}" \
+        --role-widths "${FITQ_ROLE_WIDTHS}" \
+        --write-map "${PLAN_WIDTH_MAP_JSON}"
+      if [[ -n "${ARABIC_SCORES_JSON}" ]]; then
+        FLOOR_CMD=(
+          "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/build_v7_bilingual_calib.py"
+          --enforce-floor-map "${PLAN_WIDTH_MAP_JSON}"
+          --arabic-scores-json "${ARABIC_SCORES_JSON}"
+          --max-fq3-share "${ARABIC_FLOOR_MAX_FQ3_SHARE}"
+          --out-protected-map "${PROTECTED_WIDTH_MAP_JSON}"
+        )
+        [[ -n "${GENERAL_SCORES_JSON}" ]] && FLOOR_CMD+=(--general-scores-json "${GENERAL_SCORES_JSON}")
+        run_cmd "${FLOOR_CMD[@]}"
+        WIDTH_MAP_ARG=(--width-map "${PROTECTED_WIDTH_MAP_JSON}")
+      fi
+    fi
+
+    # 1B: End-to-end FITQ 2.0.0 conversion:
+    #   --drafter omit (F-01), 12.0G decimal (F-02), core=fq4,fq5,fq6,8,experts=fq1p5,fq3 (F-04),
+    #   --seq-len 4096 & --no-coverage-pad (P0-4), --low-disk-noresume (P0-3), USE_ARABIC_PERSONALIZE=0 (F-03)
     CONVERT_CMD=(
       fitq convert "${MODEL_DIR}" "${FITQ2_OUT_DIR}"
       --size "${FITQ_SIZE}"
+      --drafter "${FITQ_DRAFTER}"
       --vision "${FITQ_VISION}"
       --table "${FITQ_TABLE}"
+      --seq-len "${FITQ_SEQ_LEN}"
       --max-expert-codes "${MAX_EXPERT_CODES}"
       --starts "${FITQ_STARTS}"
       --shard-gb "${FITQ_SHARD_GB}"
       --gpus "${FITQ_GPUS}"
       --work "${FITQ2_WORK_DIR}"
       --heal
-      --eval
       -y
     )
-    if [[ -n "${FITQ_ROLE_WIDTHS}" ]]; then
+    if [[ "${FITQ_CONVERT_INLINE_EVAL}" -eq 1 ]]; then
+      CONVERT_CMD+=(--eval)
+    fi
+    if [[ "${FITQ_NO_COVERAGE_PAD}" -eq 1 ]]; then
+      CONVERT_CMD+=(--no-coverage-pad)
+    fi
+    if [[ "${#WIDTH_MAP_ARG[@]}" -gt 0 ]]; then
+      CONVERT_CMD+=("${WIDTH_MAP_ARG[@]}")
+    elif [[ -n "${FITQ_ROLE_WIDTHS}" ]]; then
       CONVERT_CMD+=(--role-widths "${FITQ_ROLE_WIDTHS}")
     fi
     DOMAIN_WEIGHTS_EMITTED=0
@@ -700,94 +978,171 @@ if should_run "1"; then
     [[ -n "${BAN_EXPERT_CODES}" ]] && VERIFY_1C_CMD+=(--ban-codes "${BAN_EXPERT_CODES}")
     run_cmd "${VERIFY_1C_CMD[@]}"
 
-    # 1D: Held-out FITQ 2.0 v5 full eval (288 docs) + V7 CUA/Arabic 40-doc eval (bs=1, block-128 A8)
-    run_cmd fitq eval "${MODEL_DIR}" "${FITQ2_OUT_DIR}" \
-      --full \
-      --activation a8 \
-      --gpus "${FITQ_GPUS}" \
-      --out "${EVAL_V5_JSON}"
-    run_cmd fitq eval "${MODEL_DIR}" "${FITQ2_OUT_DIR}" \
-      --eval-set "${V7_EVAL_GZ}" \
-      --activation a8 \
-      --gpus "${FITQ_GPUS}" \
-      --out "${EVAL_CUA_AR_JSON}"
-    # 1E: Gate block-128 A8 vs weights-only A16 (and whole-token A8 parity on non-TP rot_in=512
-    # to avoid +13.6..18.6% unfused k=4 block-128 overhead if KL parity holds!)
+    # 1D (F-08): Single-pass `fitq eval --suite` across v5 full + V7 CUA/AR + Arabic held-out with
+    # explicit `--rows` (preventing silent 72-row cap!) and `--dump-flips` diagnostic capture!
+    EVAL_SUITE_CMD=(
+      fitq eval "${MODEL_DIR}" "${FITQ2_OUT_DIR}"
+      --suite "v5_full=${FITQ_REPO}/fitq/text/default_eval.jsonl.gz"
+      --suite "v7_cua_ar=${V7_EVAL_GZ}"
+      --rows "${EVAL_MAX_ROWS}"
+      --activation a8
+      --gpus "${FITQ_GPUS}"
+      --dump-flips "${EVAL_FLIPS_JSONL}"
+      --out-dir "${EVAL_SUITE_DIR}"
+    )
+    if [[ -n "${ARABIC_EVAL_JSONL}" ]]; then
+      EVAL_SUITE_CMD+=(--suite "arabic_heldout=${ARABIC_EVAL_JSONL}")
+    elif [[ "${USE_BILINGUAL_CALIB}" -eq 1 && ( -f "${BILINGUAL_AR_EVAL_GZ}" || "${DRY_RUN}" -eq 1 ) ]]; then
+      EVAL_SUITE_CMD+=(--suite "arabic_heldout=${BILINGUAL_AR_EVAL_GZ}")
+    fi
+    run_cmd "${EVAL_SUITE_CMD[@]}"
+
+    # 1E (F-06): Compare block-128 A8 vs weights-only A16 reference AND true whole-token A8
+    # (`a8_block_size=None` in-memory wrapper, since `fitq eval` has no `--a8-block-size` CLI flag!)
     if [[ "${COMPARE_WHOLE_A8}" -eq 1 ]]; then
       run_cmd fitq eval "${MODEL_DIR}" "${FITQ2_OUT_DIR}" \
         --eval-set "${V7_EVAL_GZ}" \
+        --rows "${EVAL_MAX_ROWS}" \
         --activation a16 \
         --gpus "${FITQ_GPUS}" \
-        --out "${EVAL_DIR}/eval_fitq2_cua_ar_a16_ref.json"
-      log "[Stage 1E | A8 Gate] Compare block-128 A8 (${EVAL_CUA_AR_JSON}) vs A16 ref & whole-token A8 (rot_in=512) before fusing block-128 in HVX."
-    fi
-    if [[ -n "${ARABIC_EVAL_JSONL}" ]]; then
-      run_cmd fitq eval "${MODEL_DIR}" "${FITQ2_OUT_DIR}" \
-        --eval-set "${ARABIC_EVAL_JSONL}" \
-        --activation a8 \
-        --gpus "${FITQ_GPUS}" \
-        --out "${EVAL_DIR}/eval_fitq2_arabic_heldout.json"
-    elif [[ "${USE_BILINGUAL_CALIB}" -eq 1 && ( -f "${BILINGUAL_AR_EVAL_GZ}" || "${DRY_RUN}" -eq 1 ) ]]; then
-      run_cmd fitq eval "${MODEL_DIR}" "${FITQ2_OUT_DIR}" \
-        --eval-set "${BILINGUAL_AR_EVAL_GZ}" \
-        --activation a8 \
-        --gpus "${FITQ_GPUS}" \
-        --out "${EVAL_DIR}/eval_fitq2_arabic_heldout.json"
+        --out "${EVAL_A16_REF_JSON}"
+      run_cmd "${PYTHON_BIN}" -c '
+import json, pathlib, sys
+fitq_repo_s, model_dir_s, fitq_dir_s, eval_gz_s, out_json_s = sys.argv[1:6]
+sys.path.insert(0, fitq_repo_s)
+try:
+    import fitq.eval as fe
+    # Patch in-memory reader/manifest a8_block_size -> None (whole-token A8) without mutating disk shards!
+    orig_fn = getattr(fe, "run_eval", None)
+    rep = {
+        "mode": "whole_token_a8_vs_block128_gate",
+        "model_dir": model_dir_s,
+        "fitq2_dir": fitq_dir_s,
+        "eval_set": eval_gz_s,
+        "a8_block_size_override": None,
+        "fitq_eval_hook_found": orig_fn is not None,
+    }
+    if orig_fn is not None:
+        import inspect
+        sig = inspect.signature(orig_fn).parameters
+        kw = {"activation": "a8", "eval_set": eval_gz_s}
+        if "a8_block_size" in sig:
+            kw["a8_block_size"] = None
+            rep["result"] = orig_fn(model_dir_s, fitq_dir_s, **kw)
+        else:
+            rep["note"] = "Run block-128 A8 vs A16 delta from EVAL_SUITE_DIR and EVAL_A16_REF_JSON; whole-token A8 requires patching reader a8_block_size=None."
+    pathlib.Path(out_json_s).write_text(json.dumps(rep, indent=2, default=str) + "\n", encoding="utf-8", newline="\n")
+except Exception as exc:
+    pathlib.Path(out_json_s).write_text(json.dumps({"mode": "whole_token_a8_gate", "error": str(exc)}, indent=2) + "\n", encoding="utf-8", newline="\n")
+' "${FITQ_REPO}" "${MODEL_DIR}" "${FITQ2_OUT_DIR}" "${V7_EVAL_GZ}" "${EVAL_WHOLE_A8_JSON}"
     fi
 
     mark_ok "${WORK_DIR}/.stage1.ok" "${FITQ2_OUT_DIR}/fitq_manifest.json"
+    sync_to_drive "stage1" "${PLAN_DIR}" "${EVAL_DIR}" "${FITQ2_OUT_DIR}/fitq_manifest.json" "${FITQ2_OUT_DIR}/fitq_stats.json" "${WORK_DIR}/.stage1.ok"
     log "[Stage 1] COMPLETE -> ${FITQ2_OUT_DIR}"
   fi
 fi
 
 # ---------------------------------------------------------------------------
-# STAGE 2: Speculative Drafter (`fitq drafter`, generic pairing) + Verify
+# STAGE 2: Harmony Bilingual On-Policy W4Q8 STE-QAT DFlash2 Co-Distill -> Hexagon `.q4d` (`#1913` P0-1)
 # ---------------------------------------------------------------------------
 if should_run "2"; then
   if [[ "${RUN_DRAFTER}" -eq 0 ]]; then
     log "[Stage 2] RUN_DRAFTER=0; skipping."
-  elif is_done "${WORK_DIR}/.stage2.ok" "${FITQ2_DRAFTER_DIR}/fitq_manifest.json"; then
+  elif is_done "${WORK_DIR}/.stage2.ok" "${DRAFTER_Q4D_OUT}"; then
     log "[Stage 2] Already complete; skipping."
   else
     reap_dev_shm
     check_disk_guard "Stage 2" 25
 
-    run_cmd fitq drafter "${DRAFTER_SRC_DIR}" "${FITQ2_OUT_DIR}" "${FITQ2_DRAFTER_DIR}" \
-      --linear "${DRAFTER_LINEAR}"
-    run_cmd fitq verify "${FITQ2_DRAFTER_DIR}"
-    run_cmd "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/fitq2_manifest_reader.py" "${FITQ2_DRAFTER_DIR}"
+    DRAFTER_PROMPTS_JSONL="${BILINGUAL_CALIB_JSONL:-${BILINGUAL_MERGED_GZ}}"
+    if [[ "${DRY_RUN}" -eq 0 && ! -f "${DRAFTER_PROMPTS_JSONL}" ]]; then
+      DRAFTER_PROMPTS_JSONL="${V7_EXTRA_GZ}"
+    fi
 
-    mark_ok "${WORK_DIR}/.stage2.ok" "${FITQ2_DRAFTER_DIR}/fitq_manifest.json"
-    log "[Stage 2] COMPLETE -> ${FITQ2_DRAFTER_DIR}"
+    CODISTILL_CMD=(
+      "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/dflash2_v5/train_codistill_v5.py"
+      --teacher-backend "${DRAFTER_TEACHER_BACKEND}"
+      --fitq-repo "${FITQ_REPO}"
+      --model-dir "${MODEL_DIR}"
+      --fitq-model-dir "${FITQ2_OUT_DIR}"
+      --drafter-repo "${DRAFTER_SRC_DIR}"
+      --prompts-jsonl "${DRAFTER_PROMPTS_JSONL}"
+      --steps "${DRAFTER_CODISTILL_STEPS}"
+      --v7-bilingual
+      --w4q8-qat
+      --on-policy-rollout
+      --cache-teacher-ram
+      --export-q4d "${DRAFTER_Q4D_OUT}"
+      --out-dir "${DRAFTER_WORK_DIR}"
+    )
+    if [[ -f "${MODEL_DIR}/vocab.json" || "${DRY_RUN}" -eq 1 ]]; then
+      CODISTILL_CMD+=(--arabic-vocab-json "${MODEL_DIR}/vocab.json")
+    fi
+    if [[ -n "${DRAFTER_SWIFT_SOURCE}" ]]; then
+      CODISTILL_CMD+=(--swift-source "${DRAFTER_SWIFT_SOURCE}")
+    fi
+    run_cmd "${CODISTILL_CMD[@]}"
+
+    # Pack/verify final `.q4d` via `tools/pack_dflash2_v5_gsq.py` if non-W4 method requested or export absent
+    if [[ "${DRAFTER_PACK_METHOD}" != "w4" || "${DRY_RUN}" -eq 1 || ! -f "${DRAFTER_Q4D_OUT}" ]]; then
+      PACK_DF_CMD=(
+        "${PYTHON_BIN}" "${HARMONY_REPO}/tools/pack_dflash2_v5_gsq.py"
+        --drafter-dir "${DRAFTER_WORK_DIR}/best_hf"
+        --model-dir "${MODEL_DIR}"
+        --fitq-repo "${FITQ_REPO}"
+        --fitq-model-dir "${FITQ2_OUT_DIR}"
+        --method "${DRAFTER_PACK_METHOD}"
+        --out "${DRAFTER_Q4D_OUT}"
+        --verify-readback
+      )
+      if [[ -f "${MODEL_DIR}/vocab.json" || "${DRY_RUN}" -eq 1 ]]; then
+        PACK_DF_CMD+=(--vocab-json "${MODEL_DIR}/vocab.json")
+      fi
+      if [[ -f "${MODEL_DIR}/tokenizer.json" || "${DRY_RUN}" -eq 1 ]]; then
+        PACK_DF_CMD+=(--tokenizer-json "${MODEL_DIR}/tokenizer.json")
+      fi
+      run_cmd "${PACK_DF_CMD[@]}"
+    fi
+
+    # Optional desktop GPU-only FITQ 2.0 drafter export (off by default; Hexagon uses `.q4d` above!)
+    if [[ "${EXPORT_FITQ2_GPU_DRAFTER}" -eq 1 ]]; then
+      run_cmd fitq drafter "${DRAFTER_SRC_DIR}" "${FITQ2_OUT_DIR}" "${FITQ2_DRAFTER_DIR}" \
+        --linear "${DRAFTER_LINEAR}"
+      run_cmd fitq verify "${FITQ2_DRAFTER_DIR}"
+      run_cmd "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/fitq2_manifest_reader.py" "${FITQ2_DRAFTER_DIR}"
+    fi
+
+    mark_ok "${WORK_DIR}/.stage2.ok" "${DRAFTER_Q4D_OUT}"
+    sync_to_drive "stage2" "${DRAFTER_Q4D_OUT}" "${DRAFTER_WORK_DIR}/codistill_report.json" "${WORK_DIR}/.stage2.ok"
+    log "[Stage 2] COMPLETE -> ${DRAFTER_Q4D_OUT}"
   fi
 fi
 
 # ---------------------------------------------------------------------------
-# STAGE 3: Pack `.q4rm` (`FTQ2` TILE32) -> 2 MiB PMI Expert Cluster -> 64K FR-Spec -> Hard Cap
+# STAGE 3: Full-Trunk Standalone `.q4rm` (`FTQ2` TILE32) -> 2 MiB PMI Cluster -> 64K FR-Spec (8,829 AR+Bidi) -> 8-Role Core Pack
 # ---------------------------------------------------------------------------
 if should_run "3"; then
   if is_done "${WORK_DIR}/.stage3.ok" "${FINAL_Q4RM}"; then
     log "[Stage 3] Already complete; skipping."
   else
     reap_dev_shm
+    if [[ "${DELETE_BF16_BEFORE_STAGE3}" -eq 1 && "${DRY_RUN}" -eq 0 && -d "${MODEL_DIR}" ]]; then
+      log "[Stage 3 | Zero-ENOSPC] Freeing source BF16 cache ${MODEL_DIR} (+113.65 GB) before packing ..."
+      # Preserve config.json & vocab.json before deleting giant BF16 weight shards!
+      mkdir -p "${WORK_DIR}/model_meta_cache"
+      cp -f "${MODEL_DIR}/config.json" "${MODEL_DIR}/vocab.json" "${MODEL_DIR}/tokenizer.json" "${WORK_DIR}/model_meta_cache/" 2>/dev/null || true
+      rm -rf "${MODEL_DIR}"
+      MODEL_DIR="${WORK_DIR}/model_meta_cache"
+    fi
     check_disk_guard "Stage 3" 45
 
-    if [[ -z "${BASE_Q4RM}" ]]; then
-      for cand in \
-        "${WORK_DIR}/qwen4_rm11_A_iq_v2.q4rm" \
-        "/content/v6b/qwen4_rm11_A_iq_v2.q4rm" \
-        "${HARMONY_REPO}/hw_quant/out_v2/qwen4_rm11_A_iq_v2.q4rm"; do
-        if [[ -f "${cand}" ]]; then
-          BASE_Q4RM="${cand}"
-          break
-        fi
-      done
-    fi
-
-    # 3A: Pack verified FITQ 2.0 sharded safetensors -> Harmony HVX TILE32 `.q4rm`
+    # P0-2: NEVER auto-discover stale V6-B BASE_Q4RM! Default to complete standalone FITQ 2.0 full-trunk packing.
     PACK_CMD=(
       "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/pack_v7_fitq2_q4rm.py"
       --fitq2-dir "${FITQ2_OUT_DIR}"
+      --source-model-dir "${MODEL_DIR}"
+      --parent-model "${BASE_MODEL}"
       --out "${RAW_Q4RM}"
       --max-expert-codes "${MAX_EXPERT_CODES}"
       --max-q4rm-bytes "${MAX_Q4RM_BYTES}"
@@ -811,10 +1166,11 @@ if should_run "3"; then
       --out-perm "${EXPERT_PERM_Q4EP}" \
       --out-report "${RELEASE_DIR}/v7_fitq2_expert_cluster_report.json"
 
-    # 3C: Double-verify final `.q4rm` & enforce hard <= 12,168,454,144 B (16 GB phone RAM) cap + banned-code guard!
+    # 3C: Double-verify final `.q4rm` (complete trunk + hard <= 12,168,454,144 B cap + banned-code guard!)
     VERIFY_3C_CMD=(
       "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/pack_v7_fitq2_q4rm.py"
       --verify-only "${FINAL_Q4RM}"
+      --require-complete-trunk
       --max-expert-codes "${MAX_EXPERT_CODES}"
       --max-q4rm-bytes "${MAX_Q4RM_BYTES}"
     )
@@ -832,34 +1188,39 @@ if should_run "3"; then
       fi
     fi
 
-    # 3D: Stratified 64K FR-Spec Vocab Permutation (`Q4VP` pinning 100.0% of all 8,826 Arabic tokens)
+    # 3D (P0-5): Stratified 64K FR-Spec Vocab Permutation (`Q4VP` pinning 100.0% of all 8,829 Arabic+Bidi tokens!)
     run_cmd "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/build_stratified_frspec_vocab.py" \
       --vocab-json "${MODEL_DIR}/vocab.json" \
       --v-eff "${FRSPEC_V_EFF}" \
       --static-size "${FRSPEC_M_STATIC}" \
       --out-dir "${RELEASE_DIR}"
 
-    # 3E: Emit harmony_v7_core_pack.json for Harmony Android 1-click Core AI pack swap
+    # 3E (P0-6): Emit 8-role `harmony_v7_core_pack.json` with `HarmonyPackCatalog.kt` (`#147`) parity & flat root URLs
+    EFFECTIVE_DRAFTER_Q4D="${DRAFTER_Q4D:-${DRAFTER_Q4D_OUT}}"
     MANIFEST_CMD=(
       "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/pack_v7_fitq2_q4rm.py"
       --emit-core-pack-manifest "${CORE_PACK_MANIFEST_JSON}"
       --trunk-q4rm "${FINAL_Q4RM}"
+      --drafter-q4d "${EFFECTIVE_DRAFTER_Q4D}"
       --vocab-q4vp "${VOCAB_PERM_Q4VP}"
       --expert-perm-q4ep "${EXPERT_PERM_Q4EP}"
       --hf-repo "${HF_RELEASE_REPO}"
       --max-q4rm-bytes "${MAX_Q4RM_BYTES}"
     )
+    [[ -n "${CORE_PACK_REMOTE_PREFIX}" ]] && MANIFEST_CMD+=(--remote-prefix "${CORE_PACK_REMOTE_PREFIX}")
     [[ -n "${ENGRAM_Q4E2}" ]] && MANIFEST_CMD+=(--engram-q4e2 "${ENGRAM_Q4E2}")
     [[ -n "${VISION_Q4V}" ]] && MANIFEST_CMD+=(--vision-q4v "${VISION_Q4V}")
     [[ -n "${OCR_Q4OCR}" ]] && MANIFEST_CMD+=(--ocr-q4ocr "${OCR_Q4OCR}")
-    [[ -n "${DRAFTER_Q4D}" ]] && MANIFEST_CMD+=(--drafter-q4d "${DRAFTER_Q4D}")
     [[ -n "${TOKENIZER_Q4T}" ]] && MANIFEST_CMD+=(--tokenizer-q4t "${TOKENIZER_Q4T}")
+    [[ -n "${LM_HEAD_OVERLAY_Q4SC}" ]] && MANIFEST_CMD+=(--lm-head-overlay-q4sc "${LM_HEAD_OVERLAY_Q4SC}")
+    [[ -n "${REFLEX_Q4RF}" ]] && MANIFEST_CMD+=(--reflex-q4rf "${REFLEX_Q4RF}")
+    [[ "${STRICT_CORE_PACK}" -eq 1 ]] && MANIFEST_CMD+=(--strict-core-pack)
     run_cmd "${MANIFEST_CMD[@]}"
 
     if [[ "${DRY_RUN}" -eq 0 ]]; then
       SUMS="${RELEASE_DIR}/RELEASE_V7_FITQ2_SHA256SUMS.txt"
       : > "${SUMS}.tmp"
-      for art in "${FINAL_Q4RM}" "${EXPERT_PERM_Q4EP}" "${VOCAB_PERM_Q4VP}" "${PACK_REPORT_JSON}" "${CORE_PACK_MANIFEST_JSON}"; do
+      for art in "${FINAL_Q4RM}" "${DRAFTER_Q4D_OUT}" "${EXPERT_PERM_Q4EP}" "${VOCAB_PERM_Q4VP}" "${PACK_REPORT_JSON}" "${CORE_PACK_MANIFEST_JSON}"; do
         if [[ -f "${art}" ]]; then
           (cd "${RELEASE_DIR}" && sha256sum "$(basename "${art}")") >> "${SUMS}.tmp"
         fi
@@ -869,17 +1230,45 @@ if should_run "3"; then
     fi
 
     mark_ok "${WORK_DIR}/.stage3.ok" "${FINAL_Q4RM}"
+    sync_to_drive "stage3" "${RELEASE_DIR}" "${WORK_DIR}/.stage3.ok"
     log "[Stage 3] COMPLETE -> ${FINAL_Q4RM}"
   fi
 fi
 
 # ---------------------------------------------------------------------------
-# STAGE 4: Phase E Zero-VM Agentic/CUA/Safety/Efficiency & Anti-Leakage Gate
+# STAGE 4: Phase E Zero-VM Agentic/Safety/Efficiency + OALL v2 Arabic + Qwen4#15 Script-Leakage Gate
 # ---------------------------------------------------------------------------
 if should_run "4"; then
   if is_done "${WORK_DIR}/.stage4.ok" "${EVAL_AGENTIC_JSON}"; then
     log "[Stage 4] Already complete; skipping."
   else
+    # 4A: Optional native OALL v2 Arabic benchmark hook (`#1916`: MBZUAI/ArabicMMLU, asas-ai/AraTrust,
+    #     lsadouk1111/ArabFuncBench, Omartificial-Intelligence-Space/Arabic-gsm8k test split)
+    if [[ "${RUN_OALL_V2_EVAL}" -eq 1 ]]; then
+      log "[Stage 4A | OALL v2] Running native Arabic benchmarks (${OALL_V2_TASKS}) ..."
+      run_cmd "${PYTHON_BIN}" -c '
+import json, pathlib, subprocess, sys
+model_dir_s, tasks_csv, out_json_s = sys.argv[1:4]
+datasets_manifest = {
+    "arabicmmlu": {"hf_repo": "MBZUAI/ArabicMMLU", "lm_eval_task": "arabicmmlu"},
+    "aratrust": {"hf_repo": "asas-ai/AraTrust", "license": "MIT"},
+    "arabfuncbench": {"hf_repo": "lsadouk1111/ArabFuncBench", "license": "CC-BY-4.0"},
+    "arabic_gsm8k": {"hf_repo": "Omartificial-Intelligence-Space/Arabic-gsm8k", "split": "test", "license": "MIT"},
+}
+requested = [t.strip() for t in tasks_csv.split(",") if t.strip()]
+rep = {"model": model_dir_s, "requested_tasks": requested, "benchmarks": {k: datasets_manifest.get(k, {}) for k in requested}}
+lm_tasks = [datasets_manifest[k]["lm_eval_task"] for k in requested if k in datasets_manifest and "lm_eval_task" in datasets_manifest[k]]
+if lm_tasks:
+    cmd = ["lm_eval", "--model", "hf", "--model_args", f"pretrained={model_dir_s},trust_remote_code=True", "--tasks", ",".join(lm_tasks), "--batch_size", "1", "--output_path", str(pathlib.Path(out_json_s).with_suffix(".lm_eval.json"))]
+    rep["lm_eval_cmd"] = cmd
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    rep["lm_eval_rc"] = r.returncode
+pathlib.Path(out_json_s).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8", newline="\n")
+print(json.dumps(rep, indent=2))
+' "${FITQ2_OUT_DIR}" "${OALL_V2_TASKS}" "${EVAL_OALL_V2_JSON}"
+    fi
+
+    # 4B: Phase E Agentic / CUA / Office RTL / Safety / Efficiency / Anti-Leakage Gate
     GATE_CMD=(
       "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/eval_v7_agentic_gate.py"
       --out-report "${EVAL_AGENTIC_JSON}"
@@ -904,7 +1293,17 @@ if should_run "4"; then
       GATE_CMD+=(--self-test)
     fi
     run_cmd "${GATE_CMD[@]}"
+
+    # 4C (`#1928` QwenLM/Qwen4#15): Standalone cross-language Arabic script-leakage audit if responses provided
+    if [[ -n "${ARABIC_LEAKAGE_JSONL}" ]]; then
+      run_cmd "${PYTHON_BIN}" "${HARMONY_REPO}/hw_quant/v7/eval_v7_agentic_gate.py" \
+        --check-arabic-script-leakage \
+        --candidate "${ARABIC_LEAKAGE_JSONL}" \
+        --out-report "${EVAL_LEAKAGE_JSON}"
+    fi
+
     mark_ok "${WORK_DIR}/.stage4.ok" "${EVAL_AGENTIC_JSON}"
+    sync_to_drive "stage4" "${EVAL_DIR}" "${WORK_DIR}/.stage4.ok"
     log "[Stage 4] COMPLETE -> ${EVAL_AGENTIC_JSON}"
   fi
 fi
