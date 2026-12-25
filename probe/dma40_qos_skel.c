@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * dma40_qos_skel.c — Hexagon v81 Unsigned-PD skeleton for 40-bit User-DMA
  * (desc_type=10 + HAP_mem_request(HAP_MEM_FLAGS_EXTENDED_MAP)) & FastRPC QoS RTT probe.

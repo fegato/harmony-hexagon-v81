@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: Apache-2.0 AND MIT */
+/* IQ lattice codebook values originate from ggml-org/ggml (MIT); loader code is Apache-2.0. */
 /* q4_iq_tables.c - Exact GGUF IQ lattice codebooks & VTCM resident LUT loader */
 #include "q4_iq_tables.h"
 #include <string.h>

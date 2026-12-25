@@ -32,6 +32,13 @@ static void print_usage(const char *prog) {
             "  --dsp-fp16           Use FP16 FlashAttention on DSP instead of SageAttention INT8 QK\n"
             "  --dsp-lib-dir <dir>  Optional directory containing libq4_img_skel[_v79].so\n"
             "  --uthmani-to-imlai   Opt-in Uthmani -> Imla'i script normalization (default OFF)\n"
+            "  --charlm             Opt-in Phase-2 CharLM6 CTC beam search rescorer (default OFF)\n"
+            "  --charlm-path <file> Optional standalone Q4CLM601 CharLM6 trailer file (implies --charlm)\n"
+            "  --charlm-alpha <f>   CharLM6 shallow-fusion weight (default 0.09, range 0..10)\n"
+            "  --charlm-beta <f>    CharLM6 character insertion bonus (default 0.0, range -10..10)\n"
+            "  --charlm-beam <N>    CTC prefix beam width (default 8, range 1..32)\n"
+            "  --charlm-topk <K>    Top-K non-blank CTC classes per frame (default 8, range 1..32)\n"
+            "  --charlm-always      Disable confidence gating when --charlm is enabled\n"
             "  --pdf-out <path.pdf> Export searchable stacked-diacritic Arabic PDF 1.4 (waraqa#26)\n"
             "  --json               Print JSON output (matching JNI contract)\n",
             prog);
@@ -65,7 +72,7 @@ int main(int argc, char **argv) {
         if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 1; }
         long fsz = ftell(fp);
         if (fsz <= 0 || fsz > (long)(128L * 1024L * 1024L)) { fclose(fp); return 1; }
-        rewind(fp);
+        if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return 1; }
         file_bytes = (uint8_t *)malloc((size_t)fsz);
         if (!file_bytes) { fclose(fp); return 1; }
         file_len = fread(file_bytes, 1u, (size_t)fsz, fp);
@@ -94,6 +101,16 @@ int main(int argc, char **argv) {
     opts.dsp_use_fp16_attn = cfg.dsp_use_fp16_attn;
     opts.dsp_lib_dir       = cfg.dsp_lib_dir;
     opts.normalize_uthmani = cfg.normalize_uthmani;
+    opts.enable_charlm     = cfg.enable_charlm;
+    opts.charlm_path       = cfg.charlm_path;
+    opts.charlm_alpha      = cfg.charlm_alpha;
+    opts.charlm_beta       = cfg.charlm_beta;
+    opts.charlm_beam_width = cfg.charlm_beam_width;
+    opts.charlm_top_k      = cfg.charlm_top_k;
+    if (cfg.charlm_always) {
+        opts.charlm_conf_mean_thr = 1.0f;
+        opts.charlm_conf_min_thr  = 1.0f;
+    }
 
     const uint64_t ti0 = q4_ocr_now_ns();
     q4_ocr_engine_t *eng = NULL;

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Standalone C11 unit & adversarial edge-case test for hvx_quant_ref.h (v1.1) */
 #include <stdio.h>
 #include <stdlib.h>

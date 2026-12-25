@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Exact dense + active-per-token byte audit for Qwen4-35B-A3B:
 GSQ-RCO IQ3_XXS vs Q4-RM11-HVX candidate formats.
 Reads exact tensor shapes from local UD-Q6_K_XL GGUF (read-only) and

@@ -1041,8 +1041,6 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
         int zrc = pdf_zlib_compress(tmp_rgb, n_pix * 3u, 3u, &img_flate);
         free(tmp_rgb); tmp_rgb = NULL;
         if (zrc != Q4_OCR_OK) { pbuf_free(&img_flate); return zrc; }
-        color_space    = "/DeviceRGB";
-        img_filter     = "/FlateDecode";
         img_stream_ptr = img_flate.data;
         img_stream_len = img_flate.len;
     } else {
@@ -1065,11 +1063,9 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
             int zrc = pdf_zlib_compress(tmp_rgb, (size_t)(npix * 3ULL), 3u, &img_flate);
             free(tmp_rgb); tmp_rgb = NULL;
             if (zrc != Q4_OCR_OK) { pbuf_free(&img_flate); return zrc; }
-            color_space = "/DeviceRGB";
         } else if (img_len == (size_t)(npix * 3ULL)) {
             int zrc = pdf_zlib_compress(img_bytes, img_len, 3u, &img_flate);
             if (zrc != Q4_OCR_OK) { pbuf_free(&img_flate); return zrc; }
-            color_space = "/DeviceRGB";
         } else if (img_len == (size_t)npix) {
             int zrc = pdf_zlib_compress(img_bytes, img_len, 1u, &img_flate);
             if (zrc != Q4_OCR_OK) { pbuf_free(&img_flate); return zrc; }
@@ -1077,7 +1073,6 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
         } else {
             return Q4_OCR_ERR_ARG;
         }
-        img_filter     = "/FlateDecode";
         img_stream_ptr = img_flate.data;
         img_stream_len = img_flate.len;
     }

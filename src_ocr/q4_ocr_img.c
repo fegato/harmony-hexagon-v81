@@ -114,7 +114,7 @@ typedef struct inf_out {
 static int out_reserve(inf_out_t *o, size_t add) {
     if (add > o->max_cap || o->len > o->max_cap - add) return Q4_OCR_ERR_FORMAT;
     const size_t need = o->len + add;
-    if (need <= o->cap) return Q4_OCR_OK;
+    if (o->buf && need <= o->cap) return Q4_OCR_OK;
     size_t ncap = o->cap ? o->cap : 4096u;
     while (ncap < need) {
         if (ncap >= o->max_cap || ncap > o->max_cap / 2u) {
@@ -196,7 +196,7 @@ static int inflate_zlib(const uint8_t *zsrc, size_t zlen, size_t max_out_len,
             }
             if (blen > 0u) {
                 int rrc = out_reserve(&out, blen);
-                if (rrc != Q4_OCR_OK) { free(out.buf); return rrc; }
+                if (rrc != Q4_OCR_OK || !out.buf) { free(out.buf); return (rrc != Q4_OCR_OK) ? rrc : Q4_OCR_ERR_OOM; }
                 memcpy(out.buf + out.len, br.src + br.pos, blen);
                 out.len += blen;
                 br.pos  += blen;

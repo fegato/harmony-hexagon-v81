@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "q4_ocr_charlm.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -72,6 +74,14 @@ typedef struct q4_ocr_opts {
     bool              dsp_use_fp16_attn; /* false => SageAttention INT8 QK; true => FP16 FlashAttn */
     const char       *dsp_lib_dir;       /* Optional dir holding libq4_img_skel[_v79].so */
     bool              normalize_uthmani; /* Opt-in Uthmani -> Imla'i normalizer (default false!) */
+    bool              enable_charlm;     /* Opt-in Phase-2 CharLM6 beam search (default false!) */
+    const char       *charlm_path;       /* Optional standalone Q4CLM601 trailer file path */
+    float             charlm_alpha;      /* CharLM6 shallow-fusion weight (default 0.09f; <0 => trailer default) */
+    float             charlm_beta;       /* Character insertion bonus (default 0.0f) */
+    uint32_t          charlm_beam_width; /* CTC prefix beam width B (default 8, 1..32) */
+    uint32_t          charlm_top_k;      /* Top-K non-blank CTC candidates per frame (default 8, 1..32) */
+    float             charlm_conf_mean_thr; /* Gate: skip beam when greedy mean>=thr & min>=min_thr (default 0.96f; >=1 always run) */
+    float             charlm_conf_min_thr;  /* Gate: min-char conf threshold (default 0.78f) */
 } q4_ocr_opts_t;
 
 typedef struct q4_ocr_profile {
@@ -113,6 +123,124 @@ typedef enum q4_ocr_act {
 typedef struct q4_ocr_engine q4_ocr_engine_t;
 
 /* =========================================================================
+ * Q4OCR001 Binary Container ABI & Pure Header/Descriptor Validators
+ * ========================================================================= */
+
+#define Q4OCR_MAGIC_STR          "Q4OCR001"
+#define Q4OCR_VERSION_1          1u
+#define Q4OCR_FLAG_HAS_READER    (1u << 0)
+#define Q4OCR_FLAG_HAS_DBNET     (1u << 1)
+#define Q4OCR_FLAG_HAS_SHA256    (1u << 2)
+#define Q4OCR_FLAG_HAS_CHARLM6   (1u << 3)
+#define Q4OCR_SHA256_BYTES       32u
+
+#define Q4OCR_DTYPE_FP32         0u
+#define Q4OCR_DTYPE_Q8_ROW       1u
+
+#define Q4OCR_DB_CONV2D          1u
+#define Q4OCR_DB_CONV_TRANSPOSE  2u
+#define Q4OCR_DB_GAP             3u
+#define Q4OCR_DB_MUL_CH          4u
+#define Q4OCR_DB_ADD             5u
+#define Q4OCR_DB_RESIZE_NEAREST  6u
+#define Q4OCR_DB_CONCAT          7u
+
+typedef struct q4ocr_header {
+    char     magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint64_t total_file_bytes;
+
+    uint32_t line_height;
+    uint32_t max_width;
+    uint32_t pad_right;
+    uint32_t d_model;
+    uint32_t n_heads;
+    uint32_t n_layers;
+    uint32_t ffn_dim;
+    uint32_t n_classes;
+    uint32_t pos_kernel;
+    float    ln_eps;
+
+    uint32_t db_long_side;
+    float    db_threshold;
+    float    db_box_threshold;
+    float    db_unclip_ratio;
+    uint32_t db_min_size;
+    uint32_t db_max_candidates;
+    float    db_mean[3];
+    float    db_std[3];
+    uint32_t db_num_slots;
+    uint32_t db_output_slot;
+
+    uint64_t alphabet_offset;
+    uint32_t alphabet_bytes;
+    uint32_t alphabet_count;
+
+    uint64_t tensors_offset;
+    uint32_t tensor_count;
+    uint32_t reserved0;
+
+    uint64_t db_ops_offset;
+    uint32_t db_op_count;
+    uint32_t reserved1;
+
+    uint64_t payload_offset;
+    uint64_t payload_bytes;
+
+    char     model_version[32];
+    uint64_t charlm6_offset;
+    uint64_t charlm6_bytes;
+    uint8_t  reserved2[24];
+} q4ocr_header_t;
+
+typedef struct q4ocr_tensor_desc {
+    char     name[64];
+    uint32_t dtype;
+    uint32_t ndim;
+    uint32_t shape[4];
+    uint64_t data_off;
+    uint64_t data_bytes;
+    uint64_t scale_off;
+    uint64_t scale_bytes;
+    uint32_t reserved[2];
+} q4ocr_tensor_desc_t;
+
+typedef struct q4ocr_db_op {
+    uint8_t  opcode;
+    uint8_t  act;
+    uint8_t  n_inputs;
+    uint8_t  scale;
+    uint16_t out_slot;
+    uint16_t groups;
+    uint16_t in_slots[4];
+    int32_t  w_idx;
+    int32_t  b_idx;
+    uint16_t kh;
+    uint16_t kw;
+    uint16_t sh;
+    uint16_t sw;
+    uint16_t pad_h;
+    uint16_t pad_w;
+    uint16_t in_c;
+    uint16_t out_c;
+    float    act_p0;
+    float    act_p1;
+    uint32_t free_mask;
+    uint32_t reserved[3];
+} q4ocr_db_op_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(q4ocr_header_t) == 256, "q4ocr_header_t must be 256 bytes");
+_Static_assert(sizeof(q4ocr_tensor_desc_t) == 128, "q4ocr_tensor_desc_t must be 128 bytes");
+_Static_assert(sizeof(q4ocr_db_op_t) == 64, "q4ocr_db_op_t must be 64 bytes");
+#endif
+
+int q4_ocr_validate_header(const q4ocr_header_t *hdr, uint64_t file_size);
+int q4_ocr_validate_tensor_desc(const q4ocr_tensor_desc_t *td, uint64_t body_end);
+int q4_ocr_validate_db_op(const q4ocr_db_op_t *op, uint32_t db_num_slots, uint32_t n_tensors);
+
+/* =========================================================================
  * Public Engine Lifecycle & Recognition API
  * ========================================================================= */
 
@@ -124,6 +252,9 @@ void q4_ocr_get_last_profile(const q4_ocr_engine_t *eng, q4_ocr_profile_t *out_p
 void q4_ocr_get_last_stats(const q4_ocr_engine_t *eng, q4_ocr_stats_t *out_stats);
 void q4_ocr_set_uthmani_normalize(q4_ocr_engine_t *eng, bool enable);
 bool q4_ocr_get_uthmani_normalize(const q4_ocr_engine_t *eng);
+bool q4_ocr_has_charlm6(const q4_ocr_engine_t *eng);
+void q4_ocr_set_charlm_enabled(q4_ocr_engine_t *eng, bool enable);
+bool q4_ocr_get_charlm_enabled(const q4_ocr_engine_t *eng);
 const char *q4_ocr_backend_name(q4_ocr_backend_t b);
 q4_ocr_backend_t q4_ocr_detect_cpu_backend(void);
 
@@ -187,6 +318,13 @@ typedef struct q4_ocr_cli_cfg {
     const char       *dsp_lib_dir;
     bool              normalize_uthmani;
     const char       *pdf_out_path;
+    bool              enable_charlm;
+    const char       *charlm_path;
+    float             charlm_alpha;
+    float             charlm_beta;
+    uint32_t          charlm_beam_width;
+    uint32_t          charlm_top_k;
+    bool              charlm_always;
 } q4_ocr_cli_cfg_t;
 
 int q4_ocr_parse_cli_args(int argc, char **argv, q4_ocr_cli_cfg_t *out_cfg);

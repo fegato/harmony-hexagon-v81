@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Helper for run_phone_bench.ps1:
   - Build deterministic exact-token-count prefill prompts (128, 512, 1780 needle, 4096)
     using the real Qwen4 reference tokenizer (so token counts are exact, not guesswork!).

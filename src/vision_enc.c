@@ -1884,7 +1884,7 @@ int q4_vis_decode_file(const char *path, q4_vis_image_t *out) {
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
     long sz = ftell(f);
     if (sz <= 0 || (uint64_t)sz > Q4_VIS_MAX_FILE_BYTES) { fclose(f); return -1; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
     uint8_t *buf = (uint8_t *)malloc((size_t)sz);
     if (!buf) { fclose(f); return -1; }
     if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { vis_fadvise_dontneed(fileno(f)); free(buf); fclose(f); return -1; }

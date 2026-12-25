@@ -91,9 +91,9 @@ static int recv_exact(int fd, uint8_t *dst, size_t n) {
         ssize_t r = recv(fd, dst + got, n - got, 0);
         if (r < 0) {
             if (errno == EINTR) continue;
-            return -1;
+            return errno ? errno : EIO;
         }
-        if (r == 0) return -1;
+        if (r == 0) return EPIPE;
         got += (size_t)r;
     }
     return 0;
@@ -239,8 +239,9 @@ static void *stream_worker_main(void *arg) {
     }
 
     uint8_t hdr[16];
-    if (recv_exact(cfd, hdr, sizeof(hdr)) != 0) {
-        w->err = errno ? errno : EPIPE;
+    int hdr_err = recv_exact(cfd, hdr, sizeof(hdr));
+    if (hdr_err != 0) {
+        w->err = hdr_err;
         snprintf(w->err_msg, sizeof(w->err_msg),
                  "stream %u (port %u): failed to read 16-byte header",
                  w->stream_idx, (unsigned)w->port);

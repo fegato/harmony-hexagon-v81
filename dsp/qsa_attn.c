@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* qsa_attn.c - Exact Qwen Sparse Attention (QSA) for 10 trunk layers (L % 4 == 3)
  * plus Dec 7 2026 MTP block (L == 40, slot 10).
  *
@@ -3927,11 +3928,11 @@ static void qsa_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
 
             /* Step 4: HMX_PV(B) || HVX_O_ACC(A) || uDMA(phys(kt+1) -> nxt) */
-            sub_rc = Q4_OK;
-            const uint32_t phys_nxt = (kt + 1u < p->n_kv) ? qsa_bs2_phys_kt(p, kt + 1u) : 0u;
 #ifdef __hexagon__
+            sub_rc = Q4_OK;
             int dma_nxt_ok = 0;
 #endif
+            const uint32_t phys_nxt = (kt + 1u < p->n_kv) ? qsa_bs2_phys_kt(p, kt + 1u) : 0u;
             if (wid == 0u) {
                 p->pv_arg.p = p; p->pv_arg.kt = kt; p->pv_arg.slot = cur; p->pv_arg.parity = 1;
 #ifdef __hexagon__
@@ -4014,11 +4015,11 @@ static void qsa_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
         if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
 
         /* Phase 3: HMX_PV(kt, cur) [Thread 9] || uDMA/HVX KV load or live KV prep(phys(kt+1), nxt) */
-        sub_rc = Q4_OK;
-        const uint32_t phys_nxt = (kt + 1u < p->n_kv) ? qsa_bs2_phys_kt(p, kt + 1u) : 0u;
 #ifdef __hexagon__
+        sub_rc = Q4_OK;
         int dma_nxt_ok = 0;
 #endif
+        const uint32_t phys_nxt = (kt + 1u < p->n_kv) ? qsa_bs2_phys_kt(p, kt + 1u) : 0u;
         if (wid == 0u) {
             p->pv_arg.p    = p;
             p->pv_arg.kt   = kt;

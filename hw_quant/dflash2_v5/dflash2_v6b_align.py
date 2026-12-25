@@ -66,9 +66,15 @@ _W4_CLIP_ALPHAS: Tuple[float, ...] = (1.00, 0.95, 0.90, 0.85, 0.80)
 
 
 def classify_domain_v6b(meta_entry: Any, idx: int) -> str:
-    """Map dataset metadata into the 5 V6-B on-policy domains (`code`, `math`, `json`, `arabic`, `general`)."""
+    """Map dataset metadata into the 5 V6-B/V7 on-policy domains (`code`, `math`, `json`, `arabic`, `general`)."""
     s = str(meta_entry).lower()
-    if any(k in s for k in ("arabic", "ar_", "_ar", "saudi", "gulf", "msa", "عرب")):
+    if any(
+        k in s
+        for k in (
+            "arabic", "ar_", "_ar", "saudi", "gulf", "msa", "levant", "egypt",
+            "maghreb", "tashkeel", "bidi", "عرب",
+        )
+    ):
         return "arabic"
     if any(k in s for k in ("json", "tool", "agent", "func", "mcp", "schema", "bfcl", "api")):
         return "json"
@@ -137,6 +143,46 @@ def compute_eal_surrogate_loss(
     eal = accept_probs.sum()                                           # scalar in (0, ndraft]
     loss_eal = (1.0 - eal / float(ndraft)).clamp(min=0.0)
     return loss_eal, float(eal.detach().item())
+
+
+def compute_wtv_loss(
+    student_logits: torch.Tensor,       # [ndraft, V] float32
+    target_top_ids: torch.Tensor,       # [ndraft, K_top] int64
+    target_top_logits: torch.Tensor,    # [ndraft, K_top] float32
+    *,
+    wtv_temp: float = 1.0,
+) -> Tuple[torch.Tensor, float]:
+    """
+    Window Total Variation (`WTV`, arXiv:2609.24150) acceptance-aware loss for `T > 0`
+    Coupled Speculative Sampling parity:
+      - Teacher support distribution: `P_j = softmax(z_T[j] / T)` over top-K verifier IDs `S_j`.
+      - Exact Total Variation including out-of-support student leakage mass:
+        `TV_j = 0.5 * (sum_{k in S_j} |P_j(k) - Q_j(k)| + max(0, 1 - sum_{k in S_j} Q_j(k)))`
+      - Per-slot stochastic acceptance probability: `alpha_j = clamp(1 - TV_j, 0, 1)`.
+      - Prefix survival weights (stop-gradient): `w_0 = 1`, `w_j = prod_{i < j} sg(alpha_i)`.
+      - `L_WTV = (1 / K) * sum_{j=0}^{K-1} w_j * TV_j`  (strictly in `[0, 1]`, `0.0` iff `Q == P`).
+    Returns `(loss_wtv, expected_stochastic_al_tokens)`.
+    """
+    ndraft = int(student_logits.shape[0])
+    if ndraft <= 0:
+        raise ValueError(f"ndraft must be > 0, got {ndraft}")
+    t = max(float(wtv_temp), 1e-4)
+    p_t = F.softmax(target_top_logits.float() / t, dim=-1)                      # [ndraft, K_top]
+    log_q_full = F.log_softmax(student_logits.float() / t, dim=-1)              # [ndraft, V]
+    q_on_t = torch.exp(log_q_full.gather(-1, target_top_ids.long()))            # [ndraft, K_top]
+    q_tail = (1.0 - q_on_t.sum(dim=-1)).clamp(min=0.0)                          # [ndraft]
+    tv = (0.5 * ((p_t - q_on_t).abs().sum(dim=-1) + q_tail)).clamp(0.0, 1.0)    # [ndraft]
+    alpha_sg = (1.0 - tv.detach()).clamp(0.0, 1.0)
+    if ndraft == 1:
+        prefix_w = torch.ones((1,), device=tv.device, dtype=torch.float32)
+    else:
+        prefix_w = torch.cat(
+            [torch.ones((1,), device=tv.device, dtype=torch.float32), torch.cumprod(alpha_sg[:-1], dim=0)],
+            dim=0,
+        )
+    loss_wtv = ((prefix_w * tv).sum() / float(ndraft)).clamp(min=0.0)
+    expected_stoch_al = float(torch.cumprod(alpha_sg, dim=0).sum().item())
+    return loss_wtv, expected_stoch_al
 
 
 def compute_top1_margin_loss(
@@ -815,3 +861,399 @@ def soup_dflash2_checkpoints(
 
     (out_dir / "soup_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+# =============================================================================
+# 5. Canonical Arabic+Bidi Classifier & Dead Zero-Scale Codebook Revival (V7)
+# =============================================================================
+
+def _gpt2_unicode_to_bytes() -> Dict[str, int]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_GPT2_U2B = _gpt2_unicode_to_bytes()
+
+
+def is_arabic_codepoint(cp: int) -> bool:
+    """True if `cp` lies in the 5 Unicode Arabic script blocks (matches `q4_8gb_stream.c:932`)."""
+    return (
+        (0x0600 <= cp <= 0x06FF)
+        or (0x0750 <= cp <= 0x077F)
+        or (0x08A0 <= cp <= 0x08FF)
+        or (0xFB50 <= cp <= 0xFDFF)
+        or (0xFE70 <= cp <= 0xFEFF)
+    )
+
+
+def is_arabic_bidi_codepoint(cp: int) -> bool:
+    """True if `cp` is an Arabic BiDi/ZWNJ/ZWJ/isolate formatting control (`q4_8gb_stream.c:951`)."""
+    return (
+        cp in (0x061C, 0x200C, 0x200D, 0x200E, 0x200F)
+        or (0x202A <= cp <= 0x202E)
+        or (0x2066 <= cp <= 0x2069)
+    )
+
+
+def classify_arabic_bidi_vocab_json(
+    vocab_json_path: Path | str,
+    *,
+    tokenizer_json_path: Optional[Path | str] = None,
+    vocab_size: Optional[int] = None,
+) -> Dict[str, List[int]]:
+    """Classify Qwen4/GPT-2 byte-BPE `vocab.json` into Arabic (5-block), Bidi/ZWNJ, single-byte, and control IDs.
+
+    On real Qwen4-35B-A3B `vocab.json`, yields all `8,826` Arabic + `3` Bidi (`{51766, 75557, 86288}`)
+    = `8,829` Arabic+Bidi tokens plus all `256` single-byte tokens.
+    """
+    vocab_raw: Dict[str, int] = json.loads(Path(vocab_json_path).read_text(encoding="utf-8"))
+    id_to_raw: Dict[int, str] = {int(v): str(k) for k, v in vocab_raw.items()}
+    base_bpe_size = (max(id_to_raw.keys()) + 1) if id_to_raw else 0
+
+    added_ids: set[int] = set()
+    if tokenizer_json_path is not None and Path(tokenizer_json_path).is_file():
+        tj = json.loads(Path(tokenizer_json_path).read_text(encoding="utf-8"))
+        for ent in tj.get("added_tokens", []):
+            tid = int(ent["id"])
+            added_ids.add(tid)
+            id_to_raw.setdefault(tid, str(ent.get("content", "")))
+
+    v_full = max(
+        int(vocab_size or 0),
+        base_bpe_size,
+        (max(added_ids) + 1) if added_ids else 0,
+    )
+    ctrl_ids = sorted(set(range(base_bpe_size, v_full)) | added_ids)
+    ctrl_set = set(ctrl_ids)
+
+    byte_ids: List[int] = []
+    arabic_ids: List[int] = []
+    bidi_ids: List[int] = []
+
+    for tid in range(v_full):
+        if tid in ctrl_set:
+            continue
+        raw_s = id_to_raw.get(tid)
+        if raw_s is None:
+            continue
+        try:
+            bs = bytes(_GPT2_U2B[c] for c in raw_s)
+            if len(bs) == 1:
+                byte_ids.append(tid)
+            dec = bs.decode("utf-8", errors="ignore")
+        except KeyError:
+            dec = raw_s
+        has_ar = any(is_arabic_codepoint(ord(ch)) for ch in dec)
+        has_bi = any(is_arabic_bidi_codepoint(ord(ch)) for ch in dec)
+        if has_ar:
+            arabic_ids.append(tid)
+        if has_bi and not has_ar:
+            bidi_ids.append(tid)
+
+    arabic_bidi_ids = sorted(set(arabic_ids) | set(bidi_ids))
+    return {
+        "ctrl_ids": ctrl_ids,
+        "byte_ids": sorted(byte_ids),
+        "arabic_ids": sorted(arabic_ids),
+        "bidi_only_ids": sorted(bidi_ids),
+        "arabic_bidi_ids": arabic_bidi_ids,
+    }
+
+
+def codebook_nonftz_dead_threshold(
+    *,
+    exp_bias: int = cq.CANONICAL_EXP_BIAS,
+    quant_levels_max: float = 127.0,
+) -> float:
+    """Exact group `amax` floor below which a `Q8_G64` scale flushes to `0.0` under non-FTZ FP16."""
+    return (float(quant_levels_max) / math.ldexp(1.0, int(exp_bias))) * FP16_MIN_NORMAL
+
+
+@torch.no_grad()
+def audit_codebook_dead_groups(
+    codebook: torch.Tensor,
+    *,
+    group_size: int = 64,
+    exp_bias: int = cq.CANONICAL_EXP_BIAS,
+    threshold: Optional[float] = None,
+    arabic_token_ids: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Detect exact-zero and near-zero/subnormal `Q8_G64` codebook groups (`[V, R]`)."""
+    if codebook.ndim != 2:
+        raise ValueError(f"Expected 2D codebook [V, R], got {tuple(codebook.shape)}")
+    n_rows, rank = int(codebook.shape[0]), int(codebook.shape[1])
+    if rank % int(group_size) != 0:
+        raise ValueError(f"Codebook rank {rank} must be divisible by group_size={group_size}")
+    ng = rank // int(group_size)
+    thr = float(codebook_nonftz_dead_threshold(exp_bias=exp_bias) if threshold is None else threshold)
+
+    wg = codebook.detach().float().reshape(n_rows, ng, int(group_size))
+    g_amax = wg.abs().amax(dim=-1)                        # [V, ng]
+    dead_group_mask = g_amax < thr                        # [V, ng]
+    dead_row_any = dead_group_mask.any(dim=-1)            # [V]
+    dead_row_all = dead_group_mask.all(dim=-1)            # [V]
+
+    live_rows = ~dead_row_any
+    if bool(live_rows.any().item()):
+        row_rms = codebook.detach().float()[live_rows].pow(2).mean(dim=-1).sqrt()
+        live_median_rms = float(row_rms.median().item())
+    else:
+        live_median_rms = 0.02
+
+    ar_total = 0
+    ar_dead_groups = 0
+    ar_dead_rows_any = 0
+    ar_dead_rows_all = 0
+    if arabic_token_ids is not None:
+        valid_ar = sorted({int(t) for t in arabic_token_ids if 0 <= int(t) < n_rows})
+        ar_total = len(valid_ar)
+        if ar_total > 0:
+            ar_idx = torch.tensor(valid_ar, dtype=torch.long, device=dead_group_mask.device)
+            ar_dead_groups = int(dead_group_mask[ar_idx].sum().item())
+            ar_dead_rows_any = int(dead_row_any[ar_idx].sum().item())
+            ar_dead_rows_all = int(dead_row_all[ar_idx].sum().item())
+
+    return {
+        "vocab_size": n_rows,
+        "rank": rank,
+        "group_size": int(group_size),
+        "threshold": thr,
+        "total_groups": int(n_rows * ng),
+        "dead_groups": int(dead_group_mask.sum().item()),
+        "dead_rows_any": int(dead_row_any.sum().item()),
+        "dead_rows_all": int(dead_row_all.sum().item()),
+        "live_median_rms": round(live_median_rms, 6),
+        "arabic_total_tokens": ar_total,
+        "arabic_dead_groups": ar_dead_groups,
+        "arabic_dead_rows_any": ar_dead_rows_any,
+        "arabic_dead_rows_all": ar_dead_rows_all,
+    }
+
+
+@torch.no_grad()
+def find_dead_codebook_row_ids(
+    model: g4.DFlash2DraftNet,
+    *,
+    group_size: int = 64,
+    exp_bias: int = cq.CANONICAL_EXP_BIAS,
+    threshold: Optional[float] = None,
+) -> List[int]:
+    """Return all sorted vocabulary row IDs having at least one dead group in pred or succ codebook."""
+    thr = float(codebook_nonftz_dead_threshold(exp_bias=exp_bias) if threshold is None else threshold)
+    rank = int(model.cfg.selector_rank)
+    ng = rank // int(group_size)
+    dead_union: set[int] = set()
+    for cb_attr in ("predecessor_codebook", "successor_codebook"):
+        param = getattr(model.candidate_selector, cb_attr)
+        wg = param.detach().float().reshape(int(param.shape[0]), ng, int(group_size))
+        dead_rows = torch.nonzero((wg.abs().amax(dim=-1) < thr).any(dim=-1), as_tuple=False).squeeze(-1)
+        dead_union.update(int(r) for r in dead_rows.tolist())
+    return sorted(dead_union)
+
+
+def _compute_embed_pca_basis(
+    embed_weight: torch.Tensor,
+    rank: int,
+    *,
+    seed: int = 20261225,
+    max_sample_rows: int = 8192,
+) -> torch.Tensor:
+    """Compute a deterministic orthonormal `[D, rank]` PCA/SVD basis from `embed_weight [V, D]`."""
+    V, D = int(embed_weight.shape[0]), int(embed_weight.shape[1])
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    if V > max_sample_rows:
+        perm = torch.randperm(V, generator=gen)[:max_sample_rows]
+        sample = embed_weight.detach().to(device="cpu", dtype=torch.float32)[perm]
+    else:
+        sample = embed_weight.detach().to(device="cpu", dtype=torch.float32)
+    sample = sample - sample.mean(dim=0, keepdim=True)
+    # Use randomized range finder when D is large, exact SVD when compact
+    k = min(int(rank), D, int(sample.shape[0]))
+    if D <= 512 and int(sample.shape[0]) <= 2048:
+        _, _, vh = torch.linalg.svd(sample, full_matrices=False)
+        basis = vh[:k].T.contiguous()  # [D, k]
+    else:
+        q_dim = min(D, k + 16)
+        omega = torch.randn((D, q_dim), generator=gen, dtype=torch.float32)
+        y = sample @ omega
+        q_mat, _ = torch.linalg.qr(y, mode="reduced")
+        b_mat = q_mat.T @ sample
+        _, _, vh = torch.linalg.svd(b_mat, full_matrices=False)
+        basis = vh[:k].T.contiguous()  # [D, k]
+    if k < int(rank):
+        pad = torch.randn((D, int(rank) - k), generator=gen, dtype=torch.float32)
+        pad = pad / pad.norm(dim=0, keepdim=True).clamp(min=1e-8)
+        basis = torch.cat([basis, pad], dim=1)
+    return basis  # [D, rank] FP32 CPU
+
+
+@torch.no_grad()
+def revive_dead_codebook_groups(
+    model: g4.DFlash2DraftNet,
+    *,
+    embed_weight: Optional[torch.Tensor] = None,
+    arabic_token_ids: Optional[Sequence[int]] = None,
+    group_size: int = 64,
+    exp_bias: int = cq.CANONICAL_EXP_BIAS,
+    threshold: Optional[float] = None,
+    target_std: Optional[float] = None,
+    init_mode: str = "auto",
+    seed: int = 20261225,
+    unfreeze_codebooks: bool = True,
+) -> Dict[str, Any]:
+    """Revive dead zero-scale / near-zero groups in `predecessor_codebook` & `successor_codebook`.
+
+    Directly fixes `V7_AUDIT_04` P0-3 (`20,433` dead zero-scale groups / `~5,108` dead tokens
+    in `successor_codebook` starving Arabic `AL`) while keeping every healthy non-dead group
+    100% bit-identical (`0.0` change on healthy English/Code rows!).
+    """
+    if init_mode not in ("auto", "embed_pca", "isotropic"):
+        raise ValueError(f"Unsupported init_mode={init_mode!r}; expected 'auto', 'embed_pca', or 'isotropic'")
+
+    thr = float(codebook_nonftz_dead_threshold(exp_bias=exp_bias) if threshold is None else threshold)
+    # Safe target RMS well above both Q8_G64 and W4_G64 non-FTZ FP16 subnormal floors
+    min_safe_std = max(0.015, 64.0 * thr)
+    rank = int(model.cfg.selector_rank)
+    ng = rank // int(group_size)
+
+    use_pca = (init_mode in ("auto", "embed_pca")) and (embed_weight is not None)
+    pca_basis: Optional[torch.Tensor] = None
+    if use_pca and embed_weight is not None:
+        if int(embed_weight.shape[0]) >= int(model.cfg.vocab_size):
+            pca_basis = _compute_embed_pca_basis(embed_weight, rank, seed=seed)
+        else:
+            use_pca = False
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 17)
+    per_cb_reports: Dict[str, Any] = {}
+    revived_rows_union: set[int] = set()
+
+    for cb_idx, cb_attr in enumerate(("predecessor_codebook", "successor_codebook")):
+        param = getattr(model.candidate_selector, cb_attr)
+        before = audit_codebook_dead_groups(
+            param,
+            group_size=group_size,
+            exp_bias=exp_bias,
+            threshold=thr,
+            arabic_token_ids=arabic_token_ids,
+        )
+        eff_std = max(min_safe_std, float(target_std if target_std is not None else before["live_median_rms"]))
+
+        w_cpu = param.detach().to(device="cpu", dtype=torch.float32).clone()
+        n_rows = int(w_cpu.shape[0])
+        wg = w_cpu.reshape(n_rows, ng, int(group_size))
+        dead_g = wg.abs().amax(dim=-1) < thr          # [V, ng]
+        dead_row_ids = torch.nonzero(dead_g.any(dim=-1), as_tuple=False).squeeze(-1)
+
+        n_revived_groups = int(dead_g.sum().item())
+        n_revived_rows = int(dead_row_ids.numel())
+        if n_revived_rows > 0:
+            revived_rows_union.update(int(r) for r in dead_row_ids.tolist())
+            iso_noise = torch.randn((n_revived_rows, rank), generator=gen, dtype=torch.float32)
+            # Differentiate pred vs succ projections slightly while remaining deterministic
+            if use_pca and pca_basis is not None and embed_weight is not None:
+                emb_sub = embed_weight.detach().to(device="cpu", dtype=torch.float32)[dead_row_ids]
+                proj = emb_sub @ pca_basis
+                if cb_idx == 1:
+                    # Orthogonal phase sign flip on odd dims so pred/succ codebooks aren't collinear
+                    sign_vec = torch.ones((1, rank), dtype=torch.float32)
+                    sign_vec[:, 1::2] = -1.0
+                    proj = proj * sign_vec
+                cand = proj
+            else:
+                cand = iso_noise
+
+            cand_g = cand.reshape(n_revived_rows, ng, int(group_size))
+            iso_g = iso_noise.reshape(n_revived_rows, ng, int(group_size))
+            # If any projected group (e.g. from a zero embedding row) is near-zero, substitute isotropic noise
+            g_rms = cand_g.pow(2).mean(dim=-1, keepdim=True).sqrt()
+            tiny_g = g_rms < 1e-6
+            cand_g = torch.where(tiny_g, iso_g, cand_g)
+            # Blend 5% isotropic jitter to prevent collinear degeneracies, then normalize per-group RMS
+            cand_g = cand_g + 0.05 * iso_g * cand_g.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-6)
+            cand_rms = cand_g.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-8)
+            cand_g = cand_g * (eff_std / cand_rms)
+
+            # Guarantee amax strictly exceeds non-FTZ threshold on every revived group
+            dead_sub_mask = dead_g[dead_row_ids].unsqueeze(-1)  # [n_rev, ng, 1]
+            orig_sub = wg[dead_row_ids]
+            wg[dead_row_ids] = torch.where(dead_sub_mask, cand_g, orig_sub)
+            param.copy_(wg.reshape(n_rows, rank).to(device=param.device, dtype=param.dtype))
+
+        after = audit_codebook_dead_groups(
+            param,
+            group_size=group_size,
+            exp_bias=exp_bias,
+            threshold=thr,
+            arabic_token_ids=arabic_token_ids,
+        )
+        if after["dead_groups"] != 0:
+            raise RuntimeError(f"Codebook revival failed to eliminate all dead groups in {cb_attr}: {after}")
+
+        per_cb_reports[cb_attr] = {
+            "init_used": "embed_pca" if use_pca else "isotropic",
+            "effective_std": round(eff_std, 6),
+            "revived_groups": n_revived_groups,
+            "revived_rows": n_revived_rows,
+            "before": before,
+            "after": after,
+        }
+
+    unfrozen_params: List[str] = []
+    if unfreeze_codebooks:
+        for nm, p in model.candidate_selector.named_parameters():
+            p.requires_grad_(True)
+            unfrozen_params.append(f"candidate_selector.{nm}")
+
+    return {
+        "schema": "harmony_v7_dead_codebook_revival_v1",
+        "init_mode_requested": init_mode,
+        "init_mode_used": "embed_pca" if use_pca else "isotropic",
+        "threshold": thr,
+        "total_revived_unique_rows": len(revived_rows_union),
+        "revived_row_ids_sample": sorted(revived_rows_union)[:32],
+        "unfrozen_params": unfrozen_params,
+        "codebooks": per_cb_reports,
+    }
+
+
+def register_codebook_row_grad_boost_hooks(
+    model: g4.DFlash2DraftNet,
+    boost_row_ids: Sequence[int],
+    *,
+    lr_mult: float = 3.0,
+) -> List[Any]:
+    """Attach gradient-scaling hooks boosting effective LR by `lr_mult` on revived/Arabic codebook rows."""
+    mult = float(lr_mult)
+    if mult <= 1.0 or not boost_row_ids:
+        return []
+    vocab_size = int(model.cfg.vocab_size)
+    valid_ids = sorted({int(i) for i in boost_row_ids if 0 <= int(i) < vocab_size})
+    if not valid_ids:
+        return []
+    handles: List[Any] = []
+    for cb_attr in ("predecessor_codebook", "successor_codebook"):
+        param = getattr(model.candidate_selector, cb_attr)
+        if not param.requires_grad:
+            continue
+        idx_t = torch.tensor(valid_ids, dtype=torch.long, device=param.device)
+
+        def _scale_hook_safe(grad: torch.Tensor, _idx: torch.Tensor = idx_t, _m: float = mult) -> torch.Tensor:
+            g_out = grad.clone()
+            idx_dev = _idx.to(device=g_out.device)
+            g_out.index_copy_(0, idx_dev, g_out.index_select(0, idx_dev) * _m)
+            return g_out
+
+        handles.append(param.register_hook(_scale_hook_safe))
+    return handles

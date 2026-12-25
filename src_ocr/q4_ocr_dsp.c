@@ -20,6 +20,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -244,6 +245,30 @@ uint32_t q4_ocr_plan_width_buckets(const uint32_t *widths, uint32_t n_lines,
  * 2. Shared CLI Argument Parser (used by q4_ocr_cli.c & test_ocr_unit.c)
  * ========================================================================= */
 
+static bool ocr_parse_cli_float(const char *s, float lo, float hi, float *out_v) {
+    if (!s || !s[0] || !out_v) return false;
+    errno = 0;
+    char *endp = NULL;
+    const float v = strtof(s, &endp);
+    if (errno != 0 || !endp || endp == s || *endp != '\0' || !isfinite(v) || v < lo || v > hi) {
+        return false;
+    }
+    *out_v = v;
+    return true;
+}
+
+static bool ocr_parse_cli_u32(const char *s, uint32_t lo, uint32_t hi, uint32_t *out_v) {
+    if (!s || !s[0] || !out_v) return false;
+    errno = 0;
+    char *endp = NULL;
+    const long v = strtol(s, &endp, 10);
+    if (errno != 0 || !endp || endp == s || *endp != '\0' || v < (long)lo || v > (long)hi) {
+        return false;
+    }
+    *out_v = (uint32_t)v;
+    return true;
+}
+
 int q4_ocr_parse_cli_args(int argc, char **argv, q4_ocr_cli_cfg_t *out_cfg) {
     if (!out_cfg) return Q4_OCR_ERR_ARG;
     memset(out_cfg, 0, sizeof(*out_cfg));
@@ -253,6 +278,13 @@ int q4_ocr_parse_cli_args(int argc, char **argv, q4_ocr_cli_cfg_t *out_cfg) {
     out_cfg->dsp_mode          = Q4_OCR_DSP_AUTO;
     out_cfg->dsp_min_lines     = Q4_OCR_DSP_DEFAULT_MIN_LINES;
     out_cfg->dsp_use_fp16_attn = false;
+    out_cfg->enable_charlm     = false;
+    out_cfg->charlm_path       = NULL;
+    out_cfg->charlm_alpha      = Q4_OCR_CHARLM6_DEFAULT_ALPHA;
+    out_cfg->charlm_beta       = Q4_OCR_CHARLM6_DEFAULT_BETA;
+    out_cfg->charlm_beam_width = Q4_OCR_CHARLM6_DEFAULT_BEAM;
+    out_cfg->charlm_top_k      = Q4_OCR_CHARLM6_DEFAULT_TOPK;
+    out_cfg->charlm_always     = false;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -287,6 +319,30 @@ int q4_ocr_parse_cli_args(int argc, char **argv, q4_ocr_cli_cfg_t *out_cfg) {
             out_cfg->normalize_uthmani = true;
         } else if (strcmp(a, "--pdf-out") == 0 && i + 1 < argc) {
             out_cfg->pdf_out_path = argv[++i];
+        } else if (strcmp(a, "--charlm") == 0) {
+            out_cfg->enable_charlm = true;
+        } else if (strcmp(a, "--charlm-always") == 0) {
+            out_cfg->enable_charlm = true;
+            out_cfg->charlm_always = true;
+        } else if (strcmp(a, "--charlm-path") == 0 && i + 1 < argc) {
+            out_cfg->charlm_path   = argv[++i];
+            out_cfg->enable_charlm = true;
+        } else if (strcmp(a, "--charlm-alpha") == 0 && i + 1 < argc) {
+            if (!ocr_parse_cli_float(argv[++i], 0.0f, 10.0f, &out_cfg->charlm_alpha)) {
+                return Q4_OCR_ERR_ARG;
+            }
+        } else if (strcmp(a, "--charlm-beta") == 0 && i + 1 < argc) {
+            if (!ocr_parse_cli_float(argv[++i], -10.0f, 10.0f, &out_cfg->charlm_beta)) {
+                return Q4_OCR_ERR_ARG;
+            }
+        } else if (strcmp(a, "--charlm-beam") == 0 && i + 1 < argc) {
+            if (!ocr_parse_cli_u32(argv[++i], 1u, Q4_OCR_CHARLM6_MAX_BEAM, &out_cfg->charlm_beam_width)) {
+                return Q4_OCR_ERR_ARG;
+            }
+        } else if (strcmp(a, "--charlm-topk") == 0 && i + 1 < argc) {
+            if (!ocr_parse_cli_u32(argv[++i], 1u, Q4_OCR_CHARLM6_MAX_TOPK, &out_cfg->charlm_top_k)) {
+                return Q4_OCR_ERR_ARG;
+            }
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             out_cfg->show_help = true;
             return Q4_OCR_OK;
