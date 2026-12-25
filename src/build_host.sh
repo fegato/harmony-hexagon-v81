@@ -173,6 +173,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/vision_enc.c"
     "${SCRIPT_DIR}/adpf_hint.c"
     "${SCRIPT_DIR}/q4_fastrpc_va_ledger.c"
+    "${SCRIPT_DIR}/q4_cdsp_hypervisor_host.c"
     "${SCRIPT_DIR}/fastrpc_bridge.c"
     "${SCRIPT_DIR}/http_server.c"
 )
