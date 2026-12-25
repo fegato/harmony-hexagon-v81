@@ -605,26 +605,129 @@ static void test_vmem_anti_belady_cyclic_and_realistic_traces(void) {
           "40-layer mixed trace: 0 T3/T4 evictions, 100% hot retention, >=50% distinct cyclic hits vs 0% LRU");
 }
 
-static void test_vmem_hash_churn_stress(void) {
+static void test_vmem_atomic_admit_and_release_ordering(void) {
+    /* Regression 1a (#1912-1): pinned_bytes + size_bytes > capacity_bytes fails atomically
+     * with ZERO destructive partial eviction! */
     q4_vmem_policy_t vp;
-    CHECK(q4_vmem_policy_init(&vp, Q4_VA_MIB(1024), 1u, 3u), "init stress VMEM policy");
+    CHECK(q4_vmem_policy_init(&vp, Q4_VA_MIB(256), 1u, 3u), "init atomic admit test policy");
+    CHECK(q4_vmem_policy_insert(&vp, 1ULL, Q4_VA_MIB(128), Q4_VMEM_FLAG_PINNED) &&
+          q4_vmem_policy_insert(&vp, 2ULL, Q4_VA_MIB(128), 0u),
+          "insert 128M pinned + 128M evictable in 256M cap");
+    uint64_t ev_keys[4] = { 0 };
+    uint32_t n_ev = 99u;
+    CHECK(!q4_vmem_policy_admit(&vp, 3ULL, Q4_VA_MIB(200), 0u, ev_keys, 4u, &n_ev) &&
+          n_ev == 0u && vp.evictions == 0ULL &&
+          vp.pinned_bytes == Q4_VA_MIB(128) &&
+          q4_vmem_policy_contains(&vp, 1ULL, NULL, NULL) &&
+          q4_vmem_policy_contains(&vp, 2ULL, NULL, NULL) &&
+          !q4_vmem_policy_contains(&vp, 3ULL, NULL, NULL),
+          "admit fails closed atomically when pinned_bytes + size_bytes > capacity (0 destructive evictions!)");
+
+    /* Regression 1b (#1912-1): out_evicted_keys[max_evicted] too small fails atomically
+     * with ZERO destructive evictions and ZERO unreturned fastrpc_munmap leaks! */
+    q4_vmem_policy_t vp2;
+    CHECK(q4_vmem_policy_init(&vp2, Q4_VA_MIB(256), 1u, 3u), "init bounded-eviction policy");
+    CHECK(q4_vmem_policy_insert(&vp2, 10ULL, Q4_VA_MIB(128), 0u) &&
+          q4_vmem_policy_insert(&vp2, 11ULL, Q4_VA_MIB(128), 0u),
+          "insert 2 x 128M evictable in 256M cap");
+    n_ev = 99u;
+    CHECK(!q4_vmem_policy_admit(&vp2, 12ULL, Q4_VA_MIB(256), 0u, ev_keys, 1u /* need 2! */, &n_ev) &&
+          n_ev == 0u && vp2.evictions == 0ULL &&
+          q4_vmem_policy_contains(&vp2, 10ULL, NULL, NULL) &&
+          q4_vmem_policy_contains(&vp2, 11ULL, NULL, NULL) &&
+          !q4_vmem_policy_contains(&vp2, 12ULL, NULL, NULL),
+          "admit with max_evicted=1 when 2 victims required fails atomically with 0 evictions");
+    CHECK(q4_vmem_policy_admit(&vp2, 12ULL, Q4_VA_MIB(256), 0u, ev_keys, 2u, &n_ev) &&
+          n_ev == 2u && vp2.evictions == 2ULL &&
+          ((ev_keys[0] == 11ULL && ev_keys[1] == 10ULL) || (ev_keys[0] == 10ULL && ev_keys[1] == 11ULL)) &&
+          q4_vmem_policy_contains(&vp2, 12ULL, NULL, NULL) &&
+          vp2.mapped_bytes == Q4_VA_MIB(256),
+          "admit with max_evicted=2 succeeds and returns BOTH evicted keys");
+
+    /* Regression 2 (#1912-2): release() / set_pinned(..., false) preserve strict Tier-1
+     * monotonic head(newest)->tail(oldest) last_touch_tick invariant! */
+    q4_vmem_policy_t vp3;
+    CHECK(q4_vmem_policy_init(&vp3, Q4_VA_GIB(2), 2u /* mature_age=2 */, 10u),
+          "init monotonic-tick Tier-1 policy");
+    CHECK(q4_vmem_policy_insert(&vp3, 100ULL, Q4_VA_MIB(128), 0u) &&
+          q4_vmem_policy_acquire(&vp3, 100ULL),
+          "insert slab 100 (early tick) and acquire refcount");
+    CHECK(q4_vmem_policy_insert(&vp3, 200ULL, Q4_VA_MIB(128), Q4_VMEM_FLAG_PINNED),
+          "insert slab 200 (early tick) statically pinned");
+    /* Advance clock by inserting newer unpinned slab 300 in Tier 1 */
+    CHECK(q4_vmem_policy_insert(&vp3, 300ULL, Q4_VA_MIB(128), 0u),
+          "insert newer unpinned slab 300 into Tier 1");
+    /* Release 100 and unpin 200: their last_touch_tick MUST be refreshed >= 300 so Tier 1 stays monotonic! */
+    CHECK(q4_vmem_policy_release(&vp3, 100ULL) &&
+          q4_vmem_policy_set_pinned(&vp3, 200ULL, false),
+          "release 100 and unpin 200 into Tier 1");
+
+    /* Verify Tier-1 list is strictly monotonic descending head->tail AND pinned_bytes == 0 */
+    bool mono_ok = true;
+    uint64_t prev_t = UINT64_MAX;
+    for (uint16_t cur = vp3.tiers[Q4_VMEM_TIER_YOUNG_MEDIUM_LRU].head;
+         cur != Q4_VMEM_IDX_NONE;
+         cur = vp3.entries[cur].next) {
+        if (vp3.entries[cur].last_touch_tick > prev_t) mono_ok = false;
+        prev_t = vp3.entries[cur].last_touch_tick;
+    }
+    q4_vmem_stats_t st3;
+    q4_vmem_policy_get_stats(&vp3, &st3);
+    CHECK(mono_ok && st3.pinned_bytes == 0ULL && st3.pinned_count == 0u,
+          "Tier-1 maintains strict monotonic head(newest)->tail(oldest) tick order after release/unpin");
+
+    /* Older slab 300 should already have matured to Tier 0 (age >= 2) while 200 stays young */
+    q4_vmem_tier_t t300 = Q4_VMEM_TIER_DETACHED;
+    CHECK(q4_vmem_policy_contains(&vp3, 300ULL, &t300, NULL) &&
+          t300 == Q4_VMEM_TIER_CYCLIC_MRU,
+          "older slab 300 promoted cleanly to Tier 0 without being stranded behind released/unpinned slabs");
+}
+
+static void test_vmem_hash_churn_stress(void) {
+    /* Regression 3 (#1912-3): 2,048 distinct keys (> 4x 512 hash buckets!) across 10,000 ops
+     * proves linear-probing backward-shift deletion leaves ZERO tombstones and O(1) lookup forever! */
+    q4_vmem_policy_t vp;
+    CHECK(q4_vmem_policy_init(&vp, Q4_VA_MIB(2048), 1u, 3u), "init 2048-distinct-key churn VMEM policy");
     bool ok = true;
-    for (uint64_t i = 0ULL; i < 5000ULL; i++) {
-        uint64_t k = 100000ULL + (i * 2654435761ULL) % 120ULL;
+    for (uint64_t i = 0ULL; i < 10000ULL; i++) {
+        uint64_t k = 100000ULL + (i * 2654435761ULL) % 2048ULL;
         if (!q4_vmem_policy_touch(&vp, k)) {
-            if (!q4_vmem_policy_admit(&vp, k, Q4_VA_SLAB_128M, 0u, NULL, 0u, NULL)) {
+            uint64_t ev[4] = { 0 };
+            uint32_t nev = 0u;
+            if (!q4_vmem_policy_admit(&vp, k, Q4_VA_SLAB_128M, 0u, ev, 4u, &nev)) {
                 ok = false; break;
+            }
+            for (uint32_t e = 0u; e < nev; e++) {
+                if (q4_vmem_policy_contains(&vp, ev[e], NULL, NULL)) { ok = false; break; }
             }
         }
         if ((i & 31ULL) == 31ULL) {
             (void)q4_vmem_policy_remove(&vp, k);
+            if (q4_vmem_policy_contains(&vp, k, NULL, NULL)) { ok = false; break; }
         }
-        if (vp.mapped_bytes > vp.capacity_bytes || vp.active_entries > 8u) {
+        if (vp.mapped_bytes > vp.capacity_bytes || vp.active_entries > 16u) {
             ok = false; break;
         }
     }
-    CHECK(ok && vp.mapped_bytes <= vp.capacity_bytes,
-          "5,000-cycle open-addressing hash tombstone & admit/remove stress maintains exact invariants");
+
+    /* Verify exact zero-tombstone invariant: empty buckets == Q4_VMEM_HASH_BUCKETS - active_entries
+     * and every active entry is reachable via O(1) lookup! */
+    uint32_t empty_cnt = 0u, occ_cnt = 0u;
+    for (uint32_t b = 0u; b < Q4_VMEM_HASH_BUCKETS; b++) {
+        if (vp.ht_vals[b] == 0xFFFFu) empty_cnt++;
+        else                          occ_cnt++;
+    }
+    bool all_reachable = true;
+    for (uint32_t i = 0u; i < Q4_VMEM_MAX_ENTRIES; i++) {
+        if (vp.entries[i].in_use && !q4_vmem_policy_contains(&vp, vp.entries[i].key, NULL, NULL)) {
+            all_reachable = false;
+        }
+    }
+    CHECK(ok && all_reachable &&
+          occ_cnt == vp.active_entries &&
+          empty_cnt == (Q4_VMEM_HASH_BUCKETS - vp.active_entries) &&
+          vp.mapped_bytes <= vp.capacity_bytes,
+          "10,000-op / 2,048-distinct-key backward-shift hash churn: 0 tombstones, exact empty count, 100% reachability");
 }
 
 int main(void) {
@@ -634,6 +737,7 @@ int main(void) {
     test_zero_overcommit_and_poison_guard();
     test_vmem_5tier_hierarchy_and_pinning();
     test_vmem_anti_belady_cyclic_and_realistic_traces();
+    test_vmem_atomic_admit_and_release_ordering();
     test_vmem_hash_churn_stress();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

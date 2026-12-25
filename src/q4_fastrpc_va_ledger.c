@@ -11,7 +11,6 @@
 #include <string.h>
 
 #define Q4_VMEM_HT_EMPTY     0xFFFFu
-#define Q4_VMEM_HT_TOMBSTONE 0xFFFEu
 
 static inline uint64_t va_align_up_4k(uint64_t n) {
     if (n == 0ULL) return 0ULL;
@@ -596,49 +595,61 @@ static uint16_t vmem_ht_find(const q4_vmem_policy_t *p, uint64_t key) {
         uint32_t idx = (b + step) & Q4_VMEM_HASH_MASK;
         uint16_t val = p->ht_vals[idx];
         if (val == Q4_VMEM_HT_EMPTY) return Q4_VMEM_IDX_NONE;
-        if (val != Q4_VMEM_HT_TOMBSTONE && p->ht_keys[idx] == key) return val;
+        if (p->ht_keys[idx] == key) return val;
     }
     return Q4_VMEM_IDX_NONE;
 }
 
 static bool vmem_ht_insert(q4_vmem_policy_t *p, uint64_t key, uint16_t entry_idx) {
     uint32_t b = vmem_hash_u64(key);
-    uint32_t first_tomb = Q4_VMEM_HASH_BUCKETS;
     for (uint32_t step = 0u; step < Q4_VMEM_HASH_BUCKETS; step++) {
         uint32_t idx = (b + step) & Q4_VMEM_HASH_MASK;
         uint16_t val = p->ht_vals[idx];
         if (val == Q4_VMEM_HT_EMPTY) {
-            uint32_t dst = (first_tomb < Q4_VMEM_HASH_BUCKETS) ? first_tomb : idx;
-            p->ht_keys[dst] = key;
-            p->ht_vals[dst] = entry_idx;
+            p->ht_keys[idx] = key;
+            p->ht_vals[idx] = entry_idx;
             return true;
         }
-        if (val == Q4_VMEM_HT_TOMBSTONE) {
-            if (first_tomb == Q4_VMEM_HASH_BUCKETS) first_tomb = idx;
-        } else if (p->ht_keys[idx] == key) {
+        if (p->ht_keys[idx] == key) {
             p->ht_vals[idx] = entry_idx;
             return true;
         }
     }
-    if (first_tomb < Q4_VMEM_HASH_BUCKETS) {
-        p->ht_keys[first_tomb] = key;
-        p->ht_vals[first_tomb] = entry_idx;
-        return true;
-    }
     return false;
 }
 
+/* Linear-probing backward-shift deletion: leaves ZERO tombstones so lookup/insert remain
+ * strictly O(1) across arbitrarily many distinct keys (load factor <= 256/512 = 50%). */
 static void vmem_ht_erase(q4_vmem_policy_t *p, uint64_t key) {
     uint32_t b = vmem_hash_u64(key);
+    uint32_t hole = Q4_VMEM_HASH_BUCKETS;
     for (uint32_t step = 0u; step < Q4_VMEM_HASH_BUCKETS; step++) {
         uint32_t idx = (b + step) & Q4_VMEM_HASH_MASK;
         uint16_t val = p->ht_vals[idx];
         if (val == Q4_VMEM_HT_EMPTY) return;
-        if (val != Q4_VMEM_HT_TOMBSTONE && p->ht_keys[idx] == key) {
-            p->ht_vals[idx] = Q4_VMEM_HT_TOMBSTONE;
-            return;
+        if (p->ht_keys[idx] == key) {
+            hole = idx;
+            break;
         }
     }
+    if (hole >= Q4_VMEM_HASH_BUCKETS) return;
+
+    uint32_t cur = (hole + 1u) & Q4_VMEM_HASH_MASK;
+    for (uint32_t step = 0u; step < Q4_VMEM_HASH_BUCKETS; step++) {
+        uint16_t val = p->ht_vals[cur];
+        if (val == Q4_VMEM_HT_EMPTY) break;
+        uint32_t natural   = vmem_hash_u64(p->ht_keys[cur]);
+        uint32_t dist_cur  = (cur  - natural) & Q4_VMEM_HASH_MASK;
+        uint32_t dist_hole = (hole - natural) & Q4_VMEM_HASH_MASK;
+        if (dist_hole < dist_cur) {
+            p->ht_keys[hole] = p->ht_keys[cur];
+            p->ht_vals[hole] = val;
+            hole = cur;
+        }
+        cur = (cur + 1u) & Q4_VMEM_HASH_MASK;
+    }
+    p->ht_vals[hole] = Q4_VMEM_HT_EMPTY;
+    p->ht_keys[hole] = 0ULL;
 }
 
 static void vmem_list_unlink(q4_vmem_policy_t *p, uint16_t idx) {
@@ -840,7 +851,10 @@ static void vmem_free_entry(q4_vmem_policy_t *p, uint16_t idx) {
 
     p->mapped_bytes = (p->mapped_bytes >= e->size_bytes) ? (p->mapped_bytes - e->size_bytes) : 0ULL;
     if (p->active_entries > 0u) p->active_entries--;
-    if (was_pinned && p->pinned_count > 0u) p->pinned_count--;
+    if (was_pinned) {
+        if (p->pinned_count > 0u) p->pinned_count--;
+        p->pinned_bytes = (p->pinned_bytes >= e->size_bytes) ? (p->pinned_bytes - e->size_bytes) : 0ULL;
+    }
 
     memset(e, 0, sizeof(*e));
     e->tier      = (uint8_t)Q4_VMEM_TIER_DETACHED;
@@ -914,6 +928,7 @@ bool q4_vmem_policy_insert(q4_vmem_policy_t *p,
     p->active_entries++;
     if ((flags & Q4_VMEM_FLAG_PINNED) != 0u) {
         p->pinned_count++;
+        p->pinned_bytes += size_bytes;
     } else {
         uint8_t tier = vmem_classify_tier(p, e);
         if (tier < Q4_VMEM_NUM_TIERS) {
@@ -921,6 +936,65 @@ bool q4_vmem_policy_insert(q4_vmem_policy_t *p,
         }
     }
     return true;
+}
+
+/* Read-only feasibility check matching the exact Tier 0 (MRU head) -> Tier 1..4 (LRU tail)
+ * victim sequence. Ensures q4_vmem_policy_admit NEVER performs destructive partial evictions
+ * when pinned_bytes + size_bytes > capacity_bytes or when out_evicted_keys[max_evicted] is too small. */
+static bool vmem_plan_evictions(const q4_vmem_policy_t *p,
+                                uint64_t size_bytes,
+                                bool enforce_max_evicted,
+                                uint32_t max_evicted,
+                                uint32_t *out_needed_victims) {
+    if (out_needed_victims) *out_needed_victims = 0u;
+    bool need_slot = (p->free_head == Q4_VMEM_IDX_NONE);
+    uint64_t need_bytes = 0ULL;
+    if (p->capacity_bytes > 0ULL) {
+        if (size_bytes > p->capacity_bytes) return false;
+        if (p->pinned_bytes > p->capacity_bytes ||
+            size_bytes > p->capacity_bytes - p->pinned_bytes) {
+            return false;
+        }
+        uint64_t limit = p->capacity_bytes - size_bytes;
+        if (p->mapped_bytes > limit) {
+            need_bytes = p->mapped_bytes - limit;
+        }
+    }
+    if (!need_slot && need_bytes == 0ULL) {
+        return true;
+    }
+
+    uint64_t freed_bytes = 0ULL;
+    uint32_t victims = 0u;
+
+    /* Tier 0: MRU head -> tail */
+    for (uint16_t cur = p->tiers[Q4_VMEM_TIER_CYCLIC_MRU].head;
+         cur != Q4_VMEM_IDX_NONE && victims < Q4_VMEM_MAX_ENTRIES;
+         cur = p->entries[cur].next) {
+        freed_bytes += p->entries[cur].size_bytes;
+        victims++;
+        if (enforce_max_evicted && victims > max_evicted) return false;
+        if (freed_bytes >= need_bytes && (!need_slot || victims >= 1u)) {
+            if (out_needed_victims) *out_needed_victims = victims;
+            return true;
+        }
+    }
+
+    /* Tiers 1..4: LRU tail -> head */
+    for (uint32_t t = (uint32_t)Q4_VMEM_TIER_YOUNG_MEDIUM_LRU; t < Q4_VMEM_NUM_TIERS; t++) {
+        for (uint16_t cur = p->tiers[t].tail;
+             cur != Q4_VMEM_IDX_NONE && victims < Q4_VMEM_MAX_ENTRIES;
+             cur = p->entries[cur].prev) {
+            freed_bytes += p->entries[cur].size_bytes;
+            victims++;
+            if (enforce_max_evicted && victims > max_evicted) return false;
+            if (freed_bytes >= need_bytes && (!need_slot || victims >= 1u)) {
+                if (out_needed_victims) *out_needed_victims = victims;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool q4_vmem_policy_admit(q4_vmem_policy_t *p,
@@ -932,16 +1006,30 @@ bool q4_vmem_policy_admit(q4_vmem_policy_t *p,
                           uint32_t *out_n_evicted) {
     if (out_n_evicted) *out_n_evicted = 0u;
     if (!p || size_bytes == 0ULL) return false;
-    if (p->capacity_bytes > 0ULL && size_bytes > p->capacity_bytes) return false;
+    if (p->capacity_bytes > 0ULL &&
+        (size_bytes > p->capacity_bytes ||
+         p->pinned_bytes > p->capacity_bytes ||
+         size_bytes > p->capacity_bytes - p->pinned_bytes)) {
+        return false;
+    }
+    if (p->free_head == Q4_VMEM_IDX_NONE && p->pinned_count >= p->max_entries) {
+        return false;
+    }
     if (vmem_ht_find(p, key) != Q4_VMEM_IDX_NONE) return false;
 
-    /* Advance tick before selecting victims so slabs from previous step mature into Tier 0 MRU */
+    /* Advance tick & promote mature Tier 1 slabs BEFORE read-only feasibility check so the
+     * planned victim order matches q4_vmem_policy_evict_one() 1:1 (now_tick stays monotonic). */
     p->now_tick++;
     vmem_promote_mature_young(p);
 
+    uint32_t needed_victims = 0u;
+    const bool enforce_bound = (out_evicted_keys != NULL);
+    if (!vmem_plan_evictions(p, size_bytes, enforce_bound, max_evicted, &needed_victims)) {
+        return false;
+    }
+
     uint32_t n_ev = 0u;
-    while (p->free_head == Q4_VMEM_IDX_NONE ||
-           (p->capacity_bytes > 0ULL && p->mapped_bytes > p->capacity_bytes - size_bytes)) {
+    while (n_ev < needed_victims) {
         uint64_t ev_k = 0ULL;
         if (!q4_vmem_policy_evict_one(p, &ev_k, NULL, NULL)) {
             if (out_n_evicted) *out_n_evicted = n_ev;
@@ -980,6 +1068,7 @@ bool q4_vmem_policy_admit(q4_vmem_policy_t *p,
     p->active_entries++;
     if ((flags & Q4_VMEM_FLAG_PINNED) != 0u) {
         p->pinned_count++;
+        p->pinned_bytes += size_bytes;
     } else {
         uint8_t tier = vmem_classify_tier(p, e);
         if (tier < Q4_VMEM_NUM_TIERS) {
@@ -1007,6 +1096,7 @@ bool q4_vmem_policy_acquire(q4_vmem_policy_t *p, uint64_t key) {
     if (!was_detached) {
         vmem_list_unlink(p, idx);
         p->pinned_count++;
+        p->pinned_bytes += e->size_bytes;
     }
     return true;
 }
@@ -1020,6 +1110,12 @@ bool q4_vmem_policy_release(q4_vmem_policy_t *p, uint64_t key) {
     e->ref_count--;
     if (e->ref_count == 0u && (e->flags & Q4_VMEM_FLAG_PINNED) == 0u) {
         if (p->pinned_count > 0u) p->pinned_count--;
+        p->pinned_bytes = (p->pinned_bytes >= e->size_bytes) ? (p->pinned_bytes - e->size_bytes) : 0ULL;
+        /* Refresh clock & last_touch_tick before pushing to tier head so Tier 1 maintains
+         * strict monotonic head(newest)->tail(oldest) ordering for vmem_promote_mature_young. */
+        p->now_tick++;
+        vmem_promote_mature_young(p);
+        e->last_touch_tick = p->now_tick;
         uint8_t tier = vmem_classify_tier(p, e);
         if (tier < Q4_VMEM_NUM_TIERS) {
             vmem_list_push_head(p, tier, idx);
@@ -1039,11 +1135,18 @@ bool q4_vmem_policy_set_pinned(q4_vmem_policy_t *p, uint64_t key, bool pinned) {
         if (!was_detached) {
             vmem_list_unlink(p, idx);
             p->pinned_count++;
+            p->pinned_bytes += e->size_bytes;
         }
     } else {
         e->flags &= (uint8_t)~Q4_VMEM_FLAG_PINNED;
         if (was_detached && e->ref_count == 0u) {
             if (p->pinned_count > 0u) p->pinned_count--;
+            p->pinned_bytes = (p->pinned_bytes >= e->size_bytes) ? (p->pinned_bytes - e->size_bytes) : 0ULL;
+            /* Refresh clock & last_touch_tick before pushing to tier head to preserve
+             * Tier 1 monotonic-tick invariant and accurate LRU recency across T2..T4. */
+            p->now_tick++;
+            vmem_promote_mature_young(p);
+            e->last_touch_tick = p->now_tick;
             uint8_t tier = vmem_classify_tier(p, e);
             if (tier < Q4_VMEM_NUM_TIERS) {
                 vmem_list_push_head(p, tier, idx);
@@ -1060,6 +1163,7 @@ void q4_vmem_policy_get_stats(const q4_vmem_policy_t *p, q4_vmem_stats_t *out) {
     out->misses         = p->misses;
     out->evictions      = p->evictions;
     out->mapped_bytes   = p->mapped_bytes;
+    out->pinned_bytes   = p->pinned_bytes;
     out->capacity_bytes = p->capacity_bytes;
     out->active_entries = p->active_entries;
     out->pinned_count   = p->pinned_count;

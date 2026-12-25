@@ -326,6 +326,7 @@ typedef struct q4_vmem_stats_s {
     uint64_t evictions;
     uint64_t tier_evictions[Q4_VMEM_NUM_TIERS];
     uint64_t mapped_bytes;
+    uint64_t pinned_bytes;
     uint64_t capacity_bytes;
     uint32_t active_entries;
     uint32_t tier_counts[Q4_VMEM_NUM_TIERS];
@@ -335,6 +336,7 @@ typedef struct q4_vmem_stats_s {
 typedef struct q4_vmem_policy_s {
     uint64_t        capacity_bytes;
     uint64_t        mapped_bytes;
+    uint64_t        pinned_bytes;
     uint64_t        now_tick;
     uint32_t        mature_age_ticks;
     uint32_t        hot_hit_threshold;
@@ -351,7 +353,7 @@ typedef struct q4_vmem_policy_s {
     uint16_t        free_head;
     uint16_t        pad_free;
 
-    /* Open-addressing hash map: key -> entry index (0xFFFF = empty, 0xFFFE = tombstone) */
+    /* Open-addressing hash map with backward-shift deletion (0xFFFF = empty, zero tombstones) */
     uint64_t        ht_keys[Q4_VMEM_HASH_BUCKETS];
     uint16_t        ht_vals[Q4_VMEM_HASH_BUCKETS];
 
@@ -396,8 +398,10 @@ bool q4_vmem_policy_insert(q4_vmem_policy_t *p,
                            uint64_t size_bytes,
                            uint8_t flags);
 
-/* Evict victims (up to max_evicted) until need_bytes fits within capacity_bytes and entry table,
- * then insert (key, size_bytes, flags). Returns true if admitted, false if impossible (e.g. all pinned). */
+/* Atomically verify whether (key, size_bytes) can be admitted within capacity_bytes, entry cap,
+ * and (when out_evicted_keys != NULL) max_evicted. Performs ZERO destructive evictions on failure.
+ * When feasible, evicts exact required victims, records all evicted keys into out_evicted_keys,
+ * and inserts (key, size_bytes, flags). */
 bool q4_vmem_policy_admit(q4_vmem_policy_t *p,
                           uint64_t key,
                           uint64_t size_bytes,

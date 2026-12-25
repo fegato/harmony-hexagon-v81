@@ -32036,6 +32036,43 @@ static void test_v302_multisoc_va_ledger(void) {
     }
     CHECK(post_hits == 4ULL * 18ULL && vp.mapped_bytes == 18ULL * Q4_VA_SLAB_128M,
           "v302 5-tier MRU anti-Belady achieves exact 72/96 (75.00% = C/W) post-fill hits on W=24 C=18 cyclic sweep (vs 0% LRU)");
+
+    /* 5. #1912 regressions: atomic non-destructive admit (pinned overflow & max_evicted bound),
+     *    release/unpin monotonic-tick invariant, and >1024-distinct-key zero-tombstone churn. */
+    {
+        q4_vmem_policy_t vp_at;
+        CHECK(q4_vmem_policy_init(&vp_at, Q4_VA_MIB(256), 1u, 3u) &&
+              q4_vmem_policy_insert(&vp_at, 1ULL, Q4_VA_MIB(128), Q4_VMEM_FLAG_PINNED) &&
+              q4_vmem_policy_insert(&vp_at, 2ULL, Q4_VA_MIB(128), 0u),
+              "v302 #1912 init atomic admit fixture");
+        uint64_t evk[2] = { 0, 0 };
+        uint32_t nev = 99u;
+        CHECK(!q4_vmem_policy_admit(&vp_at, 3ULL, Q4_VA_MIB(200), 0u, evk, 2u, &nev) &&
+              nev == 0u && vp_at.evictions == 0ULL &&
+              q4_vmem_policy_contains(&vp_at, 2ULL, NULL, NULL),
+              "v302 #1912 admit fails atomically with 0 evictions when pinned_bytes + size > cap");
+        CHECK(q4_vmem_policy_set_pinned(&vp_at, 1ULL, false) &&
+              !q4_vmem_policy_admit(&vp_at, 4ULL, Q4_VA_MIB(256), 0u, evk, 1u, &nev) &&
+              nev == 0u && vp_at.evictions == 0ULL &&
+              q4_vmem_policy_admit(&vp_at, 4ULL, Q4_VA_MIB(256), 0u, evk, 2u, &nev) &&
+              nev == 2u,
+              "v302 #1912 admit bounds evictions by max_evicted without leaking unreturned keys");
+
+        q4_vmem_policy_t vp_ht;
+        CHECK(q4_vmem_policy_init(&vp_ht, Q4_VA_MIB(1024), 1u, 3u), "v302 #1912 init churn fixture");
+        for (uint64_t i = 0ULL; i < 1500ULL; i++) {
+            uint64_t k = 50000ULL + i;
+            if (!q4_vmem_policy_touch(&vp_ht, k)) {
+                (void)q4_vmem_policy_admit(&vp_ht, k, Q4_VA_SLAB_128M, 0u, NULL, 0u, NULL);
+            }
+        }
+        uint32_t empty_b = 0u;
+        for (uint32_t b = 0u; b < Q4_VMEM_HASH_BUCKETS; b++) {
+            if (vp_ht.ht_vals[b] == 0xFFFFu) empty_b++;
+        }
+        CHECK(empty_b == Q4_VMEM_HASH_BUCKETS - vp_ht.active_entries && vp_ht.active_entries == 8u,
+              "v302 #1912 1,500-distinct-key churn leaves 0 tombstones in backward-shift hash table");
+    }
 }
 
 int main(void) {
