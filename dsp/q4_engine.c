@@ -9,6 +9,7 @@
  *   - Host x86_64 / ARM64 C11 (libq4_host_ref.so / test_golden_host)
  */
 #include "q4_dsp_internal.h"
+#include "q4_fitq_v81.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -2083,6 +2084,29 @@ int q4_engine_init(q4_engine_ctx_t *ctx, q4_dsp_session_t *sess,
                 int prc = q4_p12_validate_blob(ptr, er, ec, d->byte_size, NULL);
                 if (prc != Q4_OK) return prc;
             }
+            if ((d->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 || q4_qtype_is_fitq2_any(d->qtype)) && ptr != NULL) {
+                if (d->layout_mode != Q4_LAYOUT_HVX_FITQ2_32 || !q4_qtype_is_fitq2_any(d->qtype)) {
+                    return Q4_ERR_UNSUPPORTED_QT;
+                }
+                uint32_t er  = (d->n_dims >= 2u && d->dims[1] > 0u) ? d->dims[1] : 1u;
+                uint32_t ec  = (d->dims[0] > 0u) ? d->dims[0] : 1u;
+                uint32_t cap = (d->byte_size <= 0xFFFFFFFFULL) ? (uint32_t)d->byte_size : 0xFFFFFFFFu;
+                q4_fitq2_mat_hdr_t fhdr __attribute__((aligned(128)));
+                int frc = q4_fitq2_read_validate_hdr(ptr, cap, d->qtype, er, ec, &fhdr);
+                if (frc != Q4_OK) return frc;
+                float srow_chk[32] __attribute__((aligned(128)));
+                const uint32_t scap = (fhdr.total_bytes != 0u) ? fhdr.total_bytes : cap;
+                for (uint32_t r0 = 0u; r0 < er; r0 += 32u) {
+                    const uint32_t n = (er - r0 >= 32u) ? 32u : (er - r0);
+                    q4_fitq_copy_section_safe(srow_chk, ptr, fhdr.srow_off + r0 * 4u, n * 4u, scap);
+                    for (uint32_t j = 0u; j < n; ++j) {
+                        const float v = srow_chk[j];
+                        if (!isfinite(v) || fabsf(v) < 1.1754943508222875e-38f) {
+                            return Q4_ERR_INVALID_ARG;
+                        }
+                    }
+                }
+            }
             if (d->layer_id == Q4_LAYER_GLOBAL) {
                 if (d->tensor_id <= Q4_TID_MAX) q4_fill_tv(&ctx->global_t[d->tensor_id], d, ptr);
             } else if (d->layer_id < Q4_MAX_LAYERS_TOTAL && d->tensor_id < 96u) {
@@ -2099,6 +2123,29 @@ int q4_engine_init(q4_engine_ctx_t *ctx, q4_dsp_session_t *sess,
             uint64_t seg_off = ctx->df_hdr->transformer_data_off;
             const uint8_t *ptr = q4_resolve_offset(regions, Q4_RGN_DFLASH2, seg_off,
                                                    d->file_offset, d->byte_size, 1);
+            if ((d->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 || q4_qtype_is_fitq2_any(d->qtype)) && ptr != NULL) {
+                if (d->layout_mode != Q4_LAYOUT_HVX_FITQ2_32 || !q4_qtype_is_fitq2_any(d->qtype)) {
+                    return Q4_ERR_UNSUPPORTED_QT;
+                }
+                uint32_t er  = (d->n_dims >= 2u && d->dims[1] > 0u) ? d->dims[1] : 1u;
+                uint32_t ec  = (d->dims[0] > 0u) ? d->dims[0] : 1u;
+                uint32_t cap = (d->byte_size <= 0xFFFFFFFFULL) ? (uint32_t)d->byte_size : 0xFFFFFFFFu;
+                q4_fitq2_mat_hdr_t fhdr __attribute__((aligned(128)));
+                int frc = q4_fitq2_read_validate_hdr(ptr, cap, d->qtype, er, ec, &fhdr);
+                if (frc != Q4_OK) return frc;
+                float srow_chk[32] __attribute__((aligned(128)));
+                const uint32_t scap = (fhdr.total_bytes != 0u) ? fhdr.total_bytes : cap;
+                for (uint32_t r0 = 0u; r0 < er; r0 += 32u) {
+                    const uint32_t n = (er - r0 >= 32u) ? 32u : (er - r0);
+                    q4_fitq_copy_section_safe(srow_chk, ptr, fhdr.srow_off + r0 * 4u, n * 4u, scap);
+                    for (uint32_t j = 0u; j < n; ++j) {
+                        const float v = srow_chk[j];
+                        if (!isfinite(v) || fabsf(v) < 1.1754943508222875e-38f) {
+                            return Q4_ERR_INVALID_ARG;
+                        }
+                    }
+                }
+            }
             if (d->tensor_id >= 100u && d->tensor_id < 132u) {
                 uint32_t slot = d->tensor_id - 100u;
                 if (d->layer_id == Q4_LAYER_GLOBAL) {

@@ -271,6 +271,127 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
                                 float *g_out,
                                 float *u_out);
 
+/* =========================================================================
+ * Harmony V7 Phase-D: FITQ 2.0.0 ("FTQ2", Q4_LAYOUT_HVX_FITQ2_32 = 10)
+ * Production Runtime API (100% additive; FITQ 1.0 FTQ1 paths unchanged!)
+ * ========================================================================= */
+struct q4_fitq2_mat_hdr_s;
+
+typedef struct __attribute__((aligned(128))) q4_fitq2_scratch_s {
+    int32_t acc[12u * 8u * 512u];         /* 196,608 B: up to 12 tasks x k=8 x 512 (i32 or f32 y_swz) */
+    int32_t blk_acc_tmp[12u * 4u * 512u]; /*  98,304 B: per-worker fused blk128 k2/k4 acc_tmp (12x8 KiB) */
+    float   xrot[2048u];                  /*   8,192 B: FWHT rotation buffer */
+    float   srow_f32[2048u];              /*   8,192 B: aligned FP32 s_row copy */
+    float   srow_pad[512u];               /*   2,048 B: zero-padded s_row for partial (<512) final band */
+    float   y_pad[512u];                  /*   2,048 B: aligned epilogue staging for partial/unaligned band */
+    int8_t  xq[8u * 2048u];               /*  16,384 B: quantized activations up to k=8 x K=2048 */
+    float   sc_blk[8u * 128u];            /*   4,096 B: block A8 scales up to k=8 x 128 blocks */
+    int32_t sum_blk[8u * 128u];           /*   4,096 B: block A8 sum_a up to k=8 x 128 blocks */
+    uint8_t hdr0[128u];                   /*     128 B: aligned FTQ2 header 0 */
+    uint8_t hdr1[128u];                   /*     128 B: aligned FTQ2 header 1 */
+    uint8_t insign0[512u];                /*     512 B: aligned in_signs copy 0 (up to K=4096) */
+    uint8_t insign1[512u];                /*     512 B: aligned in_signs copy 1 (up to K=4096) */
+    uint8_t outsign0[512u];               /*     512 B: aligned out_signs copy 0 (up to N=4096) */
+    uint8_t outsign1[512u];               /*     512 B: aligned out_signs copy 1 (up to N=4096) */
+} q4_fitq2_scratch_t;
+
+int      q4_fitq2_is_fast_barbell_code(uint32_t code_id);
+int32_t  q4_fitq2_code_c256(uint32_t code_id);
+uint32_t q4_fitq2_eff_a8_block(uint32_t n_cols, uint16_t a8_block_size);
+int      q4_fitq2_read_validate_hdr(const uint8_t *mat_base, uint32_t mat_max_bytes,
+                                    uint16_t exp_qtype, uint32_t exp_rows, uint32_t exp_cols,
+                                    struct q4_fitq2_mat_hdr_s *hdr);
+
+void q4_fitq2_quant_blk128_i8_sum(const float *x, uint32_t n_blocks,
+                                  int8_t *q_out, float *scale_out, int32_t *sum_a_out);
+void q4_fitq2_quant_a8_blocks(const float *x, uint32_t K, uint32_t b_a8,
+                              int8_t *q_out, float *scale_out, int32_t *sum_a_out,
+                              int use_hvx);
+void q4_fitq2_epilogue_f32_512(const int32_t *acc_swz, const float *s_row_f32,
+                               float scale_mul, int32_t sum_a, int32_t c256,
+                               float *y_out, int use_hvx);
+void q4_fitq2_blk128_finish_f32_512(const float *y_swz, const float *s_row_f32,
+                                    float unit_f32, float *y_out, int use_hvx);
+void q4_fitq2_f32_acc_add_512(float *dst, const float *src);
+
+void q4_fitq2_run_whole_slice(const uint32_t *tiles_ptr, uint32_t code_id,
+                              const int8_t *a_ptr, uint32_t a_stride,
+                              int32_t *acc_dst, uint32_t kt_cnt,
+                              uint32_t step, int use_hvx,
+                              uint32_t st_stride_u32);
+void q4_fitq2_run_blk128_slice(const uint32_t *tiles_ptr, uint32_t code_id,
+                               const int8_t *a_ptr, uint32_t a_stride,
+                               const float *s_a_blk, const int32_t *sum_a_blk,
+                               uint32_t blk_stride, int32_t *acc_tmp,
+                               float *y_swz_dst, uint32_t n_blocks,
+                               uint32_t step, int use_hvx,
+                               uint32_t st_stride_u32);
+void q4_fitq2_run_blk_generic_slice(const uint32_t *tiles_ptr, uint32_t code_id,
+                                    const int8_t *a_ptr, uint32_t a_stride,
+                                    const float *s_a_blk, const int32_t *sum_a_blk,
+                                    uint32_t blk_stride, int32_t *acc_tmp,
+                                    float *y_swz_dst, uint32_t n_blocks,
+                                    uint32_t kt_per_blk, uint32_t step,
+                                    int use_hvx, uint32_t st_stride_u32);
+
+/* Full FTQ2 matrix forward (supports all 16 codes fq0p5..fq6+plain8, block-128 & whole-token
+ * A8, arbitrary pow2 rot_in/rot_out + signs, non-512 n_rows, row slices, and y_stride). */
+int q4_fitq2_mat_forward_slice_f32(struct q4_dsp_session *sess,
+                                   const uint8_t *mat_base,
+                                   uint32_t mat_max_bytes,
+                                   uint16_t exp_qtype,
+                                   uint32_t exp_rows,
+                                   uint32_t exp_cols,
+                                   uint32_t row_start,
+                                   uint32_t row_count,
+                                   const float *x_f32,
+                                   const int8_t *preq_x,
+                                   const float *preq_scale,
+                                   const int32_t *preq_sum,
+                                   uint32_t preq_b_a8,
+                                   uint32_t nt,
+                                   int use_ref,
+                                   q4_fitq2_scratch_t *scratch,
+                                   float *y_out,
+                                   uint32_t y_stride);
+
+int q4_fitq2_mat_forward_f32(struct q4_dsp_session *sess,
+                             const uint8_t *mat_base,
+                             uint32_t mat_max_bytes,
+                             uint16_t exp_qtype,
+                             uint32_t exp_rows,
+                             uint32_t exp_cols,
+                             const float *x_f32,
+                             const int8_t *preq_x,
+                             const float *preq_scale,
+                             const int32_t *preq_sum,
+                             uint32_t preq_b_a8,
+                             uint32_t nt,
+                             int use_ref,
+                             q4_fitq2_scratch_t *scratch,
+                             float *y_out);
+
+/* Fused parallel gate+up FTQ2 forward sharing 1 dispatch across workers (supports mixed
+ * gate/up codes, whole-token k=1..8 AND fused block-128 A8 k=1..4!). */
+int q4_fitq2_gate_up_forward_f32(struct q4_dsp_session *sess,
+                                 const uint8_t *gate_base,
+                                 uint32_t gate_max_bytes,
+                                 uint16_t gate_qtype,
+                                 const uint8_t *up_base,
+                                 uint32_t up_max_bytes,
+                                 uint16_t up_qtype,
+                                 uint32_t inter,
+                                 uint32_t dim,
+                                 const int8_t *x_q,
+                                 const float *x_scale,
+                                 const int32_t *x_sum,
+                                 uint32_t b_a8,
+                                 uint32_t nt,
+                                 int use_ref,
+                                 q4_fitq2_scratch_t *scratch,
+                                 float *g_out,
+                                 float *u_out);
+
 #ifdef __cplusplus
 }
 #endif

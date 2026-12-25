@@ -1090,6 +1090,133 @@ int q4_host_fitq_validate_blob(const uint8_t *blob, size_t blob_bytes,
     return Q4_OK;
 }
 
+static inline float q4_host_fitq2_expected_centre(uint16_t code_id) {
+    static const float k_centres[16] = {
+        1.5f, 1.0f, 7.5f, 15.0f, 15.0f, 15.0f, 22.5f, 22.5f,
+        19.0f, 21.0f, 28.5f, 28.5f, 114.5f, 97.5f, 120.0f, 128.0f
+    };
+    return (code_id <= 15u) ? k_centres[code_id] : -1.0f;
+}
+
+static inline bool q4_host_fitq2_srow_all_normal_finite(const float *srow, uint32_t n_rows) {
+    /* Normative FITQ 2.0.0 FORMAT.md §1.3: unconditional FP32 normal finite |s| >= 2^-126. */
+    const float k_fp32_min_normal = 1.1754943508222875e-38f;
+    for (uint32_t r = 0u; r < n_rows; r++) {
+        const float v = srow[r];
+        if (!isfinite(v) || fabsf(v) < k_fp32_min_normal) return false;
+    }
+    return true;
+}
+
+int q4_host_fitq2_validate_hdr(const q4_fitq2_mat_hdr_t *hdr,
+                               size_t blob_bytes,
+                               uint16_t expected_qtype,
+                               uint32_t expected_rows,
+                               uint32_t expected_cols) {
+    if (!hdr || blob_bytes < sizeof(q4_fitq2_mat_hdr_t)) return Q4_ERR_BAD_MAGIC;
+    if (hdr->magic != Q4_FITQ2_MAT_MAGIC) return Q4_ERR_BAD_MAGIC;
+    if (hdr->version != Q4_FITQ2_MAT_VERSION) return Q4_ERR_INVALID_ARG;
+    if ((hdr->flags & Q4_FITQ2_FLAG_SROW_FP32) == 0u) return Q4_ERR_INVALID_ARG;
+    if (hdr->code_id > 15u) return Q4_ERR_UNSUPPORTED_QT;
+    const uint16_t qt = (uint16_t)(Q4_QT_HVX_FITQ2_FQ0P5 + hdr->code_id);
+    if (!q4_qtype_is_fitq2_any(qt)) return Q4_ERR_UNSUPPORTED_QT;
+    if (expected_qtype != 0u) {
+        if (!q4_qtype_is_fitq2_any(expected_qtype) || expected_qtype != qt) {
+            return Q4_ERR_UNSUPPORTED_QT;
+        }
+    }
+    const uint32_t expect_nw = q4_fitq2_tile_words(qt);
+    if (expect_nw == 0u || hdr->tile_words != expect_nw) return Q4_ERR_INVALID_ARG;
+    if (!isfinite(hdr->unit_f32) || hdr->unit_f32 <= 0.0f) return Q4_ERR_INVALID_ARG;
+    if (hdr->code_id == 15u && hdr->unit_f32 != 1.0f) return Q4_ERR_INVALID_ARG;
+    if (hdr->code_id == 15u && (hdr->flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->centre_f32 != q4_host_fitq2_expected_centre(hdr->code_id)) return Q4_ERR_INVALID_ARG;
+    if (hdr->a8_block_size != 0u &&
+        (hdr->a8_block_size < 16u || (hdr->a8_block_size & (hdr->a8_block_size - 1u)) != 0u)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->n_rows < 16u || (hdr->n_rows & 15u) != 0u ||
+        hdr->n_cols < 16u || (hdr->n_cols & 15u) != 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (expected_rows > 0u && hdr->n_rows != expected_rows) return Q4_ERR_INVALID_ARG;
+    if (expected_cols > 0u && hdr->n_cols != expected_cols) return Q4_ERR_INVALID_ARG;
+    if (hdr->rot_in > 1u) {
+        if ((hdr->rot_in & (hdr->rot_in - 1u)) != 0u ||
+            hdr->rot_in > hdr->n_cols || (hdr->n_cols % hdr->rot_in) != 0u) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    if (hdr->rot_out > 1u) {
+        if ((hdr->rot_out & (hdr->rot_out - 1u)) != 0u ||
+            hdr->rot_out > hdr->n_rows || (hdr->n_rows % hdr->rot_out) != 0u) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    const uint64_t r_bands    = ((uint64_t)hdr->n_rows + 511ULL) >> 9;
+    const uint64_t n_kt       = (uint64_t)(hdr->n_cols >> 4);
+    const uint64_t tile_bytes = (hdr->code_id == 15u)
+        ? ((uint64_t)hdr->n_rows * (uint64_t)hdr->n_cols)
+        : (r_bands * n_kt * (uint64_t)expect_nw * 128ULL);
+    const uint64_t srow_bytes = (uint64_t)hdr->n_rows * 4ULL;
+    uint64_t cap = (uint64_t)blob_bytes;
+    if (hdr->total_bytes != 0u) {
+        if (hdr->total_bytes < 128u || (hdr->total_bytes & 127u) != 0u ||
+            (uint64_t)hdr->total_bytes > cap) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        cap = (uint64_t)hdr->total_bytes;
+    }
+    if (hdr->tiles_off < 128u || (hdr->tiles_off & 127u) != 0u ||
+        (uint64_t)hdr->tiles_off > cap || tile_bytes > cap - (uint64_t)hdr->tiles_off) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->srow_off < 128u || (hdr->srow_off & 127u) != 0u ||
+        (uint64_t)hdr->srow_off > cap || srow_bytes > cap - (uint64_t)hdr->srow_off) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if ((hdr->flags & Q4_FITQ2_FLAG_IN_SIGNS) != 0u) {
+        const uint64_t in_bytes = (((uint64_t)hdr->n_cols + 31ULL) >> 5) * 4ULL;
+        if (hdr->insign_off < 128u || (hdr->insign_off & 127u) != 0u ||
+            (uint64_t)hdr->insign_off > cap || in_bytes > cap - (uint64_t)hdr->insign_off) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    if ((hdr->flags & Q4_FITQ2_FLAG_OUT_SIGNS) != 0u) {
+        const uint64_t out_bytes = (((uint64_t)hdr->n_rows + 31ULL) >> 5) * 4ULL;
+        if (hdr->outsign_off < 128u || (hdr->outsign_off & 127u) != 0u ||
+            (uint64_t)hdr->outsign_off > cap || out_bytes > cap - (uint64_t)hdr->outsign_off) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    return Q4_OK;
+}
+
+int q4_host_fitq2_validate_blob(const uint8_t *blob, size_t blob_bytes,
+                                uint16_t expected_qtype,
+                                uint32_t expected_rows,
+                                uint32_t expected_cols) {
+    if (!blob || blob_bytes < sizeof(q4_fitq2_mat_hdr_t)) return Q4_ERR_BAD_MAGIC;
+    q4_fitq2_mat_hdr_t hdr;
+    memcpy(&hdr, blob, sizeof(hdr));
+    int rc = q4_host_fitq2_validate_hdr(&hdr, blob_bytes, expected_qtype,
+                                        expected_rows, expected_cols);
+    if (rc != Q4_OK) return rc;
+    /* Copy FP32 s_row in chunks via memcpy so unaligned blobs never trigger UBSan. */
+    float sr_chunk[256];
+    uint32_t r_done = 0u;
+    while (r_done < hdr.n_rows) {
+        uint32_t take = hdr.n_rows - r_done;
+        if (take > 256u) take = 256u;
+        memcpy(sr_chunk, blob + hdr.srow_off + (size_t)r_done * 4u, (size_t)take * 4u);
+        if (!q4_host_fitq2_srow_all_normal_finite(sr_chunk, take)) return Q4_ERR_INVALID_ARG;
+        r_done += take;
+    }
+    return Q4_OK;
+}
+
 int q4_loop_validate_header(const q4_loop_header_t *hdr, uint64_t file_bytes) {
     if (!hdr) return Q4_ERR_INVALID_ARG;
     if (hdr->magic != Q4_MAGIC_LOOP || hdr->version != Q4_LOOP_VERSION) return Q4_ERR_BAD_MAGIC;
@@ -2837,6 +2964,34 @@ int q4_dense_overlay_apply_slabs(const char *q4sc_path,
                 r_done += take;
             }
             if (!sr_ok) { vrc = -32; break; }
+        }
+        /* Harmony V7 Phase-D: Fail-closed FTQ2 header + normal-finite FP32 s_row validation! */
+        if (td->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 || q4_qtype_is_fitq2_any(td->qtype)) {
+            if (td->layout_mode != Q4_LAYOUT_HVX_FITQ2_32 || !q4_qtype_is_fitq2_any(td->qtype) ||
+                td->n_dims != 2u || (td->file_offset & 127ULL) != 0ULL) {
+                vrc = -33; break;
+            }
+            q4_fitq2_mat_hdr_t fh2;
+            if (sc_pread_all(dfd, (uint64_t)e->offset, (uint8_t *)&fh2, sizeof(fh2)) != 0 ||
+                q4_host_fitq2_validate_hdr(&fh2, (size_t)e->nbytes, td->qtype,
+                                           td->dims[1], td->dims[0]) != Q4_OK) {
+                vrc = -33; break;
+            }
+            float sr2_chunk[512];
+            uint32_t r_done = 0u;
+            bool sr2_ok = true;
+            while (r_done < fh2.n_rows) {
+                uint32_t take = fh2.n_rows - r_done;
+                if (take > 512u) take = 512u;
+                uint64_t soff = (uint64_t)e->offset + (uint64_t)fh2.srow_off + (uint64_t)r_done * 4ULL;
+                if (sc_pread_all(dfd, soff, (uint8_t *)sr2_chunk, (size_t)take * 4u) != 0 ||
+                    !q4_host_fitq2_srow_all_normal_finite(sr2_chunk, take)) {
+                    sr2_ok = false;
+                    break;
+                }
+                r_done += take;
+            }
+            if (!sr2_ok) { vrc = -34; break; }
         }
         if (apply_live) {
             int32_t found_si = -1;
@@ -7384,9 +7539,10 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
             fclose(f); return -1;
         }
     }
-    /* Wave-6 & Wave-12: validate all HVX_P12_BF16 (P12B) and native HVX_FITQ32 (FTQ1) dense tensors */
+    /* Wave-6, Wave-12 & V7 Phase-D: validate P12B, FTQ1, and FTQ2 dense tensors */
     uint32_t p12_cnt = 0u;
     uint32_t fitq_dense_cnt = 0u;
+    uint32_t fitq2_dense_cnt = 0u;
     for (uint64_t i = 0; i < eng->rm_hdr.tensor_count; i++) {
         const q4_tensor_desc_t *td = &eng->rm_tensors[i];
         if (td->file_offset > (uint64_t)INT64_MAX ||
@@ -7394,6 +7550,50 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
             free(eng->rm_experts); eng->rm_experts = NULL;
             free(eng->rm_tensors); eng->rm_tensors = NULL;
             fclose(f); return -1;
+        }
+        if (td->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 || q4_qtype_is_fitq2_any(td->qtype)) {
+            if (td->layout_mode != Q4_LAYOUT_HVX_FITQ2_32 || !q4_qtype_is_fitq2_any(td->qtype) ||
+                td->n_dims != 2u || td->byte_size < sizeof(q4_fitq2_mat_hdr_t) ||
+                (td->file_offset & 127ULL) != 0ULL) {
+                free(eng->rm_experts); eng->rm_experts = NULL;
+                free(eng->rm_tensors); eng->rm_tensors = NULL;
+                fclose(f); return -1;
+            }
+            q4_fitq2_mat_hdr_t fh2;
+            if (fseeko(f, (off_t)td->file_offset, SEEK_SET) != 0 ||
+                fread(&fh2, sizeof(fh2), 1, f) != 1 ||
+                q4_host_fitq2_validate_hdr(&fh2, (size_t)td->byte_size, td->qtype,
+                                           td->dims[1], td->dims[0]) != Q4_OK ||
+                (uint64_t)fh2.srow_off > (uint64_t)INT64_MAX - td->file_offset) {
+                free(eng->rm_experts); eng->rm_experts = NULL;
+                free(eng->rm_tensors); eng->rm_tensors = NULL;
+                fclose(f); return -1;
+            }
+            if (fseeko(f, (off_t)(td->file_offset + (uint64_t)fh2.srow_off), SEEK_SET) != 0) {
+                free(eng->rm_experts); eng->rm_experts = NULL;
+                free(eng->rm_tensors); eng->rm_tensors = NULL;
+                fclose(f); return -1;
+            }
+            float sr2_chunk[512];
+            uint32_t r_done = 0u;
+            bool sr2_ok = true;
+            while (r_done < fh2.n_rows) {
+                uint32_t take = fh2.n_rows - r_done;
+                if (take > 512u) take = 512u;
+                if (fread(sr2_chunk, sizeof(float), take, f) != take ||
+                    !q4_host_fitq2_srow_all_normal_finite(sr2_chunk, take)) {
+                    sr2_ok = false;
+                    break;
+                }
+                r_done += take;
+            }
+            if (!sr2_ok) {
+                free(eng->rm_experts); eng->rm_experts = NULL;
+                free(eng->rm_tensors); eng->rm_tensors = NULL;
+                fclose(f); return -1;
+            }
+            fitq2_dense_cnt++;
+            continue;
         }
         if (td->layout_mode == Q4_LAYOUT_HVX_FITQ32 ||
             (td->qtype >= Q4_QT_HVX_FITQ_T2 && td->qtype <= Q4_QT_HVX_FITQ_T4)) {
@@ -7494,13 +7694,48 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
         }
         p12_cnt++;
     }
+    /* Harmony V7 Phase-D: validate FTQ2 routed expert descriptors (mixed-code per-expert qtypes!) */
+    bool has_fitq2_exp = false;
+    for (uint64_t i = 0; i < eng->rm_hdr.expert_count; i++) {
+        const q4_expert_desc_t *ed = &eng->rm_experts[i];
+        const bool any_fq2_qt = (q4_qtype_is_fitq2_any(ed->gate_qtype) ||
+                                 q4_qtype_is_fitq2_any(ed->up_qtype) ||
+                                 q4_qtype_is_fitq2_any(ed->down_qtype));
+        if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 || any_fq2_qt) {
+            if (ed->layout_mode != Q4_LAYOUT_HVX_FITQ2_32 ||
+                !q4_qtype_is_fitq2_any(ed->gate_qtype) ||
+                !q4_qtype_is_fitq2_any(ed->up_qtype) ||
+                !q4_qtype_is_fitq2_any(ed->down_qtype) ||
+                ed->file_offset > (uint64_t)INT64_MAX ||
+                (uint64_t)ed->total_bytes > (uint64_t)INT64_MAX - ed->file_offset ||
+                (ed->file_offset & 4095ULL) != 0ULL ||
+                (ed->total_bytes & 4095u) != 0u ||
+                ed->total_bytes < 384u ||
+                ed->payload_bytes > ed->total_bytes ||
+                (ed->gate_off & 127u) != 0u || (ed->up_off & 127u) != 0u || (ed->down_off & 127u) != 0u ||
+                ed->gate_bytes < sizeof(q4_fitq2_mat_hdr_t) ||
+                ed->up_bytes < sizeof(q4_fitq2_mat_hdr_t) ||
+                ed->down_bytes < sizeof(q4_fitq2_mat_hdr_t) ||
+                (uint64_t)ed->gate_off + (uint64_t)ed->gate_bytes > (uint64_t)ed->total_bytes ||
+                (uint64_t)ed->up_off + (uint64_t)ed->up_bytes > (uint64_t)ed->total_bytes ||
+                (uint64_t)ed->down_off + (uint64_t)ed->down_bytes > (uint64_t)ed->total_bytes) {
+                free(eng->rm_experts); eng->rm_experts = NULL;
+                free(eng->rm_tensors); eng->rm_tensors = NULL;
+                fclose(f); return -1;
+            }
+            has_fitq2_exp = true;
+        }
+    }
     (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
     fclose(f);
     eng->has_rm = true;
-    eng->hw.has_p12_dense           = (p12_cnt > 0u);
-    eng->hw.p12_tensor_count        = p12_cnt;
-    eng->hw.has_fitq_dense          = (fitq_dense_cnt > 0u);
-    eng->hw.fitq_dense_tensor_count = fitq_dense_cnt;
+    eng->hw.has_p12_dense            = (p12_cnt > 0u);
+    eng->hw.p12_tensor_count         = p12_cnt;
+    eng->hw.has_fitq_dense           = (fitq_dense_cnt > 0u);
+    eng->hw.fitq_dense_tensor_count  = fitq_dense_cnt;
+    eng->hw.has_fitq2_dense          = (fitq2_dense_cnt > 0u);
+    eng->hw.fitq2_dense_tensor_count = fitq2_dense_cnt;
+    eng->hw.has_fitq2_experts        = has_fitq2_exp;
     return 0;
 }
 
@@ -11329,15 +11564,22 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (!local.kv_format_explicit && eng->has_rm) {
         local.kv_format = eng->hw.has_kv_v_center ? Q4_KV_FMT_K8V4_G64 : Q4_KV_FMT_INT8_SYM;
     }
-    /* #245/#294: auto-select --tier2-mode dma40 on TRELLIS32 FNT-i8 / FITQ32 packs unless explicit */
+    /* #245/#294/V7: auto-select --tier2-mode dma40 on TRELLIS32 / FITQ32 / FITQ2_32 packs unless explicit */
     if (!local.tier2_mode_explicit && eng->has_rm) {
+        bool has_fitq2 = (eng->rm_hdr.default_layout_mode == Q4_LAYOUT_HVX_FITQ2_32 ||
+                          eng->hw.has_fitq2_dense || eng->hw.has_fitq2_experts);
         bool has_fitq32 = (eng->rm_hdr.default_layout_mode == Q4_LAYOUT_HVX_FITQ32 ||
                            eng->hw.has_fitq_dense);
         bool has_trellis32 = (eng->rm_hdr.default_layout_mode == Q4_LAYOUT_HVX_TRELLIS32 ||
-                              has_fitq32);
-        if ((!has_trellis32 || !has_fitq32) && eng->rm_experts) {
+                              has_fitq32 || has_fitq2);
+        if ((!has_trellis32 || (!has_fitq32 && !has_fitq2)) && eng->rm_experts) {
             for (uint64_t i = 0; i < eng->rm_hdr.expert_count; i++) {
                 uint8_t lm = eng->rm_experts[i].layout_mode;
+                if (lm == Q4_LAYOUT_HVX_FITQ2_32) {
+                    has_trellis32 = true;
+                    has_fitq2 = true;
+                    break;
+                }
                 if (lm == Q4_LAYOUT_HVX_FITQ32) {
                     has_trellis32 = true;
                     has_fitq32 = true;
@@ -11351,7 +11593,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         q4_tier2_mode_t sel = q4_select_default_tier2_mode(false, local.tier2_mode, has_trellis32);
         if (sel != local.tier2_mode && local.verbose) {
             fprintf(stderr, "[q4-npu] %s pack detected: auto-selecting --tier2-mode %s\n",
-                    has_fitq32 ? "FITQ32 v4" : "TRELLIS32 FNT-i8",
+                    has_fitq2 ? "FITQ2 v7" : (has_fitq32 ? "FITQ32 v4" : "TRELLIS32 FNT-i8"),
                     q4_tier2_mode_to_str(sel));
         }
         local.tier2_mode = sel;
@@ -12008,7 +12250,7 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             (double)hw->dma_buf_t1_bytes / 1048576.0,
             (double)hw->dma_buf_t2_bytes / 1048576.0,
             hw->has_engram ? "0-RAM O_DIRECT" : "none");
-    fprintf(f, "  features      : mtp=%s dflash2=%s dfly2=%s(v%u,M=%u) w2_lm_head=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dma40_wb=%s dmabuf_sync=%s p12_dense=%u fitq_dense=%u gdn_hmx_pp=%s loop=%s\n",
+    fprintf(f, "  features      : mtp=%s dflash2=%s dfly2=%s(v%u,M=%u) w2_lm_head=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dma40_wb=%s dmabuf_sync=%s p12_dense=%u fitq_dense=%u fitq2_dense=%u gdn_hmx_pp=%s loop=%s\n",
             hw->has_mtp ? "yes" : "no",
             hw->has_dflash2 ? "yes" : "no",
             hw->has_dfly2 ? "yes" : "no",
@@ -12024,6 +12266,7 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             eng->cfg.no_dmabuf_sync ? "off" : "on",
             hw->p12_tensor_count,
             hw->fitq_dense_tensor_count,
+            hw->fitq2_dense_tensor_count,
             eng->cfg.gdn_hmx_pp ? "on" : "off",
             hw->has_loop ? q4_loop_mode_to_str(eng->active_loop_mode) : "none");
     if (eng->cfg.engram_cache_mb || eng->cfg.prefetch_experts || eng->cfg.idle_power_ms || eng->prefix_cache || eng->has_dense_overlay || eng->cfg.vk_qsa_tile) {
@@ -12052,30 +12295,31 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
     if (eng->has_rm) {
         print_scale_audit(f, "rm_scale_audit", &hw->rm_scale_audit);
         if (eng->rm_experts && eng->rm_hdr.expert_count > 0) {
-            uint32_t g_cnt[80] = {0}, d_cnt[80] = {0};
-            uint32_t min_b = UINT32_MAX, max_b = 0, tile32 = 0, trellis32 = 0, fitq32 = 0, fwht = 0;
+            uint32_t g_cnt[100] = {0}, d_cnt[100] = {0};
+            uint32_t min_b = UINT32_MAX, max_b = 0, tile32 = 0, trellis32 = 0, fitq32 = 0, fitq2_32 = 0, fwht = 0;
             uint64_t sum_b = 0;
             for (uint64_t i = 0; i < eng->rm_hdr.expert_count; i++) {
                 const q4_expert_desc_t *ed = &eng->rm_experts[i];
-                if (ed->gate_qtype < 80) g_cnt[ed->gate_qtype]++;
-                if (ed->down_qtype < 80) d_cnt[ed->down_qtype]++;
+                if (ed->gate_qtype < 100) g_cnt[ed->gate_qtype]++;
+                if (ed->down_qtype < 100) d_cnt[ed->down_qtype]++;
                 if (ed->total_bytes < min_b) min_b = ed->total_bytes;
                 if (ed->total_bytes > max_b) max_b = ed->total_bytes;
                 sum_b += ed->total_bytes;
                 if (ed->layout_mode == Q4_LAYOUT_HVX_TILE32)    tile32++;
                 if (ed->layout_mode == Q4_LAYOUT_HVX_TRELLIS32) trellis32++;
                 if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ32)    fitq32++;
+                if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32)  fitq2_32++;
                 if (ed->fwht_block_size > 0) fwht++;
             }
-            fprintf(f, "  experts (%llu): min=%u KiB avg=%.1f KiB max=%u KiB tile32=%u trellis32=%u fitq32=%u fwht=%u\n",
+            fprintf(f, "  experts (%llu): min=%u KiB avg=%.1f KiB max=%u KiB tile32=%u trellis32=%u fitq32=%u fitq2_32=%u fwht=%u\n",
                     (unsigned long long)eng->rm_hdr.expert_count,
                     min_b / 1024u,
                     ((double)sum_b / (double)eng->rm_hdr.expert_count) / 1024.0,
-                    max_b / 1024u, tile32, trellis32, fitq32, fwht);
+                    max_b / 1024u, tile32, trellis32, fitq32, fitq2_32, fwht);
             fprintf(f, "  gate_qtypes   :");
-            for (uint16_t q = 0; q < 80; q++) if (g_cnt[q]) fprintf(f, " %s=%u", q4_qtype_name(q), g_cnt[q]);
+            for (uint16_t q = 0; q < 100; q++) if (g_cnt[q]) fprintf(f, " %s=%u", q4_qtype_name(q), g_cnt[q]);
             fprintf(f, "\n  down_qtypes   :");
-            for (uint16_t q = 0; q < 80; q++) if (d_cnt[q]) fprintf(f, " %s=%u", q4_qtype_name(q), d_cnt[q]);
+            for (uint16_t q = 0; q < 100; q++) if (d_cnt[q]) fprintf(f, " %s=%u", q4_qtype_name(q), d_cnt[q]);
             fputc('\n', f);
         }
     }

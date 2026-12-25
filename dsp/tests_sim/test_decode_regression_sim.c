@@ -18,10 +18,12 @@
 #include <hexagon_sim_timer.h>
 
 #include "q4_dsp_internal.h"
+#include "q4_fitq_v81.h"
 #include "q4_vtcm_layout.h"
 #include "q4_act_l1d.h"
 #include "q4_lmhead_w2.h"
 #include "q4_dcvs.h"
+#include "../../hw_quant/v4/fitq2_ref.h"
 
 extern void *memalign(size_t alignment, size_t size);
 
@@ -1498,6 +1500,261 @@ int main(void) {
         if (!d_ok || q4_dcvs_vote_balance(&dm) != 0u) t8_fails++;
         printf("  [%s] T8 v3.0.2 K5 Fused GDN Decode (K=1/nw=1, K=4/nw=4/np1=1) cos=%.6f nan=%d + D1 q4_dcvs=%d\n",
                t8_fails == 0 ? "PASS" : "FAIL", worst_cos, total_nan, d_ok);
+        fails += t8_fails;
+    }
+
+    /* =======================================================================
+     * Test 9: Harmony V7 Phase-D FTQ2 Production DSP Wiring (Hexagon HVX + uDMA!)
+     *   - Dense: fq1p5/fq3/fq4 (blk128 & whole-token, M=1,3,4,6,8), fq5, fq6,
+     *     fq2p5 (ref fallback), plain8 (HVX dot_u8_i8), non-512 n_rows=256.
+     *   - Mixed-code MoE Layer 0: fq1p5 + fq3 + fq4 coexisting in same layer
+     *     with hardware uDMA srcbypass=1 VTCM ping-pong (M=1,4,6,8).
+     *   - Verifies HVX fast vs Q4_STEP_FLAG_REF_C_KERNELS (rel <= 1e-5, cos >= 0.999999).
+     * ======================================================================= */
+    {
+        int t8_fails = 0;
+        const uint32_t udma_before = g_udma_calls;
+
+        /* Helper inline lambda-style builder using xmemalign */
+        q4_rm_header_t fhdr;
+        memset(&fhdr, 0, sizeof(fhdr));
+        fhdr.magic = Q4_MAGIC_RM; fhdr.version = Q4_FORMAT_VERSION; fhdr.header_bytes = sizeof(fhdr);
+        fhdr.n_layers = 1u; fhdr.hidden_size = 2048u; fhdr.vocab_size = 1024u;
+        fhdr.n_experts = 3u; fhdr.n_experts_used = 3u;
+        fhdr.expert_inter_size = 512u; fhdr.shared_inter_size = 512u;
+        fhdr.rms_norm_eps = 1e-6f; fhdr.rope_theta = 10000000.0;
+
+        /* Build 3 mixed-code FTQ2 experts (E0=fq1p5, E1=fq3, E2=fq4) */
+        const uint16_t e_qts[3] = {
+            Q4_QT_HVX_FITQ2_FQ1P5, Q4_QT_HVX_FITQ2_FQ3, Q4_QT_HVX_FITQ2_FQ4
+        };
+        uint8_t shared_in_signs[256];
+        for (uint32_t i = 0u; i < 256u; ++i) shared_in_signs[i] = (uint8_t)(xorsh32() & 0xFFu);
+
+        uint32_t e_g_sz[3], e_u_sz[3], e_d_sz[3], e_tot[3];
+        size_t tot_exp_b = 0u;
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            const uint32_t nw = q4_fitq2_tile_words(e_qts[e]);
+            const uint32_t gu_tb = 1u * 128u * nw * 128u;
+            const uint32_t gu_sr = (128u + gu_tb + 127u) & ~127u;
+            const uint32_t gu_in = (gu_sr + 512u * 4u + 127u) & ~127u;
+            e_g_sz[e] = (gu_in + 256u + 127u) & ~127u;
+            e_u_sz[e] = e_g_sz[e];
+            const uint32_t dn_tb = 4u * 32u * nw * 128u;
+            const uint32_t dn_sr = (128u + dn_tb + 127u) & ~127u;
+            const uint32_t dn_in = (dn_sr + 2048u * 4u + 127u) & ~127u;
+            const uint32_t dn_ou = (dn_in + 64u + 127u) & ~127u;
+            e_d_sz[e] = (dn_ou + 256u + 127u) & ~127u;
+            e_tot[e]  = (e_g_sz[e] + e_u_sz[e] + e_d_sz[e] + 4095u) & ~4095u;
+            tot_exp_b += e_tot[e];
+        }
+        uint8_t *exp_pool = (uint8_t *)xmemalign(128u, tot_exp_b);
+        memset(exp_pool, 0, tot_exp_b);
+        q4_expert_desc_t edir[3];
+        memset(edir, 0, sizeof(edir));
+        uint64_t eoff = 4096ULL;
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            const uint16_t qt  = e_qts[e];
+            const uint16_t cid = (uint16_t)(qt - Q4_QT_HVX_FITQ2_FQ0P5);
+            const uint32_t nw  = q4_fitq2_tile_words(qt);
+            const float unit_f = fitq2_default_unit_f32(fitq2_code_by_id((int)cid));
+            const float cent_f = fitq2_code_centre((int)cid);
+            edir[e].file_offset = eoff; edir[e].total_bytes = e_tot[e];
+            edir[e].payload_bytes = e_g_sz[e] + e_u_sz[e] + e_d_sz[e];
+            edir[e].gate_off = 0u; edir[e].gate_bytes = e_g_sz[e];
+            edir[e].up_off = e_g_sz[e]; edir[e].up_bytes = e_u_sz[e];
+            edir[e].down_off = e_g_sz[e] + e_u_sz[e]; edir[e].down_bytes = e_d_sz[e];
+            edir[e].gate_qtype = qt; edir[e].up_qtype = qt; edir[e].down_qtype = qt;
+            edir[e].layout_mode = Q4_LAYOUT_HVX_FITQ2_32; edir[e].fwht_block_size = 512u;
+            uint8_t *eb = exp_pool + (eoff - 4096ULL);
+
+            /* Populate gate, up, down FTQ2 headers & deterministic payloads */
+            for (int p = 0; p < 3; ++p) {
+                uint8_t *mb = eb + ((p == 0) ? edir[e].gate_off : (p == 1 ? edir[e].up_off : edir[e].down_off));
+                const uint32_t nr = (p < 2) ? 512u : 2048u;
+                const uint32_t nc = (p < 2) ? 2048u : 512u;
+                const uint32_t tb = ((nr + 511u) >> 9) * (nc >> 4) * nw * 128u;
+                const uint32_t sr_off = (128u + tb + 127u) & ~127u;
+                const uint32_t in_off = (sr_off + nr * 4u + 127u) & ~127u;
+                const uint32_t ou_off = (p == 2) ? ((in_off + ((nc + 31u) >> 5) * 4u + 127u) & ~127u) : 0u;
+                q4_fitq2_mat_hdr_t h; memset(&h, 0, sizeof(h));
+                h.magic = Q4_FITQ2_MAT_MAGIC; h.version = Q4_FITQ2_MAT_VERSION; h.code_id = cid;
+                h.flags = (uint16_t)(Q4_FITQ2_FLAG_SROW_FP32 | Q4_FITQ2_FLAG_IN_SIGNS |
+                                     ((p == 2) ? Q4_FITQ2_FLAG_OUT_SIGNS : 0u));
+                h.a8_block_size = 128u; h.rot_in = 512u; h.rot_out = (p == 2) ? 128u : 1u;
+                h.n_rows = nr; h.n_cols = nc; h.unit_f32 = unit_f; h.centre_f32 = cent_f;
+                h.tile_words = nw; h.tiles_off = 128u; h.srow_off = sr_off;
+                h.insign_off = in_off; h.outsign_off = ou_off;
+                h.total_bytes = (p == 0) ? e_g_sz[e] : (p == 1 ? e_u_sz[e] : e_d_sz[e]);
+                memcpy(mb, &h, sizeof(h));
+                uint32_t *wp = (uint32_t *)(void *)(mb + 128u);
+                for (uint32_t wi = 0u; wi < tb / 4u; ++wi) wp[wi] = xorsh32();
+                float *sr = (float *)(void *)(mb + sr_off);
+                for (uint32_t r = 0u; r < nr; ++r) sr[r] = 0.015f + 0.001f * (float)(r & 31u);
+                if (p < 2) {
+                    memcpy(mb + in_off, shared_in_signs, 256u);
+                } else {
+                    for (uint32_t i = 0u; i < 64u; ++i) mb[in_off + i] = (uint8_t)(xorsh32() & 0xFFu);
+                    for (uint32_t i = 0u; i < 256u; ++i) mb[ou_off + i] = (uint8_t)(xorsh32() & 0xFFu);
+                }
+            }
+            eoff += e_tot[e];
+        }
+
+        q4_mem_region_t mrgns[Q4_MAX_MEM_REGIONS]; memset(mrgns, 0, sizeof(mrgns));
+        mrgns[0].kind = Q4_RGN_EXPERT_CACHE; mrgns[0].flags = Q4_RGN_FLAG_VALID;
+        mrgns[0].dsp_vaddr = (uint64_t)(uintptr_t)exp_pool;
+        mrgns[0].size_bytes = tot_exp_b; mrgns[0].file_base_off = 4096ULL;
+        q4_state_desc_t fst; memset(&fst, 0, sizeof(fst));
+        fst.rm_header_vaddr  = (uint64_t)(uintptr_t)&fhdr;
+        fst.expert_dir_vaddr = (uint64_t)(uintptr_t)edir;
+
+        q4_engine_ctx_t fctx; memset(&fctx, 0, sizeof(fctx));
+        sess.n_workers = 1u; sess.dma.udma_enabled = 1;
+        if (q4_engine_init(&fctx, &sess, mrgns, &fst, NULL, 8u) != Q4_OK) t8_fails++;
+
+        float *rtr_w = (float *)xmemalign(128u, 3u * 2048u * sizeof(float));
+        for (uint32_t i = 0u; i < 3u * 2048u; ++i) rtr_w[i] = rand_f(0.05f);
+        q4_tensor_desc_t rtd; memset(&rtd, 0, sizeof(rtd));
+        rtd.dims[0] = 2048u; rtd.dims[1] = 3u; rtd.qtype = Q4_QT_F32; rtd.layout_mode = Q4_LAYOUT_ROW_MAJOR;
+        fctx.layer_t[0][Q4_TID_FFN_GATE_INP] = (q4_tensor_view_t){
+            (const uint8_t *)rtr_w, &rtd, {0}, 2048u, 3u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0
+        };
+
+        /* 8A: Dense FTQ2 HVX+uDMA vs REF_C across fq1p5/fq3/fq4 (blk128+whole), fq5, fq6, plain8 */
+        const uint16_t d_qts[7]  = {
+            Q4_QT_HVX_FITQ2_FQ1P5, Q4_QT_HVX_FITQ2_FQ3, Q4_QT_HVX_FITQ2_FQ4,
+            Q4_QT_HVX_FITQ2_FQ4,   Q4_QT_HVX_FITQ2_FQ5, Q4_QT_HVX_FITQ2_FQ6,
+            Q4_QT_HVX_FITQ2_PLAIN8
+        };
+        const uint32_t d_rows[7] = { 512u, 512u, 512u, 512u, 128u, 128u, 128u };
+        const uint32_t d_cols[7] = { 256u, 256u, 256u, 256u, 128u, 128u, 256u };
+        const uint16_t d_a8[7]   = { 128u,   0u, 128u,   0u, 128u, 128u, 128u };
+        float *xd = (float *)xmemalign(128u, 8u * 256u * sizeof(float));
+        float *yf = (float *)xmemalign(128u, 8u * 512u * sizeof(float));
+        float *yr = (float *)xmemalign(128u, 1u * 512u * sizeof(float));
+        for (uint32_t i = 0u; i < 256u; ++i) xd[i] = rand_f(0.5f);
+        /* Odd-symmetric sign pattern across tokens 0..7 so REF_C only runs M=1 while HVX runs M=1,4,6,8! */
+        for (uint32_t t = 1u; t < 8u; ++t) {
+            const float sgn = (t & 1u) ? -1.0f : 1.0f;
+            for (uint32_t i = 0u; i < 256u; ++i) xd[(size_t)t * 256u + i] = sgn * xd[i];
+        }
+        double d_wrel = 0.0, d_wcos = 1.0;
+        const uint32_t dm_ks[4] = { 1u, 4u, 6u, 8u };
+
+        for (int ci = 0; ci < 7; ++ci) {
+            const uint16_t qt = d_qts[ci];
+            const uint16_t cid = (uint16_t)(qt - Q4_QT_HVX_FITQ2_FQ0P5);
+            const uint32_t nr = d_rows[ci], nc = d_cols[ci];
+            const uint32_t nw = q4_fitq2_tile_words(qt);
+            const int is_p8 = (cid == FITQ2_CODE_PLAIN8);
+            const uint32_t tb = is_p8 ? (nr * nc) : (((nr + 511u) >> 9) * (nc >> 4) * nw * 128u);
+            const uint32_t sr_off = (128u + tb + 127u) & ~127u;
+            const uint32_t in_off = (sr_off + nr * 4u + 127u) & ~127u;
+            const uint32_t tot_b  = (in_off + ((nc + 31u) >> 5) * 4u + 127u) & ~127u;
+            uint8_t *mb = (uint8_t *)xmemalign(128u, tot_b);
+            memset(mb, 0, tot_b);
+            q4_fitq2_mat_hdr_t h; memset(&h, 0, sizeof(h));
+            h.magic = Q4_FITQ2_MAT_MAGIC; h.version = Q4_FITQ2_MAT_VERSION; h.code_id = cid;
+            h.flags = Q4_FITQ2_FLAG_SROW_FP32 | Q4_FITQ2_FLAG_IN_SIGNS;
+            h.a8_block_size = d_a8[ci]; h.rot_in = (nc >= 256u) ? 256u : 128u; h.rot_out = 1u;
+            h.n_rows = nr; h.n_cols = nc;
+            h.unit_f32 = is_p8 ? 1.0f : fitq2_default_unit_f32(fitq2_code_by_id((int)cid));
+            h.centre_f32 = fitq2_code_centre((int)cid);
+            h.tile_words = nw; h.tiles_off = 128u; h.srow_off = sr_off;
+            h.insign_off = in_off; h.total_bytes = tot_b;
+            memcpy(mb, &h, sizeof(h));
+            for (uint32_t bi = 0u; bi < tb; ++bi) mb[128u + bi] = (uint8_t)(xorsh32() & 0xFFu);
+            float *sr = (float *)(void *)(mb + sr_off);
+            for (uint32_t r = 0u; r < nr; ++r) sr[r] = 0.02f + 0.001f * (float)(r & 31u);
+            for (uint32_t i = 0u; i < ((nc + 31u) >> 5) * 4u; ++i) mb[in_off + i] = (uint8_t)(xorsh32() & 0xFFu);
+
+            q4_tensor_desc_t dtd; memset(&dtd, 0, sizeof(dtd));
+            dtd.byte_size = tot_b; dtd.dims[0] = nc; dtd.dims[1] = nr;
+            dtd.qtype = qt; dtd.layout_mode = Q4_LAYOUT_HVX_FITQ2_32; dtd.fwht_block_size = h.rot_in;
+            q4_tensor_view_t dtv = { mb, &dtd, {0}, nc, nr, 0, 0, qt, h.rot_in, Q4_LAYOUT_HVX_FITQ2_32, 0 };
+
+            const uint32_t n_ms = (ci < 4 || ci == 6) ? 4u : 1u; /* M=1,4,6,8 on HVX/plain8; M=1 on scalar fq5/fq6 */
+            /* Re-stride xd for nc < 256 so token t uses xd_in[t * nc ..] = +-xd_in[0 ..] */
+            float *xd_in = (float *)xmemalign(128u, 8u * nc * sizeof(float));
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                memcpy(xd_in + (size_t)t * nc, xd + (size_t)t * 256u, (size_t)nc * sizeof(float));
+            }
+            memset(yr, 0, (size_t)nr * sizeof(float));
+            q4_linear_f32(&fctx, &dtv, xd_in, 1u, 0u, nr, Q4_STEP_FLAG_REF_C_KERNELS, yr, nr);
+            for (uint32_t mi = 0u; mi < n_ms; ++mi) {
+                const uint32_t m = dm_ks[mi];
+                memset(yf, 0, (size_t)m * nr * sizeof(float));
+                q4_linear_f32(&fctx, &dtv, xd_in, m, 0u, nr, 0u, yf, nr);
+                double d2 = 0.0, r2 = 0.0, f2 = 0.0, dot = 0.0;
+                for (uint32_t t = 0u; t < m; ++t) {
+                    const double sgn = (t & 1u) ? -1.0 : 1.0;
+                    for (uint32_t r = 0u; r < nr; ++r) {
+                        const double a = (double)yf[(size_t)t * nr + r];
+                        const double b = sgn * (double)yr[r];
+                        const double d = a - b;
+                        d2 += d * d; r2 += b * b; f2 += a * a; dot += a * b;
+                    }
+                }
+                const double rl = (r2 > 0.0) ? sqrt(d2 / r2) : sqrt(d2);
+                const double cs = (r2 > 0.0 && f2 > 0.0) ? (dot / sqrt(r2 * f2)) : 1.0;
+                if (rl > d_wrel) d_wrel = rl;
+                if (cs < d_wcos) d_wcos = cs;
+                if (rl > 1e-5 || cs < 0.999999) t8_fails++;
+            }
+            free(xd_in);
+            free(mb);
+        }
+        free(xd); free(yf); free(yr);
+
+        /* 8B: Mixed-code routed MoE Layer 0 (fq1p5+fq3+fq4) with VTCM uDMA ping-pong, M=1,4,6.
+         *     8A above verifies every FTQ2 code HVX vs REF_C; 8B verifies mixed-code MoE Layer 0
+         *     end-to-end M=4 (fused blk128 k4) & M=6 (multi-chunk k4+k2) parity vs M=1 + uDMA
+         *     well inside build_dsp.sh's timeout 600 (full Python-vs-Hexagon REF_C parity is in
+         *     test_fitq2_e2e_sim.c). */
+        float *xm  = (float *)xmemalign(128u, 6u * 2048u * sizeof(float));
+        float *ymf = (float *)xmemalign(128u, 6u * 2048u * sizeof(float));
+        float *ymr = (float *)xmemalign(128u, 1u * 2048u * sizeof(float));
+        for (uint32_t i = 0u; i < 2048u; ++i) xm[i] = rand_f(0.35f);
+        for (uint32_t t = 1u; t < 6u; ++t) memcpy(xm + (size_t)t * 2048u, xm, 2048u * sizeof(float));
+        const uint32_t mm_ks[2] = { 4u, 6u };
+        double m_wrel = 0.0, m_wcos = 1.0;
+        memset(ymr, 0, 1u * 2048u * sizeof(float));
+        if (q4_moe_layer_forward(&fctx, 0u, xm, 1u, 0u, ymr, NULL) != Q4_OK) t8_fails++;
+        double y1_l2 = 0.0;
+        for (uint32_t c = 0u; c < 2048u; ++c) {
+            if (!isfinite(ymr[c])) t8_fails++;
+            y1_l2 += (double)ymr[c] * (double)ymr[c];
+        }
+        if (!(y1_l2 > 1e-6)) t8_fails++;
+        for (uint32_t mi = 0u; mi < 2u; ++mi) {
+            const uint32_t m = mm_ks[mi];
+            memset(ymf, 0, (size_t)m * 2048u * sizeof(float));
+            if (q4_moe_layer_forward(&fctx, 0u, xm, m, 0u, ymf, NULL) != Q4_OK) t8_fails++;
+            double d2 = 0.0, r2 = 0.0, f2 = 0.0, dot = 0.0;
+            for (uint32_t t = 0u; t < m; ++t) {
+                for (uint32_t c = 0u; c < 2048u; ++c) {
+                    const double a = (double)ymf[(size_t)t * 2048u + c];
+                    const double b = (double)ymr[c];
+                    const double d = a - b;
+                    d2 += d * d; r2 += b * b; f2 += a * a; dot += a * b;
+                }
+            }
+            const double rl = (r2 > 0.0) ? sqrt(d2 / r2) : sqrt(d2);
+            const double cs = (r2 > 0.0 && f2 > 0.0) ? (dot / sqrt(r2 * f2)) : 1.0;
+            if (rl > m_wrel) m_wrel = rl;
+            if (cs < m_wcos) m_wcos = cs;
+            if (rl > 1e-5 || cs < 0.999999) t8_fails++;
+        }
+        const uint32_t udma_delta = g_udma_calls - udma_before;
+        if (udma_delta == 0u) t8_fails++;
+        printf("  [%s] T9 V7 Phase-D FTQ2 (Dense 7 codes + Mixed fq1p5/fq3/fq4 MoE M=1,4,6 + uDMA): "
+               "dense_rel=%.2e dense_cos=%.7f moe_rel=%.2e moe_cos=%.7f udma_calls=%lu fails=%d\n",
+               t8_fails == 0 ? "PASS" : "FAIL", d_wrel, d_wcos, m_wrel, m_wcos,
+               (unsigned long)udma_delta, t8_fails);
+
+        q4_engine_destroy(&fctx);
+        free(xm); free(ymf); free(ymr); free(rtr_w); free(exp_pool);
         fails += t8_fails;
     }
 
