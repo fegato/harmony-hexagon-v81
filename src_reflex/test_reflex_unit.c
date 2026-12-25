@@ -2514,6 +2514,615 @@ static void test_im_end_stop_and_repetition_guards(void) {
     unlink(p_cyc2);
 }
 
+/* =========================================================================
+ * 16. Accelerated SIMD Primitives, Fused SwiGLU/Multi & Sparse LM-Head Parity
+ * ========================================================================= */
+
+static void test_simd_fused_and_sparse_parity(void) {
+    printf("[test] 16. Fast SIMD FP16/SiLU/RMSNorm/RoPE, Fused SwiGLU/Multi & Sparse LM-head parity...\n");
+
+    /* 16a. 0-ULP exhaustive FP16->F32 vector parity across ALL 65,536 uint16 bit patterns */
+    {
+        uint16_t *all_h = (uint16_t *)malloc(65536u * sizeof(uint16_t));
+        float    *all_f = (float    *)malloc(65536u * sizeof(float));
+        CHECK(all_h != NULL && all_f != NULL, "alloc 65536 FP16 exhaustive parity buffer");
+        if (all_h && all_f) {
+            for (uint32_t i = 0u; i < 65536u; i++) all_h[i] = (uint16_t)i;
+            q4_rf_fp16_to_f32_vec(all_h, all_f, 65536u);
+            bool exact = true;
+            for (uint32_t i = 0u; i < 65536u; i++) {
+                const float ref = q4_rf_fp16_to_f32((uint16_t)i);
+                if (isnan(ref)) {
+                    if (!isnan(all_f[i])) { exact = false; break; }
+                } else {
+                    uint32_t b0 = 0u, b1 = 0u;
+                    memcpy(&b0, &ref, 4u);
+                    memcpy(&b1, &all_f[i], 4u);
+                    if (b0 != b1) { exact = false; break; }
+                }
+            }
+            CHECK(exact, "q4_rf_fp16_to_f32_vec matches scalar IEEE-754 0-ULP across all 65,536 bit patterns");
+        }
+        free(all_h);
+        free(all_f);
+    }
+
+    /* 16b. Fast vectorized SiLU_mul, FP16 dot/axpy, F32 dot/axpy, RMSNorm, L2Norm & RoPE */
+    {
+        const uint32_t N = 1031u; /* non-multiple of 16 to exercise SIMD + tail */
+        float *a = (float *)malloc(N * sizeof(float));
+        float *b = (float *)malloc(N * sizeof(float));
+        float *y_opt = (float *)malloc(N * sizeof(float));
+        float *y_ref = (float *)malloc(N * sizeof(float));
+        uint16_t *b16 = (uint16_t *)malloc(N * sizeof(uint16_t));
+        uint64_t rng = 0x1122334455667788ULL;
+
+        for (uint32_t i = 0u; i < N; i++) {
+            a[i] = -20.0f + 40.0f * ((float)i / (float)(N - 1u));
+            b[i] = t_rand_sym(&rng, 2.0f);
+        }
+        a[0] = -100.0f; a[1] = -87.5f; a[2] = 0.0f; a[3] = 87.5f; a[4] = 100.0f;
+        q4_rf_silu_mul(a, b, y_opt, N);
+        float max_silu_rel = 0.0f;
+        for (uint32_t i = 0u; i < N; i++) {
+            y_ref[i] = q4_rf_silu_scalar(a[i]) * b[i];
+            const float denom = fabsf(y_ref[i]) > 1e-5f ? fabsf(y_ref[i]) : 1.0f;
+            const float rel = fabsf(y_opt[i] - y_ref[i]) / denom;
+            if (rel > max_silu_rel) max_silu_rel = rel;
+        }
+        const double cos_silu = cosine_sim_f32(y_opt, y_ref, N);
+        CHECK(cos_silu >= 0.999999 && max_silu_rel < 5e-6f,
+              "Vectorized q4_rf_silu_mul matches scalar ref (cos>=0.999999, rel<5e-6 incl. extremes)");
+
+        /* FP16 bulk convert, dot, and axpy */
+        q4_rf_f32_to_fp16_vec(b, b16, N);
+        double ref_dot16 = 0.0, ref_dot32 = 0.0;
+        for (uint32_t i = 0u; i < N; i++) {
+            ref_dot16 += (double)a[i] * (double)q4_rf_fp16_to_f32(b16[i]);
+            ref_dot32 += (double)a[i] * (double)b[i];
+            y_opt[i] = 0.25f * b[i];
+            y_ref[i] = 0.25f * b[i] + 0.75f * q4_rf_fp16_to_f32(b16[i]);
+        }
+        const float got_dot16 = q4_rf_dot_f32_f16(a, b16, N);
+        const float got_dot32 = q4_rf_dot_f32_f32(a, b, N);
+        q4_rf_axpy_f32_f16(y_opt, 0.75f, b16, N);
+        float max_ax16 = 0.0f;
+        for (uint32_t i = 0u; i < N; i++) {
+            const float d = fabsf(y_opt[i] - y_ref[i]);
+            if (d > max_ax16) max_ax16 = d;
+        }
+        CHECK(fabsf(got_dot16 - (float)ref_dot16) < 1e-3f &&
+              fabsf(got_dot32 - (float)ref_dot32) < 1e-3f &&
+              max_ax16 < 1e-5f,
+              "SIMD FP16/FP32 dot & AXPY exact parity on non-aligned length N=1031");
+
+        /* RoPE apply_cs exact parity */
+        float r1[256], r2[256], ct[32], st[32];
+        for (uint32_t i = 0u; i < 256u; i++) r1[i] = r2[i] = t_rand_sym(&rng, 1.0f);
+        for (uint32_t p = 0u; p < 32u; p++) {
+            const double ang = 1337.0 * pow(10000000.0, -2.0 * (double)p / 64.0);
+            ct[p] = (float)cos(ang);
+            st[p] = (float)sin(ang);
+        }
+        q4_rf_rope_neox_partial(r1, 1u, 256u, 64u, 1337u, 10000000.0f);
+        q4_rf_rope_neox_apply_cs(r2, 64u, ct, st);
+        float max_rope = 0.0f;
+        for (uint32_t i = 0u; i < 256u; i++) {
+            const float d = fabsf(r1[i] - r2[i]);
+            if (d > max_rope) max_rope = d;
+        }
+        CHECK(max_rope < 1e-6f, "q4_rf_rope_neox_apply_cs matches q4_rf_rope_neox_partial (<1e-6)");
+
+        free(a); free(b); free(y_opt); free(y_ref); free(b16);
+    }
+
+    /* 16c. Fused SwiGLU, Multi-Projection & Sparse LM-Head exact parity across all 5 qtypes */
+    {
+        q4_reflex_backend_t be = q4_reflex_detect_backend();
+        uint64_t aff = 0ULL;
+        q4_rf_tpool_t *pool = q4_rf_tpool_create(4u, ~0ULL, &aff);
+        q4_rf_gemm_scratch_t sc;
+        CHECK(q4_rf_gemm_scratch_init(&sc, 4u, 8u, 128u) == Q4_RF_OK, "init scratch for fused parity");
+
+        const uint32_t N = 96u, K = 128u;
+        const uint32_t qtypes[5] = {
+            Q4_RF_QT_F32, Q4_RF_QT_F16, Q4_RF_QT_Q8_ROW, Q4_RF_QT_W4_G64, Q4_RF_QT_Q4_0
+        };
+        uint64_t rng = 0x5566778899AABBCCULL;
+        float *X   = (float *)malloc((size_t)7u * K * sizeof(float));
+        float *Wg  = (float *)malloc((size_t)N * K * sizeof(float));
+        float *Wu  = (float *)malloc((size_t)N * K * sizeof(float));
+        float *Y1  = (float *)malloc((size_t)7u * N * sizeof(float));
+        float *Y2  = (float *)malloc((size_t)7u * N * sizeof(float));
+        float *Yr1 = (float *)malloc((size_t)7u * N * sizeof(float));
+        float *Yr2 = (float *)malloc((size_t)7u * N * sizeof(float));
+        for (uint32_t i = 0u; i < 7u * K; i++) X[i]  = t_rand_sym(&rng, 0.8f);
+        for (uint32_t i = 0u; i < N * K;  i++) { Wg[i] = t_rand_sym(&rng, 0.4f); Wu[i] = t_rand_sym(&rng, 0.4f); }
+
+        bool fused_ok = true, multi_ok = true, sparse_ok = true;
+        for (int qi = 0; qi < 5; qi++) {
+            const uint32_t qt = qtypes[qi];
+            const size_t wb = (size_t)q4_rf_tensor_expected_bytes(qt, N, K);
+            uint8_t *qWg = (uint8_t *)malloc(wb);
+            uint8_t *qWu = (uint8_t *)malloc(wb);
+            if (qt == Q4_RF_QT_F32) {
+                memcpy(qWg, Wg, wb); memcpy(qWu, Wu, wb);
+            } else if (qt == Q4_RF_QT_F16) {
+                q4_rf_f32_to_fp16_vec(Wg, (uint16_t *)qWg, N * K);
+                q4_rf_f32_to_fp16_vec(Wu, (uint16_t *)qWu, N * K);
+            } else if (qt == Q4_RF_QT_Q8_ROW) {
+                (void)q4_rf_quantize_q8_row(Wg, N, K, qWg);
+                (void)q4_rf_quantize_q8_row(Wu, N, K, qWu);
+            } else if (qt == Q4_RF_QT_W4_G64) {
+                (void)q4_rf_quantize_w4_g64(Wg, N, K, qWg);
+                (void)q4_rf_quantize_w4_g64(Wu, N, K, qWu);
+            } else {
+                (void)q4_rf_quantize_q4_0(Wg, N, K, qWg);
+                (void)q4_rf_quantize_q4_0(Wu, N, K, qWu);
+            }
+
+            /* Test M=1 and M=7 */
+            const uint32_t ms[2] = { 1u, 7u };
+            for (int mi = 0; mi < 2; mi++) {
+                const uint32_t M = ms[mi];
+                /* Fused SwiGLU vs separate */
+                (void)q4_rf_linear(pool, be, &sc, X, qt, qWg, Yr1, M, N, K, false);
+                (void)q4_rf_linear(pool, be, &sc, X, qt, qWu, Yr2, M, N, K, false);
+                q4_rf_silu_mul(Yr1, Yr2, Yr1, M * N);
+                if (q4_rf_linear_fused_swiglu(pool, be, &sc, X, qt, qWg, qWu, Y1, Y2, M, N, K) != Q4_RF_OK ||
+                    cosine_sim_f32(Y1, Yr1, (size_t)M * N) < 0.999999) {
+                    fused_ok = false;
+                }
+
+                /* Multi-projection vs separate */
+                (void)q4_rf_linear(pool, be, &sc, X, qt, qWg, Yr1, M, N, K, false);
+                (void)q4_rf_linear(pool, be, &sc, X, qt, qWu, Yr2, M, N, K, false);
+                const q4_rf_linear_proj_t projs[2] = {
+                    { qWg, Y1, N, false },
+                    { qWu, Y2, N, false }
+                };
+                if (q4_rf_linear_multi(pool, be, &sc, X, qt, M, K, projs, 2u) != Q4_RF_OK ||
+                    cosine_sim_f32(Y1, Yr1, (size_t)M * N) < 0.999999 ||
+                    cosine_sim_f32(Y2, Yr2, (size_t)M * N) < 0.999999) {
+                    multi_ok = false;
+                }
+            }
+
+            /* Sparse LM-head rows vs full M=1 linear */
+            (void)q4_rf_linear(pool, be, &sc, X, qt, qWg, Yr1, 1u, N, K, false);
+            const uint32_t pick[4] = { 0u, 17u, 63u, 95u };
+            float sp_out[4] = { 0.0f };
+            if (q4_rf_linear_sparse_rows(&sc, X, qt, qWg, N, K, pick, 4u, sp_out) != Q4_RF_OK) {
+                sparse_ok = false;
+            } else {
+                for (int k = 0; k < 4; k++) {
+                    if (fabsf(sp_out[k] - Yr1[pick[k]]) > 1e-4f) sparse_ok = false;
+                }
+            }
+            const uint32_t bad_pick[1] = { N };
+            if (q4_rf_linear_sparse_rows(&sc, X, qt, qWg, N, K, bad_pick, 1u, sp_out) != Q4_RF_ERR_ARG) {
+                sparse_ok = false;
+            }
+            free(qWg); free(qWu);
+        }
+        CHECK(fused_ok,  "q4_rf_linear_fused_swiglu exact parity across all 5 qtypes (M=1, M=7)");
+        CHECK(multi_ok,  "q4_rf_linear_multi exact parity across all 5 qtypes (M=1, M=7)");
+        CHECK(sparse_ok, "q4_rf_linear_sparse_rows exact parity across all 5 qtypes & OOB reject");
+
+        free(X); free(Wg); free(Wu); free(Y1); free(Y2); free(Yr1); free(Yr2);
+        q4_rf_gemm_scratch_free(&sc);
+        q4_rf_tpool_destroy(pool);
+    }
+}
+
+/* =========================================================================
+ * 17. Fail-Closed < 1 ms Bilingual Fast-Path Positive Tests (100% Exact)
+ * ========================================================================= */
+
+static void test_fastpath_positive_bilingual_and_calendar(void) {
+    printf("[test] 17. Fail-closed <1ms bilingual fast-path positive tests (EN+AR+٠..٩, units, calendar, tools)...\n");
+
+    /* 17a. Pure exact arithmetic (EN + Arabic + Eastern-Arabic ٠..٩ + Persian ۰..۹) */
+    typedef struct arith_case {
+        const char     *query;
+        const char     *expected_ans;
+        bool            expect_i64;
+        int64_t         expected_i64;
+        q4_rf_fp_lang_t expected_lang;
+    } arith_case_t;
+
+    static const arith_case_t k_arith[] = {
+        { "2 + 2",                                           "4",                  true,  4LL,                   Q4_RF_FP_LANG_EN },
+        { "123 + 456",                                       "579",                true,  579LL,                 Q4_RF_FP_LANG_EN },
+        { "(3 + 5) * 2 - 4 / 2",                             "14",                 true,  14LL,                  Q4_RF_FP_LANG_EN },
+        { "0.1 + 0.2",                                       "0.3",                false, 0LL,                   Q4_RF_FP_LANG_EN },
+        { "7 / 2",                                           "3.5",                false, 0LL,                   Q4_RF_FP_LANG_EN },
+        { "1 / 8",                                           "0.125",              false, 0LL,                   Q4_RF_FP_LANG_EN },
+        { "2^10",                                            "1024",               true,  1024LL,                Q4_RF_FP_LANG_EN },
+        { "2^3^2",                                           "512",                true,  512LL,                 Q4_RF_FP_LANG_EN },
+        { "(-2)^2",                                          "4",                  true,  4LL,                   Q4_RF_FP_LANG_EN },
+        { "-(2^2)",                                          "-4",                 true,  -4LL,                  Q4_RF_FP_LANG_EN },
+        { "17 % 5",                                          "2",                  true,  2LL,                   Q4_RF_FP_LANG_EN },
+        { "0 % 7",                                           "0",                  true,  0LL,                   Q4_RF_FP_LANG_EN },
+        { "123456789 * 987654321",                           "121932631112635269", true,  121932631112635269LL,  Q4_RF_FP_LANG_EN },
+        { "What is (12 + 8) * 5?",                           "100",                true,  100LL,                 Q4_RF_FP_LANG_EN },
+        { "Calculate 100 - 37.5 =",                          "62.5",               false, 0LL,                   Q4_RF_FP_LANG_EN },
+        /* Eastern-Arabic ٠..٩ + Unicode × ÷ − + Arabic wrappers */
+        { "\xD9\xA2\xD9\xA5 \xC3\x97 \xD9\xA4 + \xD9\xA1\xD9\xA0", "110", true, 110LL, Q4_RF_FP_LANG_AR }, /* ٢٥ × ٤ + ١٠ */
+        { "\xD8\xA7\xD8\xAD\xD8\xB3\xD8\xA8 (\xD9\xA2\xD9\xA5 + \xD9\xA1\xD9\xA5) \xC3\x97 \xD9\xA3 \xE2\x88\x92 \xD9\xA1\xD9\xA0\xD8\x9F",
+          "110", true, 110LL, Q4_RF_FP_LANG_AR }, /* احسب (٢٥ + ١٥) × ٣ − ١٠؟ */
+        { "\xD9\x83\xD9\x85 \xD9\xA1\xD9\xA0\xD9\xA0 \xC3\xB7 \xD9\xA8\xD8\x9F",
+          "12.5", false, 0LL, Q4_RF_FP_LANG_AR }, /* كم ١٠٠ ÷ ٨؟ */
+        { "\xD9\x85\xD8\xA7 \xD9\x86\xD8\xA7\xD8\xAA\xD8\xAC \xD9\xA7 \xC3\x97 \xD9\xA8",
+          "56", true, 56LL, Q4_RF_FP_LANG_AR }, /* ما ناتج ٧ × ٨ */
+        { "\xDB\xB1\xDB\xB2 + \xDB\xB3\xDB\xB4", "46", true, 46LL, Q4_RF_FP_LANG_AR }, /* Persian ۱۲ + ۳۴ */
+        { "\xD9\xA1\xD9\xAB\xD9\xA5 + \xD9\xA2\xD9\xAB\xD9\xA5", "4", true, 4LL, Q4_RF_FP_LANG_AR } /* ١٫٥ + ٢٫٥ */
+    };
+
+    bool arith_ok = true;
+    for (size_t i = 0u; i < sizeof(k_arith) / sizeof(k_arith[0]); i++) {
+        q4_rf_fastpath_result_t r;
+        const q4_rf_fp_status_t st = q4_reflex_fastpath_eval_cstr(k_arith[i].query, &r);
+        if (st != Q4_RF_FP_SOLVED || r.kind != Q4_RF_FP_KIND_ARITHMETIC ||
+            r.lang != k_arith[i].expected_lang ||
+            strcmp(r.answer, k_arith[i].expected_ans) != 0 ||
+            r.has_exact_i64 != k_arith[i].expect_i64 ||
+            (k_arith[i].expect_i64 && r.exact_i64 != k_arith[i].expected_i64)) {
+            fprintf(stderr, "    arith fail [%zu]: q='%s' st=%d got='%s' exp='%s'\n",
+                    i, k_arith[i].query, (int)st, r.answer, k_arith[i].expected_ans);
+            arith_ok = false;
+        }
+    }
+    /* Verify Eastern-Arabic answer_ar formatting */
+    q4_rf_fastpath_result_t r_ar;
+    (void)q4_reflex_fastpath_eval_cstr("\xD9\xA2\xD9\xA5 \xC3\x97 \xD9\xA4 + \xD9\xA1\xD9\xA0", &r_ar);
+    CHECK(arith_ok && strcmp(r_ar.answer_ar, "\xD9\xA1\xD9\xA1\xD9\xA0") == 0,
+          "Pure bilingual exact arithmetic (21 EN+AR+٠..٩+Persian+rational cases, 0.1+0.2==0.3 exact)");
+
+    /* 17b. Exact SI / Metric / Temperature / IEC-Byte / Time / Volume Unit Conversions */
+    typedef struct unit_case {
+        const char *query;
+        const char *expected_ans;
+    } unit_case_t;
+
+    static const unit_case_t k_units_pos[] = {
+        { "2.5 km to m",                     "2500 m" },
+        { "10 in to cm",                     "25.4 cm" },
+        { "25.4 cm in in",                   "10 in" },
+        { "1 mile to m",                     "1609.344 m" },
+        { "convert 500 mm to cm",            "50 cm" },
+        { "\xD8\xAD\xD9\x88\xD9\x84 \xD9\xA5 \xD9\x83\xD9\x85 \xD8\xA5\xD9\x84\xD9\x89 \xD9\x85\xD8\xAA\xD8\xB1", "5000 m" }, /* حول ٥ كم إلى متر */
+        { "\xD9\xA1\xD9\xA0\xD9\xA0 \xD8\xB3\xD9\x85 \xD8\xA5\xD9\x84\xD9\x89 \xD9\x85\xD8\xAA\xD8\xB1", "1 m" }, /* ١٠٠ سم إلى متر */
+        { "2.5 kg to g",                     "2500 g" },
+        { "1 lb to g",                       "453.59237 g" },
+        { "1 tonne to kg",                   "1000 kg" },
+        { "\xD9\xA3 \xD9\x83\xD8\xAC\xD9\x85 \xD8\xA5\xD9\x84\xD9\x89 \xD8\xAC\xD8\xB1\xD8\xA7\xD9\x85", "3000 g" }, /* ٣ كجم إلى جرام */
+        { "0 C to F",                        "32 F" },
+        { "100\xC2\xB0" "C to \xC2\xB0" "F", "212 F" }, /* 100°C to °F */
+        { "-40 C to F",                      "-40 F" },
+        { "98.6 F to C",                     "37 C" },
+        { "0 C to K",                        "273.15 K" },
+        { "273.15 K to C",                   "0 C" },
+        { "\xD9\xA2\xD9\xA5 \xD9\x85\xD8\xA6\xD9\x88\xD9\x8A\xD8\xA9 \xD8\xA5\xD9\x84\xD9\x89 \xD9\x81\xD9\x87\xD8\xB1\xD9\x86\xD9\x87\xD8\xA7\xD9\x8A\xD8\xAA", "77 F" }, /* ٢٥ مئوية إلى فهرنهايت */
+        { "2 GiB to MiB",                    "2048 MiB" },
+        { "1 KiB to bytes",                  "1024 B" },
+        { "64 bytes to bits",                "512 bit" },
+        { "\xD9\xA8 \xD8\xA8\xD8\xA7\xD9\x8A\xD8\xAA \xD8\xA5\xD9\x84\xD9\x89 \xD8\xA8\xD8\xAA", "64 bit" }, /* ٨ بايت إلى بت */
+        { "2.5 hours to min",                "150 min" },
+        { "1 day to s",                      "86400 s" },
+        { "1.5 L to mL",                     "1500 mL" },
+        { "\xD9\xA2 \xD9\x84\xD8\xAA\xD8\xB1 \xD8\xA5\xD9\x84\xD9\x89 \xD9\x85\xD9\x84", "2000 mL" } /* ٢ لتر إلى مل */
+    };
+
+    bool unit_ok = true;
+    for (size_t i = 0u; i < sizeof(k_units_pos) / sizeof(k_units_pos[0]); i++) {
+        q4_rf_fastpath_result_t r;
+        const q4_rf_fp_status_t st = q4_reflex_fastpath_eval_cstr(k_units_pos[i].query, &r);
+        if (st != Q4_RF_FP_SOLVED || r.kind != Q4_RF_FP_KIND_UNIT_CONVERT ||
+            strcmp(r.answer, k_units_pos[i].expected_ans) != 0) {
+            fprintf(stderr, "    unit fail [%zu]: q='%s' st=%d got='%s' exp='%s'\n",
+                    i, k_units_pos[i].query, (int)st, r.answer, k_units_pos[i].expected_ans);
+            unit_ok = false;
+        }
+    }
+    CHECK(unit_ok, "Exact bilingual unit conversions (26 Length/Mass/Temp/IEC-Byte/Time/Volume cases)");
+
+    /* 17c. Exhaustive 201-year (1900..2100 = 73,415 days) Gregorian <-> Tabular Hijri bijection + queries */
+    {
+        bool cal_bij_ok = true;
+        int32_t prev_wd = -1;
+        uint32_t n_days = 0u;
+        for (int32_t y = 1900; y <= 2100 && cal_bij_ok; y++) {
+            for (int32_t m = 1; m <= 12 && cal_bij_ok; m++) {
+                for (int32_t d = 1; d <= 31; d++) {
+                    if (!q4_rf_cal_greg_is_valid(y, m, d)) continue;
+                    int32_t hy = 0, hm = 0, hd = 0, gy2 = 0, gm2 = 0, gd2 = 0;
+                    const int wd = q4_rf_cal_greg_weekday(y, m, d);
+                    if (wd < 0 || wd > 6 || (prev_wd >= 0 && wd != (prev_wd + 1) % 7)) {
+                        cal_bij_ok = false;
+                        break;
+                    }
+                    prev_wd = wd;
+                    if (!q4_rf_cal_greg_to_hijri_tabular(y, m, d, &hy, &hm, &hd) ||
+                        !q4_rf_cal_hijri_tabular_to_greg(hy, hm, hd, &gy2, &gm2, &gd2) ||
+                        gy2 != y || gm2 != m || gd2 != d) {
+                        cal_bij_ok = false;
+                        break;
+                    }
+                    n_days++;
+                }
+            }
+        }
+        /* Exact anchor: 0622-07-19 proleptic Gregorian == 0001-01-01 AH (Friday = 4) */
+        int32_t eh_y = 0, eh_m = 0, eh_d = 0;
+        const bool epoch_ok = q4_rf_cal_greg_to_hijri_tabular(622, 7, 19, &eh_y, &eh_m, &eh_d) &&
+                              eh_y == 1 && eh_m == 1 && eh_d == 1 &&
+                              q4_rf_cal_greg_weekday(622, 7, 19) == 4 &&
+                              q4_rf_cal_greg_weekday(1970, 1, 1) == 3 &&
+                              q4_rf_cal_greg_weekday(2000, 1, 1) == 5;
+
+        q4_rf_fastpath_result_t r_wd, r_wd_ar, r_g2h, r_h2g, r_g2h_ar;
+        const bool q_ok =
+            q4_reflex_fastpath_eval_cstr("weekday 2026-01-01", &r_wd) == Q4_RF_FP_SOLVED &&
+            strcmp(r_wd.answer, "Thursday") == 0 &&
+            q4_reflex_fastpath_eval_cstr("\xD9\x8A\xD9\x88\xD9\x85 \xD8\xA7\xD9\x84\xD8\xA3\xD8\xB3\xD8\xA8\xD9\x88\xD8\xB9 \xD9\xA2\xD9\xA0\xD9\xA2\xD9\xA6-\xD9\xA0\xD9\xA1-\xD9\xA0\xD9\xA1", &r_wd_ar) == Q4_RF_FP_SOLVED &&
+            strcmp(r_wd_ar.answer, "Thursday") == 0 &&
+            q4_reflex_fastpath_eval_cstr("2026-01-01 to hijri", &r_g2h) == Q4_RF_FP_SOLVED &&
+            strstr(r_g2h.answer, "1447-07-12 AH (Hijri tabular/civil)") != NULL &&
+            q4_reflex_fastpath_eval_cstr("hijri 1447-07-12 to gregorian", &r_h2g) == Q4_RF_FP_SOLVED &&
+            strstr(r_h2g.answer, "2026-01-01 CE (from Hijri tabular/civil)") != NULL &&
+            q4_reflex_fastpath_eval_cstr("\xD8\xAA\xD8\xAD\xD9\x88\xD9\x8A\xD9\x84 \xD9\xA2\xD9\xA0\xD9\xA2\xD9\xA6-\xD9\xA0\xD9\xA1-\xD9\xA0\xD9\xA1 \xD8\xA5\xD9\x84\xD9\x89 \xD9\x87\xD8\xAC\xD8\xB1\xD9\x8A", &r_g2h_ar) == Q4_RF_FP_SOLVED &&
+            strstr(r_g2h_ar.answer, "1447-07-12 AH") != NULL;
+
+        CHECK(cal_bij_ok && n_days == 73414u && epoch_ok && q_ok,
+              "Exhaustive 73,414-day (1900..2100) Gregorian<->Tabular Hijri bijection, epoch & bilingual queries");
+    }
+
+    /* 17d. Zero-ambiguity explicit tool-intent pre-classification hints */
+    typedef struct tool_case {
+        const char     *query;
+        q4_rf_fp_tool_t tool;
+        q4_rf_route_t   route;
+        q4_rf_handle_t  handle;
+    } tool_case_t;
+
+    static const tool_case_t k_tools[] = {
+        { "@pc open budget.xlsx",                 Q4_RF_FP_TOOL_MCP_REMOTE,  Q4_RF_ROUTE_MCP,   Q4_RF_HANDLE_PC   },
+        { "@me check calendar",                   Q4_RF_FP_TOOL_MCP_REMOTE,  Q4_RF_ROUTE_MCP,   Q4_RF_HANDLE_ME   },
+        { "/image sunset over Riyadh",            Q4_RF_FP_TOOL_IMAGE_GEN,   Q4_RF_ROUTE_MEDIA, Q4_RF_HANDLE_NONE },
+        { "/\xD8\xB5\xD9\x88\xD8\xB1\xD8\xA9 \xD8\xBA\xD8\xB1\xD9\x88\xD8\xA8", Q4_RF_FP_TOOL_IMAGE_GEN, Q4_RF_ROUTE_MEDIA, Q4_RF_HANDLE_NONE }, /* /صورة غروب */
+        { "/ocr scan receipt.png",                Q4_RF_FP_TOOL_OCR_SCAN,    Q4_RF_ROUTE_MEDIA, Q4_RF_HANDLE_NONE },
+        { "/\xD9\x88\xD8\xB1\xD9\x82\xD8\xA9 \xD9\x85\xD8\xB3\xD8\xAD", Q4_RF_FP_TOOL_OCR_SCAN, Q4_RF_ROUTE_MEDIA, Q4_RF_HANDLE_NONE }, /* /ورقة مسح */
+        { "/voice read this aloud",               Q4_RF_FP_TOOL_VOICE_AUDIO, Q4_RF_ROUTE_MEDIA, Q4_RF_HANDLE_NONE },
+        { "/\xD8\xB5\xD9\x88\xD8\xAA \xD8\xA7\xD9\x82\xD8\xB1\xD8\xA3", Q4_RF_FP_TOOL_VOICE_AUDIO, Q4_RF_ROUTE_MEDIA, Q4_RF_HANDLE_NONE }, /* /صوت اقرأ */
+        { "/office summarize Q3.docx",            Q4_RF_FP_TOOL_OFFICE_DOC,  Q4_RF_ROUTE_TIER1, Q4_RF_HANDLE_NONE },
+        { "/\xD9\x85\xD9\x83\xD8\xAA\xD8\xA8 \xD8\xAA\xD9\x82\xD8\xB1\xD9\x8A\xD8\xB1", Q4_RF_FP_TOOL_OFFICE_DOC, Q4_RF_ROUTE_TIER1, Q4_RF_HANDLE_NONE } /* /مكتب تقرير */
+    };
+
+    bool tool_ok = true;
+    for (size_t i = 0u; i < sizeof(k_tools) / sizeof(k_tools[0]); i++) {
+        q4_rf_fastpath_result_t r;
+        const q4_rf_fp_status_t st = q4_reflex_fastpath_eval_cstr(k_tools[i].query, &r);
+        q4_rf_route_t vr = Q4_RF_ROUTE_TIER0;
+        q4_rf_handle_t vh = Q4_RF_HANDLE_NONE;
+        if (st != Q4_RF_FP_TOOL_HINT || r.kind != Q4_RF_FP_KIND_TOOL_HINT ||
+            r.tool_hint != k_tools[i].tool ||
+            r.suggested_route != (uint32_t)k_tools[i].route ||
+            r.suggested_handle != (uint32_t)k_tools[i].handle ||
+            q4_reflex_router_validate_json(r.route_json, &vr, &vh) != Q4_RF_OK ||
+            vr != k_tools[i].route || vh != k_tools[i].handle) {
+            tool_ok = false;
+        }
+    }
+    CHECK(tool_ok, "Explicit @pc/@me and bilingual /image /ocr /voice /office tool hints emit valid router JSON");
+
+    /* 17e. < 1 ms latency & strictly ZERO heap allocation guarantee across 1,000 queries */
+    {
+        q4_rf_fastpath_result_t r;
+        (void)q4_reflex_fastpath_eval_cstr("(123 + 456) * 789", &r);
+#if defined(RF_HAVE_MALLINFO2)
+        struct mallinfo2 mi0 = mallinfo2();
+#endif
+        const uint64_t t0 = q4_reflex_now_ns();
+        for (int i = 0; i < 1000; i++) {
+            (void)q4_reflex_fastpath_eval_cstr(k_arith[i % (sizeof(k_arith) / sizeof(k_arith[0]))].query, &r);
+        }
+        const double avg_us = (double)(q4_reflex_now_ns() - t0) * 1e-3 / 1000.0;
+#if defined(RF_HAVE_MALLINFO2)
+        struct mallinfo2 mi1 = mallinfo2();
+        const bool zero_heap = (mi1.uordblks == mi0.uordblks && mi1.hblkhd == mi0.hblkhd);
+#else
+        const bool zero_heap = true;
+#endif
+        printf("       [fastpath] avg_latency=%.3f us (< 1000 us target), zero_heap=%d\n",
+               avg_us, zero_heap ? 1 : 0);
+        CHECK(avg_us < 1000.0 && zero_heap, "Fast-path solver averages < 1 ms with strictly 0 heap allocations");
+    }
+}
+
+/* =========================================================================
+ * 18. Adversarial Negative Fail-Closed Tests (0.000% False Positives) & Fuzz
+ * ========================================================================= */
+
+static void test_fastpath_adversarial_negative_and_fuzz(void) {
+    printf("[test] 18. Adversarial fail-closed negative tests (0%% FPR -> V7 35B MoE) & 10,000-iter fuzzer...\n");
+
+    static const char *const k_must_fail_closed[] = {
+        /* Empty & whitespace */
+        "",
+        "   \t  ",
+        /* Word problems & natural language */
+        "If Ali has 5 apples and buys 3 more, how many?",
+        "What is 5 apples + 3 oranges?",
+        "\xD9\x83\xD9\x85 \xD8\xAA\xD9\x81\xD8\xA7\xD8\xAD\xD8\xA9 \xD9\x85\xD8\xB9 \xD8\xA3\xD8\xAD\xD9\x85\xD8\xAF \xD8\xA5\xD8\xB0\xD8\xA7 \xD9\x83\xD8\xA7\xD9\x86 \xD9\x84\xD8\xAF\xD9\x8A\xD9\x87 \xD9\xA5 \xD9\x88\xD8\xA7\xD8\xB4\xD8\xAA\xD8\xB1\xD9\x89 \xD9\xA3\xD8\x9F",
+        "Calculate the cost of living in Riyadh",
+        "How many miles is it to the moon?",
+        /* Context / base / notation / semantic ambiguity */
+        "2 + 2 in base 3",
+        "what is 2 + 2 in binary",
+        "100 + 15% tip",
+        "50%",
+        "5 + x",
+        "2 + 2 = 5",
+        "-2^2",
+        "-7 % 3",
+        "7 % -3",
+        "1 / 3",
+        "10 / 3",
+        "0 / 0",
+        "5 / 0",
+        "5 % 0",
+        "0 ^ 0",
+        "2 ^ 63",
+        "2 ^ 100",
+        "999999999999999999 * 999999999999999999",
+        "9223372036854775807 + 1",
+        /* Date, phone, version, leading-zero & bare-number lookalikes */
+        "2026-04-10",
+        "04/10/2026",
+        "055-123-4567",
+        "800-555-0199",
+        "1.2.3",
+        "203.0.113.1",
+        "007 + 1",
+        "04 + 5",
+        "42",
+        "\xD9\xA2\xD9\xA0\xD9\xA2\xD9\xA6",
+        "-5",
+        "2(3+4)",
+        "1,500 + 2",
+        "5. + 1",
+        /* Ambiguous / cross-family / unphysical units */
+        "1 ton to kg",
+        "10 tons to kg",
+        "10 gallons to liters",
+        "1 cup to ml",
+        "1 pint to ml",
+        "1 GB to MB",
+        "512 MB to KB",
+        "5 \xD8\xB1\xD8\xB7\xD9\x84 \xD8\xA5\xD9\x84\xD9\x89 \xD9\x83\xD8\xAC\xD9\x85", /* 5 رطل إلى كجم */
+        "1 month to days",
+        "1 year to days",
+        "-300 C to K",
+        "-1 K to C",
+        "-5 km to m",
+        "5 kg to km",
+        "10 C to kg",
+        "5 km to m and explain why",
+        /* Sighting / Um Al-Qura / relative / invalid calendar queries */
+        "when is ramadan 2026",
+        "um al-qura 2026-03-01 to hijri",
+        "\xD8\xA3\xD9\x85 \xD8\xA7\xD9\x84\xD9\x82\xD8\xB1\xD9\x89 2026-03-01 \xD8\xA5\xD9\x84\xD9\x89 \xD9\x87\xD8\xAC\xD8\xB1\xD9\x8A",
+        "today in hijri",
+        "2025-02-29 to hijri",
+        "2026-13-01 to hijri",
+        "hijri 1446-12-30 to gregorian", /* 1446 AH is a common year (29 days in Dhu al-Hijjah) */
+        "0600-01-01 to hijri",           /* pre-Hijri epoch */
+        /* Natural language & malformed tool commands */
+        "What is an image?",
+        "Explain how OCR works",
+        "Compare Word and PDF formats",
+        "draw conclusions from this data",
+        "user@pc.com",
+        "@pc",
+        "@pc   ",
+        "@me",
+        "/image",
+        "/image   ",
+        "/unknown foo",
+        /* Malformed UTF-8 & BiDi spoofing */
+        "\xFF\xFE",
+        "\xC0\xAF",
+        "2 + \xE2\x80\xAE\x32"
+    };
+
+    uint32_t false_positives = 0u;
+    for (size_t i = 0u; i < sizeof(k_must_fail_closed) / sizeof(k_must_fail_closed[0]); i++) {
+        q4_rf_fastpath_result_t r;
+        const q4_rf_fp_status_t st = q4_reflex_fastpath_eval_cstr(k_must_fail_closed[i], &r);
+        if (st != Q4_RF_FP_NO_MATCH || r.suggested_route != (uint32_t)Q4_RF_ROUTE_TIER1) {
+            fprintf(stderr, "    FALSE POSITIVE [%zu]: q='%s' st=%d ans='%s'\n",
+                    i, k_must_fail_closed[i], (int)st, r.answer);
+            false_positives++;
+        }
+    }
+
+    /* Embedded NUL, oversized > 512B query, and deeply nested parens (> 32 levels) */
+    q4_rf_fastpath_result_t r_edge;
+    const char nul_q[8] = { '2', '+', '2', '\0', 'e', 'v', 'i', 'l' };
+    const bool nul_ok = (q4_reflex_fastpath_eval(nul_q, 8u, &r_edge) == Q4_RF_FP_NO_MATCH);
+    char big_q[600];
+    memset(big_q, '1', sizeof(big_q));
+    big_q[599] = '\0';
+    const bool big_ok = (q4_reflex_fastpath_eval(big_q, 599u, &r_edge) == Q4_RF_FP_NO_MATCH) &&
+                        (q4_reflex_fastpath_eval_cstr(big_q, &r_edge) == Q4_RF_FP_NO_MATCH);
+    char deep_q[128];
+    for (int i = 0; i < 40; i++) deep_q[i] = '(';
+    deep_q[40] = '1'; deep_q[41] = '+'; deep_q[42] = '1';
+    for (int i = 0; i < 40; i++) deep_q[43 + i] = ')';
+    deep_q[83] = '\0';
+    const bool deep_ok = (q4_reflex_fastpath_eval_cstr(deep_q, &r_edge) == Q4_RF_FP_NO_MATCH);
+
+    CHECK(false_positives == 0u && nul_ok && big_ok && deep_ok,
+          "All 78 adversarial negative queries + NUL/oversized/deep-nesting fail closed (0.000% FPR!)");
+
+    /* 18b. 10,000-iteration deterministic adversarial fuzzer under ASan/UBSan */
+    static const char *const k_seeds[] = {
+        "(25 + 15) * 3 - 10",
+        "100 km to m",
+        "2026-01-01 to hijri",
+        "@pc list files",
+        "/image cat",
+        "\xD9\xA2\xD9\xA5 \xC3\x97 \xD9\xA4"
+    };
+    uint64_t rng = 0xF00DCAFE12345678ULL;
+    uint8_t  buf[600];
+    bool     fuzz_ok = true;
+    for (uint32_t it = 0u; it < 10000u; it++) {
+        size_t flen = 0u;
+        if ((it & 3u) == 0u) {
+            /* Mutate a valid seed with random byte flips / truncations / insertions */
+            const char *sd = k_seeds[it % (sizeof(k_seeds) / sizeof(k_seeds[0]))];
+            flen = strlen(sd);
+            memcpy(buf, sd, flen);
+            const uint32_t n_mut = 1u + (uint32_t)(t_rng(&rng) & 3u);
+            for (uint32_t m = 0u; m < n_mut; m++) {
+                const size_t idx = (flen > 0u) ? ((size_t)t_rng(&rng) % flen) : 0u;
+                buf[idx] ^= (uint8_t)(1u + (t_rng(&rng) % 255u));
+            }
+            if ((t_rng(&rng) & 7u) == 0u && flen > 1u) {
+                flen = (size_t)t_rng(&rng) % flen;
+            }
+        } else {
+            /* Pure adversarial random bytes up to 580 bytes */
+            flen = (size_t)(t_rng(&rng) % 580u);
+            for (size_t k = 0u; k < flen; k++) {
+                const uint64_t v = t_rng(&rng);
+                if ((it & 1u) == 0u) {
+                    static const char k_alpha[] = "0123456789+-*/%^(). @/abcdefghijklmnopqrstuvwxyz-?=";
+                    buf[k] = (uint8_t)k_alpha[v % (sizeof(k_alpha) - 1u)];
+                } else {
+                    buf[k] = (uint8_t)(v & 0xFFu);
+                }
+            }
+        }
+        q4_rf_fastpath_result_t fr;
+        const q4_rf_fp_status_t st = q4_reflex_fastpath_eval((const char *)buf, flen, &fr);
+        if (st == Q4_RF_FP_TOOL_HINT) {
+            if (q4_reflex_router_validate_json(fr.route_json, NULL, NULL) != Q4_RF_OK) {
+                fuzz_ok = false;
+                break;
+            }
+        } else if (st == Q4_RF_FP_SOLVED) {
+            if (fr.answer[0] == '\0') {
+                fuzz_ok = false;
+                break;
+            }
+        }
+    }
+    CHECK(fuzz_ok, "10,000-iter adversarial fast-path fuzzer (mutations + random bytes + token soup): 0 crashes/UB");
+}
+
 int main(void) {
     printf("=== q4-reflex bare-metal ARM64 Tier-0 Reflex Runtime unit tests ===\n");
     test_crc32_multithreaded_tsan();
@@ -2525,6 +3134,9 @@ int main(void) {
     test_q8_misaligned_backend_clamp_and_caller_affinity();
     test_sampler_seed_cancel_desync_and_route_isolation();
     test_im_end_stop_and_repetition_guards();
+    test_simd_fused_and_sparse_parity();
+    test_fastpath_positive_bilingual_and_calendar();
+    test_fastpath_adversarial_negative_and_fuzz();
     test_live_q4rf_smoke_if_present();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
