@@ -30,6 +30,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
 #elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
@@ -103,10 +107,110 @@ typedef struct coh2_vocab_s {
     uint32_t count;
 } coh2_vocab_t;
 
+typedef struct coh2_enc_layer_s {
+    float                         *norm_ff1;
+    float                         *norm_attn;
+    float                         *norm_conv;
+    float                         *norm_ff2;
+    const q4_audio_tensor_entry_t *ff1_gate_w;
+    const uint8_t                 *ff1_gate_data;
+    float                         *ff1_gate_b;
+    const q4_audio_tensor_entry_t *ff1_up_w;
+    const uint8_t                 *ff1_up_data;
+    float                         *ff1_up_b;
+    const q4_audio_tensor_entry_t *ff1_down_w;
+    const uint8_t                 *ff1_down_data;
+    float                         *ff1_down_b;
+    const q4_audio_tensor_entry_t *attn_q_w;
+    const uint8_t                 *attn_q_data;
+    const q4_audio_tensor_entry_t *attn_k_w;
+    const uint8_t                 *attn_k_data;
+    const q4_audio_tensor_entry_t *attn_v_w;
+    const uint8_t                 *attn_v_data;
+    const q4_audio_tensor_entry_t *attn_o_w;
+    const uint8_t                 *attn_o_data;
+    float                         *attn_o_b;
+    float                         *attn_q_norm;
+    float                         *attn_k_norm;
+    const q4_audio_tensor_entry_t *conv_pw1_w;
+    const uint8_t                 *conv_pw1_data;
+    float                         *conv_pw1_b;
+    float                         *conv_dw_wt; /* transposed [K, D] for unit-stride NEON FMA */
+    float                         *conv_dw_b;
+    const q4_audio_tensor_entry_t *conv_pw2_w;
+    const uint8_t                 *conv_pw2_data;
+    float                         *conv_pw2_b;
+    const q4_audio_tensor_entry_t *ff2_gate_w;
+    const uint8_t                 *ff2_gate_data;
+    float                         *ff2_gate_b;
+    const q4_audio_tensor_entry_t *ff2_up_w;
+    const uint8_t                 *ff2_up_data;
+    float                         *ff2_up_b;
+    const q4_audio_tensor_entry_t *ff2_down_w;
+    const uint8_t                 *ff2_down_data;
+    float                         *ff2_down_b;
+} coh2_enc_layer_t;
+
+typedef struct coh2_dec_layer_s {
+    float                         *norm_sa;
+    const q4_audio_tensor_entry_t *sa_q_w;
+    const uint8_t                 *sa_q_data;
+    const q4_audio_tensor_entry_t *sa_k_w;
+    const uint8_t                 *sa_k_data;
+    const q4_audio_tensor_entry_t *sa_v_w;
+    const uint8_t                 *sa_v_data;
+    float                         *sa_q_norm;
+    float                         *sa_k_norm;
+    const q4_audio_tensor_entry_t *sa_o_w;
+    const uint8_t                 *sa_o_data;
+    float                         *norm_ca;
+    const q4_audio_tensor_entry_t *ca_q_w;
+    const uint8_t                 *ca_q_data;
+    const q4_audio_tensor_entry_t *ca_k_w;
+    const uint8_t                 *ca_k_data;
+    const q4_audio_tensor_entry_t *ca_v_w;
+    const uint8_t                 *ca_v_data;
+    float                         *ca_q_norm;
+    float                         *ca_k_norm;
+    const q4_audio_tensor_entry_t *ca_o_w;
+    const uint8_t                 *ca_o_data;
+    float                         *norm_ffn;
+    const q4_audio_tensor_entry_t *ffn_gate_w;
+    const uint8_t                 *ffn_gate_data;
+    const q4_audio_tensor_entry_t *ffn_up_w;
+    const uint8_t                 *ffn_up_data;
+    const q4_audio_tensor_entry_t *ffn_down_w;
+    const uint8_t                 *ffn_down_data;
+} coh2_dec_layer_t;
+
+typedef struct coh2_cache_s {
+    float                         *pre_w0, *pre_b0;
+    float                         *pre_w2, *pre_b2;
+    float                         *pre_w3, *pre_b3;
+    float                         *pre_w5, *pre_b5;
+    float                         *pre_w6, *pre_b6;
+    const q4_audio_tensor_entry_t *pre_out_w;
+    const uint8_t                 *pre_out_data;
+    float                         *pre_out_b;
+    coh2_enc_layer_t              *enc_layers;
+    uint32_t                       n_enc_layers;
+    float                         *enc_final_norm;
+    const q4_audio_tensor_entry_t *dec_bridge_w;
+    const uint8_t                 *dec_bridge_data;
+    const q4_audio_tensor_entry_t *dec_embed_te;
+    const q4_audio_tensor_entry_t *dec_lm_te;
+    const uint8_t                 *dec_lm_data;
+    float                         *dec_final_norm;
+    coh2_dec_layer_t              *dec_layers;
+    uint32_t                       n_dec_layers;
+    bool                           ready;
+} coh2_cache_t;
+
 struct q4_asr_cohere2_ctx_s {
     q4_audio_file_t *file;
     coh2_cfg_t       cfg;
     coh2_vocab_t     vocab;
+    coh2_cache_t     cache;
     float           *fb;     /* [n_mel_bins, n_fft/2 + 1] or NULL */
     float           *window; /* [win_length] or NULL */
     int              n_threads;
@@ -449,19 +553,114 @@ static int coh2_load_vec_f32(const q4_audio_file_t *f, const char *name, uint32_
     return Q4_AUD_OK;
 }
 
-static int coh2_linear_named(const q4_audio_file_t *f,
-                             const char *w_name,
-                             const char *b_name_opt,
-                             const float *X,
-                             float *Y,
-                             uint32_t M,
-                             int n_threads) {
-    const q4_audio_tensor_entry_t *w_te = q4_aud_find_tensor(f, w_name);
-    if (!w_te) return Q4_AUD_ERR_NOTFOUND;
-    const q4_audio_tensor_entry_t *b_te = (b_name_opt && b_name_opt[0])
-                                        ? q4_aud_find_tensor(f, b_name_opt)
-                                        : NULL;
-    return q4_aud_linear_tensor(f, w_te, b_te, X, Y, M, n_threads);
+static inline int coh2_linear_cached(const q4_audio_tensor_entry_t *w_te,
+                                     const uint8_t *w_data,
+                                     const float *bias_opt,
+                                     const float *X,
+                                     float *Y,
+                                     uint32_t M,
+                                     int n_threads) {
+    if (!w_te || !w_data || w_te->n_dims < 2u) return Q4_AUD_ERR_NOTFOUND;
+    q4_aud_gemm(w_data, w_te->qtype, M, w_te->dims[0], w_te->dims[1], bias_opt, X, Y, n_threads);
+    return Q4_AUD_OK;
+}
+
+static inline float coh2_dot_f32(const float *a, const float *b, uint32_t n) {
+#if defined(__aarch64__)
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+    float32x4_t s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+    uint32_t d = 0u;
+    for (; d + 16u <= n; d += 16u) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + d +  0u), vld1q_f32(b + d +  0u));
+        s1 = vfmaq_f32(s1, vld1q_f32(a + d +  4u), vld1q_f32(b + d +  4u));
+        s2 = vfmaq_f32(s2, vld1q_f32(a + d +  8u), vld1q_f32(b + d +  8u));
+        s3 = vfmaq_f32(s3, vld1q_f32(a + d + 12u), vld1q_f32(b + d + 12u));
+    }
+    for (; d + 4u <= n; d += 4u) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + d), vld1q_f32(b + d));
+    }
+    float sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+    for (; d < n; d++) sum += a[d] * b[d];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (uint32_t d = 0u; d < n; d++) sum += a[d] * b[d];
+    return sum;
+#endif
+}
+
+static inline void coh2_axpy_f32(float *dst, const float *src, float a, uint32_t n) {
+#if defined(__aarch64__)
+    const float32x4_t av = vdupq_n_f32(a);
+    uint32_t d = 0u;
+    for (; d + 16u <= n; d += 16u) {
+        vst1q_f32(dst + d +  0u, vfmaq_f32(vld1q_f32(dst + d +  0u), av, vld1q_f32(src + d +  0u)));
+        vst1q_f32(dst + d +  4u, vfmaq_f32(vld1q_f32(dst + d +  4u), av, vld1q_f32(src + d +  4u)));
+        vst1q_f32(dst + d +  8u, vfmaq_f32(vld1q_f32(dst + d +  8u), av, vld1q_f32(src + d +  8u)));
+        vst1q_f32(dst + d + 12u, vfmaq_f32(vld1q_f32(dst + d + 12u), av, vld1q_f32(src + d + 12u)));
+    }
+    for (; d + 4u <= n; d += 4u) {
+        vst1q_f32(dst + d, vfmaq_f32(vld1q_f32(dst + d), av, vld1q_f32(src + d)));
+    }
+    for (; d < n; d++) dst[d] += a * src[d];
+#else
+    for (uint32_t d = 0u; d < n; d++) dst[d] += a * src[d];
+#endif
+}
+
+static inline void coh2_add_inplace_f32(float *dst, const float *src, size_t n) {
+#if defined(__aarch64__)
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        vst1q_f32(dst + i +  0u, vaddq_f32(vld1q_f32(dst + i +  0u), vld1q_f32(src + i +  0u)));
+        vst1q_f32(dst + i +  4u, vaddq_f32(vld1q_f32(dst + i +  4u), vld1q_f32(src + i +  4u)));
+        vst1q_f32(dst + i +  8u, vaddq_f32(vld1q_f32(dst + i +  8u), vld1q_f32(src + i +  8u)));
+        vst1q_f32(dst + i + 12u, vaddq_f32(vld1q_f32(dst + i + 12u), vld1q_f32(src + i + 12u)));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+    }
+    for (; i < n; i++) dst[i] += src[i];
+#else
+    for (size_t i = 0u; i < n; i++) dst[i] += src[i];
+#endif
+}
+
+static inline void coh2_add_scaled_f32(float *dst, const float *src, float scale, size_t n) {
+#if defined(__aarch64__)
+    const float32x4_t sv = vdupq_n_f32(scale);
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        vst1q_f32(dst + i +  0u, vfmaq_f32(vld1q_f32(dst + i +  0u), sv, vld1q_f32(src + i +  0u)));
+        vst1q_f32(dst + i +  4u, vfmaq_f32(vld1q_f32(dst + i +  4u), sv, vld1q_f32(src + i +  4u)));
+        vst1q_f32(dst + i +  8u, vfmaq_f32(vld1q_f32(dst + i +  8u), sv, vld1q_f32(src + i +  8u)));
+        vst1q_f32(dst + i + 12u, vfmaq_f32(vld1q_f32(dst + i + 12u), sv, vld1q_f32(src + i + 12u)));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        vst1q_f32(dst + i, vfmaq_f32(vld1q_f32(dst + i), sv, vld1q_f32(src + i)));
+    }
+    for (; i < n; i++) dst[i] += scale * src[i];
+#else
+    for (size_t i = 0u; i < n; i++) dst[i] += scale * src[i];
+#endif
+}
+
+static inline void coh2_mul_add_vec_f32(float *dst, const float *a, const float *b, uint32_t n) {
+#if defined(__aarch64__)
+    uint32_t d = 0u;
+    for (; d + 16u <= n; d += 16u) {
+        vst1q_f32(dst + d +  0u, vfmaq_f32(vld1q_f32(dst + d +  0u), vld1q_f32(a + d +  0u), vld1q_f32(b + d +  0u)));
+        vst1q_f32(dst + d +  4u, vfmaq_f32(vld1q_f32(dst + d +  4u), vld1q_f32(a + d +  4u), vld1q_f32(b + d +  4u)));
+        vst1q_f32(dst + d +  8u, vfmaq_f32(vld1q_f32(dst + d +  8u), vld1q_f32(a + d +  8u), vld1q_f32(b + d +  8u)));
+        vst1q_f32(dst + d + 12u, vfmaq_f32(vld1q_f32(dst + d + 12u), vld1q_f32(a + d + 12u), vld1q_f32(b + d + 12u)));
+    }
+    for (; d + 4u <= n; d += 4u) {
+        vst1q_f32(dst + d, vfmaq_f32(vld1q_f32(dst + d), vld1q_f32(a + d), vld1q_f32(b + d)));
+    }
+    for (; d < n; d++) dst[d] += a[d] * b[d];
+#else
+    for (uint32_t d = 0u; d < n; d++) dst[d] += a[d] * b[d];
+#endif
 }
 
 static void coh2_rmsnorm_per_head(float *x,
@@ -475,43 +674,73 @@ static void coh2_rmsnorm_per_head(float *x,
     q4_aud_rmsnorm(x, gamma, x, rows, head_dim, eps);
 }
 
-/* Standard 2D Conv: [C_in, H, W] -> [C_out, H_o, W_o], k=3, s=2, p=1 + optional SiLU */
-static void coh2_conv2d_k3s2p1(const float *in,
-                               uint32_t c_in, uint32_t h_in, uint32_t w_in,
-                               const float *w, const float *b,
-                               uint32_t c_out, bool depthwise, bool apply_silu,
-                               float *out, uint32_t h_out, uint32_t w_out) {
-    for (uint32_t oc = 0u; oc < c_out; oc++) {
-        const float bv = b ? b[oc] : 0.0f;
-        const uint32_t ic_start = depthwise ? oc : 0u;
-        const uint32_t ic_end   = depthwise ? (oc + 1u) : c_in;
-        const uint32_t w_c_in   = depthwise ? 1u : c_in;
-        const float *w_oc = w + (size_t)oc * w_c_in * 9u;
-        float *o_oc = out + (size_t)oc * h_out * w_out;
+/* Parallel 2D Conv: [C_in, H, W] -> [C_out, H_o, W_o], k=3, s=2, p=1 + optional NEON SiLU */
+typedef struct coh2_conv2d_ctx_s {
+    const float *in;
+    const float *w;
+    const float *b;
+    float       *out;
+    uint32_t     c_in;
+    uint32_t     h_in;
+    uint32_t     w_in;
+    uint32_t     c_out;
+    uint32_t     h_out;
+    uint32_t     w_out;
+    bool         depthwise;
+} coh2_conv2d_ctx_t;
 
-        for (uint32_t oh = 0u; oh < h_out; oh++) {
+static void coh2_conv2d_worker(void *vctx, int tid, int nt) {
+    const coh2_conv2d_ctx_t *p = (const coh2_conv2d_ctx_t *)vctx;
+    const uint32_t oc0 = (uint32_t)(((uint64_t)p->c_out * (uint64_t)tid) / (uint64_t)nt);
+    const uint32_t oc1 = (uint32_t)(((uint64_t)p->c_out * (uint64_t)(tid + 1)) / (uint64_t)nt);
+    for (uint32_t oc = oc0; oc < oc1; oc++) {
+        const float bv = p->b ? p->b[oc] : 0.0f;
+        const uint32_t ic_start = p->depthwise ? oc : 0u;
+        const uint32_t ic_end   = p->depthwise ? (oc + 1u) : p->c_in;
+        const uint32_t w_c_in   = p->depthwise ? 1u : p->c_in;
+        const float *w_oc = p->w + (size_t)oc * w_c_in * 9u;
+        float *o_oc = p->out + (size_t)oc * p->h_out * p->w_out;
+
+        for (uint32_t oh = 0u; oh < p->h_out; oh++) {
             const int ih0 = (int)oh * 2 - 1;
-            for (uint32_t ow = 0u; ow < w_out; ow++) {
+            float *o_row = o_oc + (size_t)oh * p->w_out;
+            for (uint32_t ow = 0u; ow < p->w_out; ow++) {
                 const int iw0 = (int)ow * 2 - 1;
                 float acc = bv;
                 for (uint32_t ic = ic_start; ic < ic_end; ic++) {
-                    const float *in_ic = in + (size_t)ic * h_in * w_in;
-                    const float *wk    = w_oc + (size_t)(depthwise ? 0u : ic) * 9u;
+                    const float *in_ic = p->in + (size_t)ic * p->h_in * p->w_in;
+                    const float *wk    = w_oc + (size_t)(p->depthwise ? 0u : ic) * 9u;
                     for (int kh = 0; kh < 3; kh++) {
                         const int ih = ih0 + kh;
-                        if (ih < 0 || ih >= (int)h_in) continue;
-                        const float *in_row = in_ic + (size_t)ih * w_in;
+                        if (ih < 0 || ih >= (int)p->h_in) continue;
+                        const float *in_row = in_ic + (size_t)ih * p->w_in;
                         for (int kw = 0; kw < 3; kw++) {
                             const int iw = iw0 + kw;
-                            if (iw < 0 || iw >= (int)w_in) continue;
+                            if (iw < 0 || iw >= (int)p->w_in) continue;
                             acc += in_row[iw] * wk[kh * 3 + kw];
                         }
                     }
                 }
-                if (apply_silu) acc = acc / (1.0f + expf(-acc));
-                o_oc[(size_t)oh * w_out + ow] = acc;
+                o_row[ow] = acc;
             }
         }
+    }
+}
+
+static void coh2_conv2d_k3s2p1(const float *in,
+                               uint32_t c_in, uint32_t h_in, uint32_t w_in,
+                               const float *w, const float *b,
+                               uint32_t c_out, bool depthwise, bool apply_silu,
+                               float *out, uint32_t h_out, uint32_t w_out,
+                               int n_threads) {
+    coh2_conv2d_ctx_t ctx = { in, w, b, out, c_in, h_in, w_in, c_out, h_out, w_out, depthwise };
+    if (n_threads > 1 && c_out >= 4u && (size_t)c_out * h_out * w_out >= 16384u) {
+        q4_aud_parallel_for(coh2_conv2d_worker, &ctx, n_threads);
+    } else {
+        coh2_conv2d_worker(&ctx, 0, 1);
+    }
+    if (apply_silu) {
+        q4_aud_silu_inplace(out, (size_t)c_out * h_out * w_out);
     }
 }
 
@@ -563,7 +792,7 @@ static int coh2_run_pre_encode(const q4_asr_cohere2_ctx_t *ctx,
                                float **out_enc,     /* [T_out, enc_dim] */
                                uint32_t *out_T) {
     const coh2_cfg_t *c = &ctx->cfg;
-    const q4_audio_file_t *f = ctx->file;
+    const coh2_cache_t *cc = &ctx->cache;
     const uint32_t F0 = c->n_mel_bins;
     const uint32_t C  = c->subsampling_conv_ch;
 
@@ -572,6 +801,12 @@ static int coh2_run_pre_encode(const q4_asr_cohere2_ctx_t *ctx,
     if (c->subsampling_factor <= 2u)      n_stages = 1u;
     else if (c->subsampling_factor <= 4u) n_stages = 2u;
     else                                  n_stages = 3u;
+
+    if (!cc->pre_w0 || !cc->pre_out_w || !cc->pre_out_data ||
+        (n_stages >= 2u && (!cc->pre_w2 || !cc->pre_w3)) ||
+        (n_stages >= 3u && (!cc->pre_w5 || !cc->pre_w6))) {
+        return Q4_AUD_ERR_NOTFOUND;
+    }
 
     const uint32_t min_T0 = (1u << n_stages);
     const uint32_t T0 = (T_mel < min_T0) ? min_T0 : T_mel;
@@ -586,52 +821,35 @@ static int coh2_run_pre_encode(const q4_asr_cohere2_ctx_t *ctx,
     const uint32_t T3 = (n_stages >= 3u) ? ((T2 + 2u - 3u) / 2u + 1u) : T2;
     const uint32_t F3 = (n_stages >= 3u) ? ((F2 + 2u - 3u) / 2u + 1u) : F2;
 
-    float *w0 = NULL, *b0 = NULL, *w2 = NULL, *b2 = NULL, *w3 = NULL, *b3 = NULL;
-    float *w5 = NULL, *b5 = NULL, *w6 = NULL, *b6 = NULL;
+    float *y1  = (float *)calloc((size_t)C * T1 * F1, sizeof(float));
+    float *y2a = (n_stages >= 2u) ? (float *)calloc((size_t)C * T2 * F2, sizeof(float)) : NULL;
+    float *y2b = (n_stages >= 2u) ? (float *)calloc((size_t)C * T2 * F2, sizeof(float)) : NULL;
+    float *y3a = (n_stages >= 3u) ? (float *)calloc((size_t)C * T3 * F3, sizeof(float)) : NULL;
+    float *y3b = (n_stages >= 3u) ? (float *)calloc((size_t)C * T3 * F3, sizeof(float)) : NULL;
+    float *flt = (float *)malloc((size_t)T3 * C * F3 * sizeof(float));
+    float *enc = (float *)malloc((size_t)T3 * c->enc_dim * sizeof(float));
+
     int rc = Q4_AUD_OK;
-    if (rc == Q4_AUD_OK) rc = coh2_load_vec_f32(f, "enc.pre.conv0.w", C * 9u, &w0);
-    if (rc == Q4_AUD_OK) (void)coh2_load_vec_f32(f, "enc.pre.conv0.b", C, &b0);
-    if (n_stages >= 2u) {
-        if (rc == Q4_AUD_OK) rc = coh2_load_vec_f32(f, "enc.pre.conv2.w", C * 9u, &w2);
-        if (rc == Q4_AUD_OK) (void)coh2_load_vec_f32(f, "enc.pre.conv2.b", C, &b2);
-        if (rc == Q4_AUD_OK) rc = coh2_load_vec_f32(f, "enc.pre.conv3.w", C * C, &w3);
-        if (rc == Q4_AUD_OK) (void)coh2_load_vec_f32(f, "enc.pre.conv3.b", C, &b3);
-    }
-    if (n_stages >= 3u) {
-        if (rc == Q4_AUD_OK) rc = coh2_load_vec_f32(f, "enc.pre.conv5.w", C * 9u, &w5);
-        if (rc == Q4_AUD_OK) (void)coh2_load_vec_f32(f, "enc.pre.conv5.b", C, &b5);
-        if (rc == Q4_AUD_OK) rc = coh2_load_vec_f32(f, "enc.pre.conv6.w", C * C, &w6);
-        if (rc == Q4_AUD_OK) (void)coh2_load_vec_f32(f, "enc.pre.conv6.b", C, &b6);
-    }
-
-    float *y1  = (rc == Q4_AUD_OK) ? (float *)malloc((size_t)C * T1 * F1 * sizeof(float)) : NULL;
-    float *y2a = (rc == Q4_AUD_OK && n_stages >= 2u) ? (float *)malloc((size_t)C * T2 * F2 * sizeof(float)) : NULL;
-    float *y2b = (rc == Q4_AUD_OK && n_stages >= 2u) ? (float *)malloc((size_t)C * T2 * F2 * sizeof(float)) : NULL;
-    float *y3a = (rc == Q4_AUD_OK && n_stages >= 3u) ? (float *)malloc((size_t)C * T3 * F3 * sizeof(float)) : NULL;
-    float *y3b = (rc == Q4_AUD_OK && n_stages >= 3u) ? (float *)malloc((size_t)C * T3 * F3 * sizeof(float)) : NULL;
-    float *flt = (rc == Q4_AUD_OK) ? (float *)malloc((size_t)T3 * C * F3 * sizeof(float)) : NULL;
-    float *enc = (rc == Q4_AUD_OK) ? (float *)malloc((size_t)T3 * c->enc_dim * sizeof(float)) : NULL;
-
-    if (rc == Q4_AUD_OK && (!y1 || !flt || !enc ||
+    if (!y1 || !flt || !enc ||
         (n_stages >= 2u && (!y2a || !y2b)) ||
-        (n_stages >= 3u && (!y3a || !y3b)))) {
+        (n_stages >= 3u && (!y3a || !y3b))) {
         rc = Q4_AUD_ERR_OOM;
     }
 
     if (rc == Q4_AUD_OK) {
-        /* Stage 1 (2x): Conv2d(1, C, k=3, s=2, p=1) + SiLU */
-        coh2_conv2d_k3s2p1(in0, 1u, T0, F0, w0, b0, C, false, true, y1, T1, F1);
+        /* Stage 1 (2x): Conv2d(1, C, k=3, s=2, p=1) + parallel NEON SiLU */
+        coh2_conv2d_k3s2p1(in0, 1u, T0, F0, cc->pre_w0, cc->pre_b0, C, false, true, y1, T1, F1, ctx->n_threads);
         const float *final_y = y1;
         if (n_stages >= 2u) {
             /* Stage 2 (4x): DW Conv2d(C, C, k=3, s=2, p=1) -> PW 1x1 + SiLU */
-            coh2_conv2d_k3s2p1(y1, C, T1, F1, w2, b2, C, true, false, y2a, T2, F2);
-            coh2_conv2d_pw1x1_silu(y2a, C, T2, F2, w3, b3, y2b, ctx->n_threads);
+            coh2_conv2d_k3s2p1(y1, C, T1, F1, cc->pre_w2, cc->pre_b2, C, true, false, y2a, T2, F2, ctx->n_threads);
+            coh2_conv2d_pw1x1_silu(y2a, C, T2, F2, cc->pre_w3, cc->pre_b3, y2b, ctx->n_threads);
             final_y = y2b;
         }
         if (n_stages >= 3u) {
             /* Stage 3 (8x): DW Conv2d(C, C, k=3, s=2, p=1) -> PW 1x1 + SiLU */
-            coh2_conv2d_k3s2p1(y2b, C, T2, F2, w5, b5, C, true, false, y3a, T3, F3);
-            coh2_conv2d_pw1x1_silu(y3a, C, T3, F3, w6, b6, y3b, ctx->n_threads);
+            coh2_conv2d_k3s2p1(y2b, C, T2, F2, cc->pre_w5, cc->pre_b5, C, true, false, y3a, T3, F3, ctx->n_threads);
+            coh2_conv2d_pw1x1_silu(y3a, C, T3, F3, cc->pre_w6, cc->pre_b6, y3b, ctx->n_threads);
             final_y = y3b;
         }
 
@@ -645,11 +863,10 @@ static int coh2_run_pre_encode(const q4_asr_cohere2_ctx_t *ctx,
                        (size_t)F3 * sizeof(float));
             }
         }
-        rc = coh2_linear_named(f, "enc.pre.out.w", "enc.pre.out.b", flt, enc, T3, ctx->n_threads);
+        rc = coh2_linear_cached(cc->pre_out_w, cc->pre_out_data, cc->pre_out_b, flt, enc, T3, ctx->n_threads);
     }
 
-    free(in0); free(w0); free(b0); free(w2); free(b2); free(w3); free(b3);
-    free(w5); free(b5); free(w6); free(b6);
+    free(in0);
     free(y1); free(y2a); free(y2b); free(y3a); free(y3b); free(flt);
 
     if (rc != Q4_AUD_OK) { free(enc); return rc; }
@@ -658,33 +875,159 @@ static int coh2_run_pre_encode(const q4_asr_cohere2_ctx_t *ctx,
     return Q4_AUD_OK;
 }
 
-static int coh2_run_encoder_swiglu(const q4_asr_cohere2_ctx_t *ctx,
-                                   uint32_t l,
-                                   const char *ff_tag,
-                                   const float *x_norm,
-                                   float *gate_buf,
-                                   float *up_buf,
-                                   float *out_buf,
-                                   uint32_t T) {
-    const coh2_cfg_t *c = &ctx->cfg;
-    char w_g[64], b_g[64], w_u[64], b_u[64], w_d[64], b_d[64];
-    snprintf(w_g, sizeof(w_g), "enc.L%u.%s.gate.w", l, ff_tag);
-    snprintf(b_g, sizeof(b_g), "enc.L%u.%s.gate.b", l, ff_tag);
-    snprintf(w_u, sizeof(w_u), "enc.L%u.%s.up.w",   l, ff_tag);
-    snprintf(b_u, sizeof(b_u), "enc.L%u.%s.up.b",   l, ff_tag);
-    snprintf(w_d, sizeof(w_d), "enc.L%u.%s.down.w", l, ff_tag);
-    snprintf(b_d, sizeof(b_d), "enc.L%u.%s.down.b", l, ff_tag);
+static int coh2_run_encoder_swiglu_cached(const q4_audio_tensor_entry_t *gate_w, const uint8_t *gate_data, const float *gate_b,
+                                          const q4_audio_tensor_entry_t *up_w,   const uint8_t *up_data,   const float *up_b,
+                                          const q4_audio_tensor_entry_t *down_w, const uint8_t *down_data, const float *down_b,
+                                          const float *x_norm,
+                                          float *gate_buf,
+                                          float *up_buf,
+                                          float *out_buf,
+                                          uint32_t T,
+                                          uint32_t D,
+                                          uint32_t FFN,
+                                          int n_threads) {
+    if (!gate_w || !gate_data || !up_w || !up_data || !down_w || !down_data ||
+        gate_w->n_dims < 2u || up_w->n_dims < 2u || down_w->n_dims < 2u) {
+        return Q4_AUD_ERR_NOTFOUND;
+    }
+    if (gate_w->dims[1] == D && up_w->dims[1] == D) {
+        const uint8_t *w_gu[2]  = { gate_data, up_data };
+        const uint32_t qt_gu[2] = { gate_w->qtype, up_w->qtype };
+        const uint32_t n_gu[2]  = { gate_w->dims[0], up_w->dims[0] };
+        const float   *b_gu[2]  = { gate_b, up_b };
+        float         *y_gu[2]  = { gate_buf, up_buf };
+        q4_aud_gemm_multi(2u, w_gu, qt_gu, n_gu, b_gu, y_gu, T, D, x_norm, n_threads);
+    } else {
+        int rc = coh2_linear_cached(gate_w, gate_data, gate_b, x_norm, gate_buf, T, n_threads);
+        if (rc != Q4_AUD_OK) return rc;
+        rc = coh2_linear_cached(up_w, up_data, up_b, x_norm, up_buf, T, n_threads);
+        if (rc != Q4_AUD_OK) return rc;
+    }
 
-    int rc = coh2_linear_named(ctx->file, w_g, b_g, x_norm, gate_buf, T, ctx->n_threads);
-    if (rc != Q4_AUD_OK) return rc;
-    rc = coh2_linear_named(ctx->file, w_u, b_u, x_norm, up_buf, T, ctx->n_threads);
-    if (rc != Q4_AUD_OK) return rc;
-
-    const size_t n_inter = (size_t)T * c->enc_ffn_dim;
+    const size_t n_inter = (size_t)T * FFN;
     q4_aud_silu_inplace(gate_buf, n_inter);
+#if defined(__aarch64__)
+    size_t i = 0u;
+    for (; i + 16u <= n_inter; i += 16u) {
+        vst1q_f32(gate_buf + i +  0u, vmulq_f32(vld1q_f32(gate_buf + i +  0u), vld1q_f32(up_buf + i +  0u)));
+        vst1q_f32(gate_buf + i +  4u, vmulq_f32(vld1q_f32(gate_buf + i +  4u), vld1q_f32(up_buf + i +  4u)));
+        vst1q_f32(gate_buf + i +  8u, vmulq_f32(vld1q_f32(gate_buf + i +  8u), vld1q_f32(up_buf + i +  8u)));
+        vst1q_f32(gate_buf + i + 12u, vmulq_f32(vld1q_f32(gate_buf + i + 12u), vld1q_f32(up_buf + i + 12u)));
+    }
+    for (; i + 4u <= n_inter; i += 4u) {
+        vst1q_f32(gate_buf + i, vmulq_f32(vld1q_f32(gate_buf + i), vld1q_f32(up_buf + i)));
+    }
+    for (; i < n_inter; i++) gate_buf[i] *= up_buf[i];
+#else
     for (size_t i = 0u; i < n_inter; i++) gate_buf[i] *= up_buf[i];
+#endif
 
-    return coh2_linear_named(ctx->file, w_d, b_d, gate_buf, out_buf, T, ctx->n_threads);
+    return coh2_linear_cached(down_w, down_data, down_b, gate_buf, out_buf, T, n_threads);
+}
+
+typedef struct coh2_enc_mhsa_ctx_s {
+    const float *q_buf;
+    const float *k_buf;
+    const float *v_buf;
+    float       *ctx_b;
+    float       *scores_all;
+    uint32_t     T;
+    uint32_t     D;
+    uint32_t     H;
+    uint32_t     HD;
+    size_t       td;
+    float        attn_scale;
+} coh2_enc_mhsa_ctx_t;
+
+static void coh2_enc_mhsa_worker(void *vctx, int tid, int nt) {
+    const coh2_enc_mhsa_ctx_t *s = (const coh2_enc_mhsa_ctx_t *)vctx;
+    float *scores = s->scores_all + (size_t)tid * s->T;
+    const uint32_t T  = s->T;
+    const uint32_t D  = s->D;
+    const uint32_t HD = s->HD;
+    const float    sc = s->attn_scale;
+
+    for (uint32_t h = (uint32_t)tid; h < s->H; h += (uint32_t)nt) {
+        const uint32_t hoff = h * HD;
+        for (uint32_t ti = 0u; ti < T; ti++) {
+            const size_t q_off = (size_t)ti * D + hoff;
+            if (q_off + HD > s->td) break;
+            const float *qt = s->q_buf + q_off;
+            for (uint32_t tj = 0u; tj < T; tj++) {
+                const size_t k_off = (size_t)tj * D + hoff;
+                if (k_off + HD > s->td) { scores[tj] = 0.0f; continue; }
+                scores[tj] = coh2_dot_f32(qt, s->k_buf + k_off, HD) * sc;
+            }
+            q4_aud_softmax_inplace(scores, T);
+            float *dst = s->ctx_b + q_off;
+            memset(dst, 0, (size_t)HD * sizeof(float));
+            for (uint32_t tj = 0u; tj < T; tj++) {
+                const size_t v_off = (size_t)tj * D + hoff;
+                if (v_off + HD > s->td) continue;
+                coh2_axpy_f32(dst, s->v_buf + v_off, scores[tj], HD);
+            }
+        }
+    }
+}
+
+typedef struct coh2_glu_ctx_s {
+    const float *pw1_b;
+    float       *out;
+    uint32_t     T;
+    uint32_t     D;
+    size_t       td;
+} coh2_glu_ctx_t;
+
+static void coh2_glu_worker(void *vctx, int tid, int nt) {
+    const coh2_glu_ctx_t *g = (const coh2_glu_ctx_t *)vctx;
+    const uint32_t t0 = (uint32_t)(((uint64_t)g->T * (uint64_t)tid) / (uint64_t)nt);
+    const uint32_t t1 = (uint32_t)(((uint64_t)g->T * (uint64_t)(tid + 1)) / (uint64_t)nt);
+    const uint32_t D  = g->D;
+    for (uint32_t ti = t0; ti < t1; ti++) {
+        const size_t t_off = (size_t)ti * D;
+        if (t_off + D > g->td) break;
+        const float *src = g->pw1_b + 2u * t_off;
+        float *dst = g->out + t_off;
+        for (uint32_t d = 0u; d < D; d++) {
+            dst[d] = src[d] / (1.0f + expf(-src[d + D]));
+        }
+    }
+}
+
+typedef struct coh2_dw1d_ctx_s {
+    const float *in;    /* [T, D] */
+    const float *dw_wt; /* transposed [K, D] */
+    const float *dw_b;  /* [D] or NULL */
+    float       *out;   /* [T, D] */
+    uint32_t     T;
+    uint32_t     D;
+    uint32_t     K;
+    int          pad_k;
+    size_t       td;
+} coh2_dw1d_ctx_t;
+
+static void coh2_dw1d_worker(void *vctx, int tid, int nt) {
+    const coh2_dw1d_ctx_t *p = (const coh2_dw1d_ctx_t *)vctx;
+    const uint32_t t0 = (uint32_t)(((uint64_t)p->T * (uint64_t)tid) / (uint64_t)nt);
+    const uint32_t t1 = (uint32_t)(((uint64_t)p->T * (uint64_t)(tid + 1)) / (uint64_t)nt);
+    const uint32_t D  = p->D;
+    const uint32_t K  = p->K;
+    for (uint32_t ti = t0; ti < t1; ti++) {
+        const size_t t_off = (size_t)ti * D;
+        if (t_off + D > p->td) break;
+        float *out_t = p->out + t_off;
+        if (p->dw_b) memcpy(out_t, p->dw_b, (size_t)D * sizeof(float));
+        else         memset(out_t, 0, (size_t)D * sizeof(float));
+        for (uint32_t k = 0u; k < K; k++) {
+            const int src_t = (int)ti + (int)k - p->pad_k;
+            if (src_t >= 0 && src_t < (int)p->T) {
+                const size_t s_off = (size_t)src_t * D;
+                if (s_off + D <= p->td) {
+                    coh2_mul_add_vec_f32(out_t, p->in + s_off, p->dw_wt + (size_t)k * D, D);
+                }
+            }
+        }
+    }
 }
 
 static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
@@ -693,7 +1036,10 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
                             float **out_enc,
                             uint32_t *out_T) {
     const coh2_cfg_t *c = &ctx->cfg;
-    const q4_audio_file_t *f = ctx->file;
+    const coh2_cache_t *cc = &ctx->cache;
+    if (!cc->ready || (c->enc_layers > 0u && (!cc->enc_layers || cc->n_enc_layers < c->enc_layers))) {
+        return Q4_AUD_ERR_NOTFOUND;
+    }
 
     float *x = NULL;
     uint32_t T = 0u;
@@ -716,22 +1062,25 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
     }
     const size_t td = (size_t)T * (size_t)D;
 
-    float *xn     = (float *)malloc(td * sizeof(float));
-    float *tmp_d  = (float *)malloc(td * sizeof(float));
-    float *q_buf  = (float *)malloc(td * sizeof(float));
-    float *k_buf  = (float *)malloc(td * sizeof(float));
-    float *v_buf  = (float *)malloc(td * sizeof(float));
-    float *ctx_b  = (float *)malloc(td * sizeof(float));
-    float *scores = (float *)malloc((size_t)T * sizeof(float));
-    float *gate_b = (float *)malloc((size_t)T * FFN * sizeof(float));
-    float *up_b   = (float *)malloc((size_t)T * FFN * sizeof(float));
-    float *pw1_b  = (float *)malloc((2u * td) * sizeof(float));
-    float *dw_b   = (float *)malloc(td * sizeof(float));
+    int nt_mhsa = (ctx->n_threads > 8) ? 8 : ((ctx->n_threads < 1) ? 1 : ctx->n_threads);
+    if ((uint32_t)nt_mhsa > H) nt_mhsa = (int)H;
+
+    float *xn         = (float *)malloc(td * sizeof(float));
+    float *tmp_d      = (float *)malloc(td * sizeof(float));
+    float *q_buf      = (float *)malloc(td * sizeof(float));
+    float *k_buf      = (float *)malloc(td * sizeof(float));
+    float *v_buf      = (float *)malloc(td * sizeof(float));
+    float *ctx_b      = (float *)malloc(td * sizeof(float));
+    float *scores_all = (float *)malloc((size_t)nt_mhsa * T * sizeof(float));
+    float *gate_b     = (float *)malloc((size_t)T * FFN * sizeof(float));
+    float *up_b       = (float *)malloc((size_t)T * FFN * sizeof(float));
+    float *pw1_b      = (float *)malloc((2u * td) * sizeof(float));
+    float *dw_b       = (float *)malloc(td * sizeof(float));
 
     if (!xn || !tmp_d || !q_buf || !k_buf || !v_buf || !ctx_b ||
-        !scores || !gate_b || !up_b || !pw1_b || !dw_b) {
+        !scores_all || !gate_b || !up_b || !pw1_b || !dw_b) {
         free(x); free(xn); free(tmp_d); free(q_buf); free(k_buf); free(v_buf);
-        free(ctx_b); free(scores); free(gate_b); free(up_b); free(pw1_b); free(dw_b);
+        free(ctx_b); free(scores_all); free(gate_b); free(up_b); free(pw1_b); free(dw_b);
         return Q4_AUD_ERR_OOM;
     }
 
@@ -739,155 +1088,107 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
     const int   pad_k      = (int)(K / 2u);
 
     for (uint32_t l = 0u; l < c->enc_layers && rc == Q4_AUD_OK; l++) {
-        char nm[64], n2[64];
-        float *nw = NULL;
+        const coh2_enc_layer_t *L = &cc->enc_layers[l];
 
-        /* 1. Half-step SwiGLU ff1 */
-        snprintf(nm, sizeof(nm), "enc.L%u.norm_ff1", l);
-        (void)coh2_load_vec_f32(f, nm, D, &nw);
-        q4_aud_rmsnorm(x, nw, xn, T, D, eps);
-        free(nw); nw = NULL;
+        /* 1. Half-step SwiGLU ff1 (shared-A gate+up GEMM + NEON scaled residual) */
+        q4_aud_rmsnorm(x, L->norm_ff1, xn, T, D, eps);
 
-        rc = coh2_run_encoder_swiglu(ctx, l, "ff1", xn, gate_b, up_b, tmp_d, T);
+        rc = coh2_run_encoder_swiglu_cached(
+            L->ff1_gate_w, L->ff1_gate_data, L->ff1_gate_b,
+            L->ff1_up_w,   L->ff1_up_data,   L->ff1_up_b,
+            L->ff1_down_w, L->ff1_down_data, L->ff1_down_b,
+            xn, gate_b, up_b, tmp_d, T, D, FFN, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        for (size_t i = 0u; i < (size_t)T * D; i++) x[i] += fsc * tmp_d[i];
+        coh2_add_scaled_f32(x, tmp_d, fsc, td);
 
-        /* 2. Multi-Head Self-Attention (per-head QK-RMSNorm -> NeoX RoPE -> bidirectional SDPA) */
-        snprintf(nm, sizeof(nm), "enc.L%u.norm_attn", l);
-        (void)coh2_load_vec_f32(f, nm, D, &nw);
-        q4_aud_rmsnorm(x, nw, xn, T, D, eps);
-        free(nw); nw = NULL;
+        /* 2. Multi-Head Self-Attention (shared-A QKV GEMM + per-head QK-RMSNorm + parallel SDPA) */
+        q4_aud_rmsnorm(x, L->norm_attn, xn, T, D, eps);
 
-        snprintf(nm, sizeof(nm), "enc.L%u.attn.q.w", l);
-        rc = coh2_linear_named(f, nm, NULL, xn, q_buf, T, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
-        snprintf(nm, sizeof(nm), "enc.L%u.attn.k.w", l);
-        rc = coh2_linear_named(f, nm, NULL, xn, k_buf, T, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
-        snprintf(nm, sizeof(nm), "enc.L%u.attn.v.w", l);
-        rc = coh2_linear_named(f, nm, NULL, xn, v_buf, T, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
+        if (!L->attn_q_w || !L->attn_q_data || !L->attn_k_w || !L->attn_k_data ||
+            !L->attn_v_w || !L->attn_v_data || L->attn_q_w->n_dims < 2u ||
+            L->attn_k_w->n_dims < 2u || L->attn_v_w->n_dims < 2u) {
+            rc = Q4_AUD_ERR_NOTFOUND;
+            break;
+        }
+        if (L->attn_q_w->dims[1] == D && L->attn_k_w->dims[1] == D && L->attn_v_w->dims[1] == D) {
+            const uint8_t *w_qkv[3]  = { L->attn_q_data, L->attn_k_data, L->attn_v_data };
+            const uint32_t qt_qkv[3] = { L->attn_q_w->qtype, L->attn_k_w->qtype, L->attn_v_w->qtype };
+            const uint32_t n_qkv[3]  = { L->attn_q_w->dims[0], L->attn_k_w->dims[0], L->attn_v_w->dims[0] };
+            const float   *b_qkv[3]  = { NULL, NULL, NULL };
+            float         *y_qkv[3]  = { q_buf, k_buf, v_buf };
+            q4_aud_gemm_multi(3u, w_qkv, qt_qkv, n_qkv, b_qkv, y_qkv, T, D, xn, ctx->n_threads);
+        } else {
+            rc = coh2_linear_cached(L->attn_q_w, L->attn_q_data, NULL, xn, q_buf, T, ctx->n_threads);
+            if (rc != Q4_AUD_OK) break;
+            rc = coh2_linear_cached(L->attn_k_w, L->attn_k_data, NULL, xn, k_buf, T, ctx->n_threads);
+            if (rc != Q4_AUD_OK) break;
+            rc = coh2_linear_cached(L->attn_v_w, L->attn_v_data, NULL, xn, v_buf, T, ctx->n_threads);
+            if (rc != Q4_AUD_OK) break;
+        }
 
-        float *qn = NULL, *kn = NULL;
-        snprintf(nm, sizeof(nm), "enc.L%u.attn.q_norm", l);
-        (void)coh2_load_vec_f32(f, nm, HD, &qn);
-        snprintf(nm, sizeof(nm), "enc.L%u.attn.k_norm", l);
-        (void)coh2_load_vec_f32(f, nm, HD, &kn);
-        if (qn) coh2_rmsnorm_per_head(q_buf, qn, T, H, HD, eps);
-        if (kn) coh2_rmsnorm_per_head(k_buf, kn, T, H, HD, eps);
-        free(qn); free(kn);
+        if (L->attn_q_norm) coh2_rmsnorm_per_head(q_buf, L->attn_q_norm, T, H, HD, eps);
+        if (L->attn_k_norm) coh2_rmsnorm_per_head(k_buf, L->attn_k_norm, T, H, HD, eps);
 
         q4_aud_apply_rope_neox(q_buf, T, 0u, H, HD, c->rope_theta);
         q4_aud_apply_rope_neox(k_buf, T, 0u, H, HD, c->rope_theta);
 
-        memset(ctx_b, 0, td * sizeof(float));
-        for (uint32_t h = 0u; h < H; h++) {
-            const uint32_t hoff = h * HD;
-            for (uint32_t ti = 0u; ti < T; ti++) {
-                const size_t q_off = (size_t)ti * D + hoff;
-                if (q_off + HD > td) break;
-                const float *qt = q_buf + q_off;
-                for (uint32_t tj = 0u; tj < T; tj++) {
-                    const size_t k_off = (size_t)tj * D + hoff;
-                    if (k_off + HD > td) { scores[tj] = 0.0f; continue; }
-                    const float *kt = k_buf + k_off;
-                    float dot = 0.0f;
-                    for (uint32_t d = 0u; d < HD; d++) dot += qt[d] * kt[d];
-                    scores[tj] = dot * attn_scale;
-                }
-                q4_aud_softmax_inplace(scores, T);
-                float *dst = ctx_b + q_off;
-                for (uint32_t tj = 0u; tj < T; tj++) {
-                    const size_t v_off = (size_t)tj * D + hoff;
-                    if (v_off + HD > td) continue;
-                    const float p = scores[tj];
-                    const float *vt = v_buf + v_off;
-                    for (uint32_t d = 0u; d < HD; d++) dst[d] += p * vt[d];
-                }
-            }
+        coh2_enc_mhsa_ctx_t mc = {
+            q_buf, k_buf, v_buf, ctx_b, scores_all, T, D, H, HD, td, attn_scale
+        };
+        if (nt_mhsa > 1 && T >= 8u) {
+            q4_aud_parallel_for(coh2_enc_mhsa_worker, &mc, nt_mhsa);
+        } else {
+            coh2_enc_mhsa_worker(&mc, 0, 1);
         }
 
-        snprintf(nm, sizeof(nm), "enc.L%u.attn.o.w", l);
-        snprintf(n2, sizeof(n2), "enc.L%u.attn.o.b", l);
-        rc = coh2_linear_named(f, nm, n2, ctx_b, tmp_d, T, ctx->n_threads);
+        rc = coh2_linear_cached(L->attn_o_w, L->attn_o_data, L->attn_o_b, ctx_b, tmp_d, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        for (size_t i = 0u; i < td; i++) x[i] += tmp_d[i];
+        coh2_add_inplace_f32(x, tmp_d, td);
 
-        /* 3. Conformer Conv Module: norm -> pw1 -> GLU -> folded DW Conv1D(k=9) -> SiLU -> pw2 */
-        snprintf(nm, sizeof(nm), "enc.L%u.norm_conv", l);
-        (void)coh2_load_vec_f32(f, nm, D, &nw);
-        q4_aud_rmsnorm(x, nw, xn, T, D, eps);
-        free(nw); nw = NULL;
+        /* 3. Conformer Conv Module: norm -> pw1 -> parallel GLU -> parallel unit-stride NEON DW1D -> SiLU -> pw2 */
+        q4_aud_rmsnorm(x, L->norm_conv, xn, T, D, eps);
 
-        snprintf(nm, sizeof(nm), "enc.L%u.conv_pw1.w", l);
-        snprintf(n2, sizeof(n2), "enc.L%u.conv_pw1.b", l);
-        rc = coh2_linear_named(f, nm, n2, xn, pw1_b, T, ctx->n_threads);
+        rc = coh2_linear_cached(L->conv_pw1_w, L->conv_pw1_data, L->conv_pw1_b, xn, pw1_b, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
 
-        /* GLU: first half D * sigmoid(second half D) */
-        for (uint32_t ti = 0u; ti < T; ti++) {
-            const size_t t_off = (size_t)ti * D;
-            if (t_off + D > td) break;
-            const float *src = pw1_b + 2u * t_off;
-            float *dst = tmp_d + t_off;
-            for (uint32_t d = 0u; d < D; d++) {
-                dst[d] = src[d] / (1.0f + expf(-src[d + D]));
-            }
+        coh2_glu_ctx_t gc = { pw1_b, tmp_d, T, D, td };
+        if (ctx->n_threads > 1 && T >= 8u && td >= 8192u) {
+            q4_aud_parallel_for(coh2_glu_worker, &gc, ctx->n_threads);
+        } else {
+            coh2_glu_worker(&gc, 0, 1);
         }
 
-        /* Folded depthwise Conv1D (k=9, pad=4, zero runtime BN!) + SiLU */
-        float *dw_w = NULL, *dw_bias = NULL;
-        snprintf(nm, sizeof(nm), "enc.L%u.conv_dw.w", l);
-        rc = coh2_load_vec_f32(f, nm, D * K, &dw_w);
-        if (rc != Q4_AUD_OK) break;
-        snprintf(nm, sizeof(nm), "enc.L%u.conv_dw.b", l);
-        (void)coh2_load_vec_f32(f, nm, D, &dw_bias);
-
-        for (uint32_t ti = 0u; ti < T; ti++) {
-            const size_t t_off = (size_t)ti * D;
-            if (t_off + D > td) break;
-            float *out_t = dw_b + t_off;
-            for (uint32_t d = 0u; d < D; d++) {
-                const float *wk = dw_w + (size_t)d * K;
-                float acc = dw_bias ? dw_bias[d] : 0.0f;
-                for (uint32_t k = 0u; k < K; k++) {
-                    const int src_t = (int)ti + (int)k - pad_k;
-                    if (src_t >= 0 && src_t < (int)T) {
-                        const size_t s_off = (size_t)src_t * D + d;
-                        if (s_off < td) acc += tmp_d[s_off] * wk[k];
-                    }
-                }
-                out_t[d] = acc / (1.0f + expf(-acc)); /* SiLU */
-            }
+        if (!L->conv_dw_wt) { rc = Q4_AUD_ERR_NOTFOUND; break; }
+        coh2_dw1d_ctx_t dc_ctx = { tmp_d, L->conv_dw_wt, L->conv_dw_b, dw_b, T, D, K, pad_k, td };
+        if (ctx->n_threads > 1 && T >= 8u && td >= 8192u) {
+            q4_aud_parallel_for(coh2_dw1d_worker, &dc_ctx, ctx->n_threads);
+        } else {
+            coh2_dw1d_worker(&dc_ctx, 0, 1);
         }
-        free(dw_w); free(dw_bias);
+        q4_aud_silu_inplace(dw_b, td);
 
-        snprintf(nm, sizeof(nm), "enc.L%u.conv_pw2.w", l);
-        snprintf(n2, sizeof(n2), "enc.L%u.conv_pw2.b", l);
-        rc = coh2_linear_named(f, nm, n2, dw_b, tmp_d, T, ctx->n_threads);
+        rc = coh2_linear_cached(L->conv_pw2_w, L->conv_pw2_data, L->conv_pw2_b, dw_b, tmp_d, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        for (size_t i = 0u; i < td; i++) x[i] += tmp_d[i];
+        coh2_add_inplace_f32(x, tmp_d, td);
 
         /* 4. Half-step SwiGLU ff2 */
-        snprintf(nm, sizeof(nm), "enc.L%u.norm_ff2", l);
-        (void)coh2_load_vec_f32(f, nm, D, &nw);
-        q4_aud_rmsnorm(x, nw, xn, T, D, eps);
-        free(nw); nw = NULL;
+        q4_aud_rmsnorm(x, L->norm_ff2, xn, T, D, eps);
 
-        rc = coh2_run_encoder_swiglu(ctx, l, "ff2", xn, gate_b, up_b, tmp_d, T);
+        rc = coh2_run_encoder_swiglu_cached(
+            L->ff2_gate_w, L->ff2_gate_data, L->ff2_gate_b,
+            L->ff2_up_w,   L->ff2_up_data,   L->ff2_up_b,
+            L->ff2_down_w, L->ff2_down_data, L->ff2_down_b,
+            xn, gate_b, up_b, tmp_d, T, D, FFN, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        for (size_t i = 0u; i < td; i++) x[i] += fsc * tmp_d[i];
+        coh2_add_scaled_f32(x, tmp_d, fsc, td);
     }
 
     if (rc == Q4_AUD_OK) {
-        float *fn = NULL;
-        (void)coh2_load_vec_f32(f, "enc.final_norm", D, &fn);
-        q4_aud_rmsnorm(x, fn, x, T, D, eps);
-        free(fn);
+        q4_aud_rmsnorm(x, cc->enc_final_norm, x, T, D, eps);
     }
 
     free(xn); free(tmp_d); free(q_buf); free(k_buf); free(v_buf);
-    free(ctx_b); free(scores); free(gate_b); free(up_b); free(pw1_b); free(dw_b);
+    free(ctx_b); free(scores_all); free(gate_b); free(up_b); free(pw1_b); free(dw_b);
 
     if (rc != Q4_AUD_OK) { free(x); return rc; }
     *out_enc = x;
@@ -911,6 +1212,53 @@ typedef struct coh2_dec_caches_s {
     float   *ca_v; /* [n_layers, T_enc,   ca_kv_dim] */
 } coh2_dec_caches_t;
 
+typedef struct coh2_dec_ws_s {
+    float *xn;
+    float *q;
+    float *k;
+    float *v;
+    float *att;
+    float *proj;
+    float *scores; /* [max_grp_chunk * max_sc] */
+    float *gate;
+    float *up;
+    uint32_t max_sc;
+} coh2_dec_ws_t;
+
+static bool coh2_dec_ws_alloc(coh2_dec_ws_t *ws, const coh2_cfg_t *c, uint32_t max_sc) {
+    memset(ws, 0, sizeof(*ws));
+    const uint32_t D      = c->dec_dim;
+    const uint32_t Q_DIM  = c->dec_heads * c->dec_head_dim;
+    const uint32_t SA_DIM = c->dec_kv_heads * c->dec_head_dim;
+    const uint32_t FFN    = c->dec_ffn_dim;
+    const uint32_t sc_len = (max_sc > 0u) ? max_sc : 1u;
+    ws->xn     = (float *)malloc((size_t)D * sizeof(float));
+    ws->q      = (float *)malloc((size_t)Q_DIM * sizeof(float));
+    ws->k      = (float *)malloc((size_t)SA_DIM * sizeof(float));
+    ws->v      = (float *)malloc((size_t)SA_DIM * sizeof(float));
+    ws->att    = (float *)malloc((size_t)Q_DIM * sizeof(float));
+    ws->proj   = (float *)malloc((size_t)D * sizeof(float));
+    ws->scores = (float *)malloc((size_t)8u * sc_len * sizeof(float));
+    ws->gate   = (float *)malloc((size_t)FFN * sizeof(float));
+    ws->up     = (float *)malloc((size_t)FFN * sizeof(float));
+    if (!ws->xn || !ws->q || !ws->k || !ws->v || !ws->att ||
+        !ws->proj || !ws->scores || !ws->gate || !ws->up) {
+        free(ws->xn); free(ws->q); free(ws->k); free(ws->v); free(ws->att);
+        free(ws->proj); free(ws->scores); free(ws->gate); free(ws->up);
+        memset(ws, 0, sizeof(*ws));
+        return false;
+    }
+    ws->max_sc = sc_len;
+    return true;
+}
+
+static void coh2_dec_ws_free(coh2_dec_ws_t *ws) {
+    if (!ws) return;
+    free(ws->xn); free(ws->q); free(ws->k); free(ws->v); free(ws->att);
+    free(ws->proj); free(ws->scores); free(ws->gate); free(ws->up);
+    memset(ws, 0, sizeof(*ws));
+}
+
 static void coh2_dec_caches_free(coh2_dec_caches_t *dc) {
     if (!dc) return;
     free(dc->sa_k); free(dc->sa_v);
@@ -918,69 +1266,129 @@ static void coh2_dec_caches_free(coh2_dec_caches_t *dc) {
     memset(dc, 0, sizeof(*dc));
 }
 
+static void coh2_dec_gqa_attend(const float *q,
+                                const float *k_base,
+                                const float *v_base,
+                                uint32_t seq_len,
+                                uint32_t H,
+                                uint32_t KVH,
+                                uint32_t HD,
+                                uint32_t kv_dim,
+                                float scale,
+                                float *scores,
+                                float *att) {
+    if (seq_len == 0u || H == 0u || KVH == 0u || HD == 0u || (size_t)KVH * HD > (size_t)kv_dim) {
+        return;
+    }
+    const uint32_t grp = ((H % KVH) == 0u) ? (H / KVH) : 1u;
+    if ((H % KVH) == 0u) {
+        for (uint32_t kvh = 0u; kvh < KVH; kvh++) {
+            const float *kh_base = k_base + (size_t)kvh * HD;
+            const float *vh_base = v_base + (size_t)kvh * HD;
+            const uint32_t h0 = kvh * grp;
+            for (uint32_t g0 = 0u; g0 < grp; g0 += 8u) {
+                uint32_t g_cnt = grp - g0;
+                if (g_cnt > 8u) g_cnt = 8u;
+                const float *qp[8];
+                float       *ap[8];
+                for (uint32_t gi = 0u; gi < g_cnt; gi++) {
+                    const uint32_t h = h0 + g0 + gi;
+                    qp[gi] = q   + (size_t)h * HD;
+                    ap[gi] = att + (size_t)h * HD;
+                    memset(ap[gi], 0, (size_t)HD * sizeof(float));
+                }
+                for (uint32_t t = 0u; t < seq_len; t++) {
+                    const float *kt = kh_base + (size_t)t * kv_dim;
+                    for (uint32_t gi = 0u; gi < g_cnt; gi++) {
+                        scores[(size_t)gi * seq_len + t] = coh2_dot_f32(qp[gi], kt, HD) * scale;
+                    }
+                }
+                for (uint32_t gi = 0u; gi < g_cnt; gi++) {
+                    q4_aud_softmax_inplace(scores + (size_t)gi * seq_len, seq_len);
+                }
+                for (uint32_t t = 0u; t < seq_len; t++) {
+                    const float *vt = vh_base + (size_t)t * kv_dim;
+                    for (uint32_t gi = 0u; gi < g_cnt; gi++) {
+                        coh2_axpy_f32(ap[gi], vt, scores[(size_t)gi * seq_len + t], HD);
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint32_t hd = 0u; hd < H; hd++) {
+            const uint32_t kvh = (uint32_t)(((uint64_t)hd * (uint64_t)KVH) / (uint64_t)H);
+            const float *qh = q + (size_t)hd * HD;
+            for (uint32_t t = 0u; t < seq_len; t++) {
+                scores[t] = coh2_dot_f32(qh, k_base + (size_t)t * kv_dim + (size_t)kvh * HD, HD) * scale;
+            }
+            q4_aud_softmax_inplace(scores, seq_len);
+            float *dst = att + (size_t)hd * HD;
+            memset(dst, 0, (size_t)HD * sizeof(float));
+            for (uint32_t t = 0u; t < seq_len; t++) {
+                coh2_axpy_f32(dst, v_base + (size_t)t * kv_dim + (size_t)kvh * HD, scores[t], HD);
+            }
+        }
+    }
+}
+
 static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
                          coh2_dec_caches_t *dc,
+                         coh2_dec_ws_t *ws,
                          float *h, /* [dec_dim], updated in-place */
                          uint32_t pos) {
     const coh2_cfg_t *c = &ctx->cfg;
-    const q4_audio_file_t *f = ctx->file;
+    const coh2_cache_t *cc = &ctx->cache;
+    if (!cc->ready || (c->dec_layers > 0u && (!cc->dec_layers || cc->n_dec_layers < c->dec_layers))) {
+        return Q4_AUD_ERR_NOTFOUND;
+    }
     const uint32_t D      = c->dec_dim;
     const uint32_t H      = c->dec_heads;
     const uint32_t KV_SA  = c->dec_kv_heads;
     const uint32_t KV_CA  = c->dec_ca_kv_heads;
     const uint32_t HD     = c->dec_head_dim;
-    const uint32_t Q_DIM  = H * HD;
-    const uint32_t SA_DIM = KV_SA * HD;
     const uint32_t FFN    = c->dec_ffn_dim;
     const float    eps    = c->rms_norm_eps;
     const float    scale  = 1.0f / sqrtf((float)HD);
-    const uint32_t sa_grp = (KV_SA > 0u) ? (H / KV_SA) : 1u;
-    const uint32_t ca_grp = (KV_CA > 0u) ? (H / KV_CA) : 1u;
-    const uint32_t max_sc = (dc->max_seq > dc->T_enc) ? dc->max_seq : dc->T_enc;
 
-    float *xn     = (float *)malloc((size_t)D * sizeof(float));
-    float *q      = (float *)malloc((size_t)Q_DIM * sizeof(float));
-    float *k      = (float *)malloc((size_t)SA_DIM * sizeof(float));
-    float *v      = (float *)malloc((size_t)SA_DIM * sizeof(float));
-    float *att    = (float *)malloc((size_t)Q_DIM * sizeof(float));
-    float *proj   = (float *)malloc((size_t)D * sizeof(float));
-    float *scores = (float *)malloc((size_t)max_sc * sizeof(float));
-    float *gate   = (float *)malloc((size_t)FFN * sizeof(float));
-    float *up     = (float *)malloc((size_t)FFN * sizeof(float));
-    if (!xn || !q || !k || !v || !att || !proj || !scores || !gate || !up) {
-        free(xn); free(q); free(k); free(v); free(att);
-        free(proj); free(scores); free(gate); free(up);
-        return Q4_AUD_ERR_OOM;
-    }
+    float *xn     = ws->xn;
+    float *q      = ws->q;
+    float *k      = ws->k;
+    float *v      = ws->v;
+    float *att    = ws->att;
+    float *proj   = ws->proj;
+    float *scores = ws->scores;
+    float *gate   = ws->gate;
+    float *up     = ws->up;
 
     int rc = Q4_AUD_OK;
     for (uint32_t l = 0u; l < c->dec_layers && rc == Q4_AUD_OK; l++) {
-        char nm[64];
-        float *nw = NULL, *qn = NULL, *kn = NULL;
+        const coh2_dec_layer_t *L = &cc->dec_layers[l];
 
-        /* 1. Causal GQA Self-Attention (per-head QK-RMSNorm -> NeoX RoPE) */
-        snprintf(nm, sizeof(nm), "dec.L%u.norm_sa", l);
-        (void)coh2_load_vec_f32(f, nm, D, &nw);
-        q4_aud_rmsnorm(h, nw, xn, 1u, D, eps);
-        free(nw); nw = NULL;
+        /* 1. Causal GQA Self-Attention (fused Q+K+V GEMV + per-head QK-RMSNorm -> NeoX RoPE) */
+        q4_aud_rmsnorm(h, L->norm_sa, xn, 1u, D, eps);
 
-        snprintf(nm, sizeof(nm), "dec.L%u.sa.q.w", l);
-        rc = coh2_linear_named(f, nm, NULL, xn, q, 1u, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
-        snprintf(nm, sizeof(nm), "dec.L%u.sa.k.w", l);
-        rc = coh2_linear_named(f, nm, NULL, xn, k, 1u, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
-        snprintf(nm, sizeof(nm), "dec.L%u.sa.v.w", l);
-        rc = coh2_linear_named(f, nm, NULL, xn, v, 1u, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
+        if (!L->sa_q_w || !L->sa_q_data || !L->sa_k_w || !L->sa_k_data ||
+            !L->sa_v_w || !L->sa_v_data || L->sa_q_w->n_dims < 2u ||
+            L->sa_k_w->n_dims < 2u || L->sa_v_w->n_dims < 2u) {
+            rc = Q4_AUD_ERR_NOTFOUND;
+            break;
+        }
+        if (L->sa_q_w->dims[1] == D && L->sa_k_w->dims[1] == D && L->sa_v_w->dims[1] == D) {
+            q4_aud_gemv_multi3(L->sa_q_data, L->sa_q_w->qtype, L->sa_q_w->dims[0], NULL, q,
+                               L->sa_k_data, L->sa_k_w->qtype, L->sa_k_w->dims[0], NULL, k,
+                               L->sa_v_data, L->sa_v_w->qtype, L->sa_v_w->dims[0], NULL, v,
+                               D, xn, ctx->n_threads);
+        } else {
+            rc = coh2_linear_cached(L->sa_q_w, L->sa_q_data, NULL, xn, q, 1u, ctx->n_threads);
+            if (rc != Q4_AUD_OK) break;
+            rc = coh2_linear_cached(L->sa_k_w, L->sa_k_data, NULL, xn, k, 1u, ctx->n_threads);
+            if (rc != Q4_AUD_OK) break;
+            rc = coh2_linear_cached(L->sa_v_w, L->sa_v_data, NULL, xn, v, 1u, ctx->n_threads);
+            if (rc != Q4_AUD_OK) break;
+        }
 
-        snprintf(nm, sizeof(nm), "dec.L%u.sa.q_norm", l);
-        (void)coh2_load_vec_f32(f, nm, HD, &qn);
-        snprintf(nm, sizeof(nm), "dec.L%u.sa.k_norm", l);
-        (void)coh2_load_vec_f32(f, nm, HD, &kn);
-        if (qn) coh2_rmsnorm_per_head(q, qn, 1u, H, HD, eps);
-        if (kn) coh2_rmsnorm_per_head(k, kn, 1u, KV_SA, HD, eps);
-        free(qn); free(kn); qn = NULL; kn = NULL;
+        if (L->sa_q_norm) coh2_rmsnorm_per_head(q, L->sa_q_norm, 1u, H, HD, eps);
+        if (L->sa_k_norm) coh2_rmsnorm_per_head(k, L->sa_k_norm, 1u, KV_SA, HD, eps);
 
         q4_aud_apply_rope_neox(q, 1u, pos, H, HD, c->rope_theta);
         q4_aud_apply_rope_neox(k, 1u, pos, KV_SA, HD, c->rope_theta);
@@ -990,92 +1398,54 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
         memcpy(lk_base + (size_t)pos * dc->sa_kv_dim, k, (size_t)dc->sa_kv_dim * sizeof(float));
         memcpy(lv_base + (size_t)pos * dc->sa_kv_dim, v, (size_t)dc->sa_kv_dim * sizeof(float));
 
-        const uint32_t seq_len = pos + 1u;
-        memset(att, 0, (size_t)Q_DIM * sizeof(float));
-        for (uint32_t hd = 0u; hd < H; hd++) {
-            const uint32_t kvh = (sa_grp > 0u) ? (hd / sa_grp) : 0u;
-            const float *qh = q + (size_t)hd * HD;
-            for (uint32_t t = 0u; t < seq_len; t++) {
-                const float *kh = lk_base + (size_t)t * dc->sa_kv_dim + (size_t)kvh * HD;
-                float dot = 0.0f;
-                for (uint32_t d = 0u; d < HD; d++) dot += qh[d] * kh[d];
-                scores[t] = dot * scale;
-            }
-            q4_aud_softmax_inplace(scores, seq_len);
-            float *dst = att + (size_t)hd * HD;
-            for (uint32_t t = 0u; t < seq_len; t++) {
-                const float p = scores[t];
-                const float *vh = lv_base + (size_t)t * dc->sa_kv_dim + (size_t)kvh * HD;
-                for (uint32_t d = 0u; d < HD; d++) dst[d] += p * vh[d];
-            }
-        }
-        snprintf(nm, sizeof(nm), "dec.L%u.sa.o.w", l);
-        rc = coh2_linear_named(f, nm, NULL, att, proj, 1u, ctx->n_threads);
+        coh2_dec_gqa_attend(q, lk_base, lv_base, pos + 1u, H, KV_SA, HD, dc->sa_kv_dim, scale, scores, att);
+
+        rc = coh2_linear_cached(L->sa_o_w, L->sa_o_data, NULL, att, proj, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        for (uint32_t d = 0u; d < D; d++) h[d] += proj[d];
+        coh2_add_inplace_f32(h, proj, D);
 
         /* 2. Cross-Attention over precomputed encoder K_ca/V_ca (per-head q_norm, no RoPE) */
-        snprintf(nm, sizeof(nm), "dec.L%u.norm_ca", l);
-        (void)coh2_load_vec_f32(f, nm, D, &nw);
-        q4_aud_rmsnorm(h, nw, xn, 1u, D, eps);
-        free(nw); nw = NULL;
+        q4_aud_rmsnorm(h, L->norm_ca, xn, 1u, D, eps);
 
-        snprintf(nm, sizeof(nm), "dec.L%u.ca.q.w", l);
-        rc = coh2_linear_named(f, nm, NULL, xn, q, 1u, ctx->n_threads);
+        rc = coh2_linear_cached(L->ca_q_w, L->ca_q_data, NULL, xn, q, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        snprintf(nm, sizeof(nm), "dec.L%u.ca.q_norm", l);
-        (void)coh2_load_vec_f32(f, nm, HD, &qn);
-        if (qn) coh2_rmsnorm_per_head(q, qn, 1u, H, HD, eps);
-        free(qn); qn = NULL;
+        if (L->ca_q_norm) coh2_rmsnorm_per_head(q, L->ca_q_norm, 1u, H, HD, eps);
 
         const float *ck_base = dc->ca_k + (size_t)l * dc->T_enc * dc->ca_kv_dim;
         const float *cv_base = dc->ca_v + (size_t)l * dc->T_enc * dc->ca_kv_dim;
-        memset(att, 0, (size_t)Q_DIM * sizeof(float));
-        for (uint32_t hd = 0u; hd < H; hd++) {
-            const uint32_t kvh = (ca_grp > 0u) ? (hd / ca_grp) : 0u;
-            const float *qh = q + (size_t)hd * HD;
-            for (uint32_t t = 0u; t < dc->T_enc; t++) {
-                const float *kh = ck_base + (size_t)t * dc->ca_kv_dim + (size_t)kvh * HD;
-                float dot = 0.0f;
-                for (uint32_t d = 0u; d < HD; d++) dot += qh[d] * kh[d];
-                scores[t] = dot * scale;
-            }
-            q4_aud_softmax_inplace(scores, dc->T_enc);
-            float *dst = att + (size_t)hd * HD;
-            for (uint32_t t = 0u; t < dc->T_enc; t++) {
-                const float p = scores[t];
-                const float *vh = cv_base + (size_t)t * dc->ca_kv_dim + (size_t)kvh * HD;
-                for (uint32_t d = 0u; d < HD; d++) dst[d] += p * vh[d];
-            }
+        coh2_dec_gqa_attend(q, ck_base, cv_base, dc->T_enc, H, KV_CA, HD, dc->ca_kv_dim, scale, scores, att);
+
+        rc = coh2_linear_cached(L->ca_o_w, L->ca_o_data, NULL, att, proj, 1u, ctx->n_threads);
+        if (rc != Q4_AUD_OK) break;
+        coh2_add_inplace_f32(h, proj, D);
+
+        /* 3. Fused SwiGLU FFN GEMV (1 quant + 1 barrier + 0 up[] DRAM traffic!) */
+        q4_aud_rmsnorm(h, L->norm_ffn, xn, 1u, D, eps);
+
+        if (!L->ffn_gate_w || !L->ffn_gate_data || !L->ffn_up_w || !L->ffn_up_data ||
+            L->ffn_gate_w->n_dims < 2u || L->ffn_up_w->n_dims < 2u) {
+            rc = Q4_AUD_ERR_NOTFOUND;
+            break;
         }
-        snprintf(nm, sizeof(nm), "dec.L%u.ca.o.w", l);
-        rc = coh2_linear_named(f, nm, NULL, att, proj, 1u, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
-        for (uint32_t d = 0u; d < D; d++) h[d] += proj[d];
+        if (L->ffn_gate_w->dims[0] == FFN && L->ffn_up_w->dims[0] == FFN &&
+            L->ffn_gate_w->dims[1] == D   && L->ffn_up_w->dims[1] == D) {
+            q4_aud_gemv_swiglu(L->ffn_gate_data, L->ffn_gate_w->qtype, NULL,
+                               L->ffn_up_data,   L->ffn_up_w->qtype,   NULL,
+                               FFN, D, xn, gate, ctx->n_threads);
+        } else {
+            rc = coh2_linear_cached(L->ffn_gate_w, L->ffn_gate_data, NULL, xn, gate, 1u, ctx->n_threads);
+            if (rc != Q4_AUD_OK) break;
+            rc = coh2_linear_cached(L->ffn_up_w, L->ffn_up_data, NULL, xn, up, 1u, ctx->n_threads);
+            if (rc != Q4_AUD_OK) break;
+            q4_aud_silu_inplace(gate, FFN);
+            for (uint32_t i = 0u; i < FFN; i++) gate[i] *= up[i];
+        }
 
-        /* 3. SwiGLU FFN */
-        snprintf(nm, sizeof(nm), "dec.L%u.norm_ffn", l);
-        (void)coh2_load_vec_f32(f, nm, D, &nw);
-        q4_aud_rmsnorm(h, nw, xn, 1u, D, eps);
-        free(nw); nw = NULL;
-
-        snprintf(nm, sizeof(nm), "dec.L%u.ffn.gate.w", l);
-        rc = coh2_linear_named(f, nm, NULL, xn, gate, 1u, ctx->n_threads);
+        rc = coh2_linear_cached(L->ffn_down_w, L->ffn_down_data, NULL, gate, proj, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        snprintf(nm, sizeof(nm), "dec.L%u.ffn.up.w", l);
-        rc = coh2_linear_named(f, nm, NULL, xn, up, 1u, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
-        q4_aud_silu_inplace(gate, FFN);
-        for (uint32_t i = 0u; i < FFN; i++) gate[i] *= up[i];
-
-        snprintf(nm, sizeof(nm), "dec.L%u.ffn.down.w", l);
-        rc = coh2_linear_named(f, nm, NULL, gate, proj, 1u, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
-        for (uint32_t d = 0u; d < D; d++) h[d] += proj[d];
+        coh2_add_inplace_f32(h, proj, D);
     }
 
-    free(xn); free(q); free(k); free(v); free(att);
-    free(proj); free(scores); free(gate); free(up);
     return rc;
 }
 
@@ -1562,9 +1932,10 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
 
     /* 3. Encoder bridge -> [T_enc, dec_dim] + one-time Cross-Attention K/V precompute.
      *    Keep enc_out alive if optional aux_ctc.* head exists for frame-level alignment! */
+    const coh2_cache_t *cc = &ctx->cache;
     float *enc_proj = (float *)malloc((size_t)T_enc * c->dec_dim * sizeof(float));
     if (!enc_proj) { free(clean_owned); free(enc_out); return Q4_AUD_ERR_OOM; }
-    rc = coh2_linear_named(f, "dec.bridge", NULL, enc_out, enc_proj, T_enc, ctx->n_threads);
+    rc = coh2_linear_cached(cc->dec_bridge_w, cc->dec_bridge_data, NULL, enc_out, enc_proj, T_enc, ctx->n_threads);
     if (!c->has_aux_ctc) {
         free(enc_out);
         enc_out = NULL;
@@ -1593,42 +1964,59 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
     }
 
     for (uint32_t l = 0u; l < c->dec_layers && rc == Q4_AUD_OK; l++) {
-        char nm[64];
+        const coh2_dec_layer_t *L = &cc->dec_layers[l];
         float *ck = dc.ca_k + (size_t)l * T_enc * ca_kv_d;
         float *cv = dc.ca_v + (size_t)l * T_enc * ca_kv_d;
-        snprintf(nm, sizeof(nm), "dec.L%u.ca.k.w", l);
-        rc = coh2_linear_named(f, nm, NULL, enc_proj, ck, T_enc, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
-        snprintf(nm, sizeof(nm), "dec.L%u.ca.v.w", l);
-        rc = coh2_linear_named(f, nm, NULL, enc_proj, cv, T_enc, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
-
-        float *kn = NULL;
-        snprintf(nm, sizeof(nm), "dec.L%u.ca.k_norm", l);
-        (void)coh2_load_vec_f32(f, nm, c->dec_head_dim, &kn);
-        if (kn) coh2_rmsnorm_per_head(ck, kn, T_enc, c->dec_ca_kv_heads, c->dec_head_dim, c->rms_norm_eps);
-        free(kn);
+        if (!L->ca_k_w || !L->ca_k_data || !L->ca_v_w || !L->ca_v_data ||
+            L->ca_k_w->n_dims < 2u || L->ca_v_w->n_dims < 2u) {
+            rc = Q4_AUD_ERR_NOTFOUND;
+            break;
+        }
+        if (L->ca_k_w->dims[1] == c->dec_dim && L->ca_v_w->dims[1] == c->dec_dim) {
+            const uint8_t *w_kv[2]  = { L->ca_k_data, L->ca_v_data };
+            const uint32_t qt_kv[2] = { L->ca_k_w->qtype, L->ca_v_w->qtype };
+            const uint32_t n_kv[2]  = { L->ca_k_w->dims[0], L->ca_v_w->dims[0] };
+            const float   *b_kv[2]  = { NULL, NULL };
+            float         *y_kv[2]  = { ck, cv };
+            q4_aud_gemm_multi(2u, w_kv, qt_kv, n_kv, b_kv, y_kv, T_enc, c->dec_dim, enc_proj, ctx->n_threads);
+        } else {
+            rc = coh2_linear_cached(L->ca_k_w, L->ca_k_data, NULL, enc_proj, ck, T_enc, ctx->n_threads);
+            if (rc != Q4_AUD_OK) break;
+            rc = coh2_linear_cached(L->ca_v_w, L->ca_v_data, NULL, enc_proj, cv, T_enc, ctx->n_threads);
+            if (rc != Q4_AUD_OK) break;
+        }
+        if (L->ca_k_norm) {
+            coh2_rmsnorm_per_head(ck, L->ca_k_norm, T_enc, c->dec_ca_kv_heads, c->dec_head_dim, c->rms_norm_eps);
+        }
     }
     free(enc_proj);
     if (rc != Q4_AUD_OK) { free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc); return rc; }
 
     /* 4. Autoregressive Decode with 6-Token Structured Prompt + <|nospeech|> Guard */
-    const q4_audio_tensor_entry_t *emb_te = q4_aud_find_tensor(f, "dec.embed");
-    const q4_audio_tensor_entry_t *lm_te  = q4_aud_find_tensor(f, "dec.lm_head");
-    if (!lm_te) lm_te = emb_te;
-    if (!emb_te) { free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc); return Q4_AUD_ERR_NOTFOUND; }
+    const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
+    const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
+    if (!emb_te || !lm_te || !cc->dec_lm_data) {
+        free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc);
+        return Q4_AUD_ERR_NOTFOUND;
+    }
+
+    coh2_dec_ws_t dec_ws;
+    const uint32_t max_sc = (max_seq > T_enc) ? max_seq : T_enc;
+    if (!coh2_dec_ws_alloc(&dec_ws, c, max_sc)) {
+        free(clean_owned); free(enc_out); coh2_dec_caches_free(&dc);
+        return Q4_AUD_ERR_OOM;
+    }
 
     float *h_cur   = (float *)malloc((size_t)c->dec_dim * sizeof(float));
     float *h_norm  = (float *)malloc((size_t)c->dec_dim * sizeof(float));
     float *logits  = (float *)malloc((size_t)c->vocab_size * sizeof(float));
-    float *fnorm   = NULL;
     uint32_t *gids = (uint32_t *)malloc((size_t)max_new * sizeof(uint32_t));
     if (!h_cur || !h_norm || !logits || !gids) {
         free(clean_owned); free(enc_out); free(h_cur); free(h_norm); free(logits); free(gids);
+        coh2_dec_ws_free(&dec_ws);
         coh2_dec_caches_free(&dc);
         return Q4_AUD_ERR_OOM;
     }
-    (void)coh2_load_vec_f32(f, "dec.final_norm", c->dec_dim, &fnorm);
 
     const double chunk_sec = (double)n_samples / (double)c->sample_rate;
     uint32_t prompt[6];
@@ -1638,15 +2026,15 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
     for (int i = 0; i < 6 && rc == Q4_AUD_OK; i++) {
         rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i], h_cur, c->dec_dim);
         if (rc != Q4_AUD_OK) break;
-        rc = coh2_dec_step(ctx, &dc, h_cur, pos++);
+        rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
     }
 
     uint32_t n_gen = 0u;
     bool hit_nospeech = false;
     for (uint32_t step = 0u; step < max_new && rc == Q4_AUD_OK; step++) {
-        q4_aud_rmsnorm(h_cur, fnorm, h_norm, 1u, c->dec_dim, c->rms_norm_eps);
-        rc = q4_aud_linear_tensor(f, lm_te, NULL, h_norm, logits, 1u, ctx->n_threads);
-        if (rc != Q4_AUD_OK) break;
+        q4_aud_rmsnorm(h_cur, cc->dec_final_norm, h_norm, 1u, c->dec_dim, c->rms_norm_eps);
+        q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
+                    NULL, h_norm, logits, ctx->n_threads);
 
         uint32_t best = 0u;
         float best_v = logits[0];
@@ -1663,10 +2051,11 @@ static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
 
         rc = q4_aud_tensor_row_to_f32(f, emb_te, best, h_cur, c->dec_dim);
         if (rc != Q4_AUD_OK) break;
-        rc = coh2_dec_step(ctx, &dc, h_cur, pos++);
+        rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
     }
 
-    free(fnorm); free(h_cur); free(h_norm); free(logits);
+    free(h_cur); free(h_norm); free(logits);
+    coh2_dec_ws_free(&dec_ws);
     coh2_dec_caches_free(&dc);
     if (rc != Q4_AUD_OK) { free(clean_owned); free(enc_out); free(gids); return rc; }
 
@@ -1758,8 +2147,185 @@ static size_t coh2_find_quiet_split(const float *pcm, size_t search_start, size_
 }
 
 /* =========================================================================
- * 6. Lifecycle & Public Internal Dispatch Entry Points
+ * 6. Pre-Resolved Tensor/Norm Cache & Lifecycle Entry Points
  * ========================================================================= */
+
+static void coh2_cache_free(q4_asr_cohere2_ctx_t *ctx) {
+    if (!ctx) return;
+    coh2_cache_t *cc = &ctx->cache;
+    free(cc->pre_w0); free(cc->pre_b0);
+    free(cc->pre_w2); free(cc->pre_b2);
+    free(cc->pre_w3); free(cc->pre_b3);
+    free(cc->pre_w5); free(cc->pre_b5);
+    free(cc->pre_w6); free(cc->pre_b6);
+    free(cc->pre_out_b);
+    if (cc->enc_layers) {
+        for (uint32_t l = 0u; l < cc->n_enc_layers; l++) {
+            coh2_enc_layer_t *L = &cc->enc_layers[l];
+            free(L->norm_ff1); free(L->norm_attn); free(L->norm_conv); free(L->norm_ff2);
+            free(L->ff1_gate_b); free(L->ff1_up_b); free(L->ff1_down_b);
+            free(L->attn_o_b); free(L->attn_q_norm); free(L->attn_k_norm);
+            free(L->conv_pw1_b); free(L->conv_dw_wt); free(L->conv_dw_b); free(L->conv_pw2_b);
+            free(L->ff2_gate_b); free(L->ff2_up_b); free(L->ff2_down_b);
+        }
+        free(cc->enc_layers);
+    }
+    free(cc->enc_final_norm);
+    free(cc->dec_final_norm);
+    if (cc->dec_layers) {
+        for (uint32_t l = 0u; l < cc->n_dec_layers; l++) {
+            coh2_dec_layer_t *L = &cc->dec_layers[l];
+            free(L->norm_sa); free(L->sa_q_norm); free(L->sa_k_norm);
+            free(L->norm_ca); free(L->ca_q_norm); free(L->ca_k_norm);
+            free(L->norm_ffn);
+        }
+        free(cc->dec_layers);
+    }
+    memset(cc, 0, sizeof(*cc));
+}
+
+static void coh2_resolve_lin(const q4_audio_file_t *f, const char *w_name, const char *b_name_opt,
+                             const q4_audio_tensor_entry_t **out_w, const uint8_t **out_data, float **out_b) {
+    *out_w    = q4_aud_find_tensor(f, w_name);
+    *out_data = (*out_w) ? q4_aud_tensor_data(f, *out_w) : NULL;
+    if (out_b) {
+        *out_b = NULL;
+        if (b_name_opt && *out_w && (*out_w)->n_dims >= 2u) {
+            (void)coh2_load_vec_f32(f, b_name_opt, (*out_w)->dims[0], out_b);
+        }
+    }
+}
+
+static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
+    const q4_audio_file_t *f = ctx->file;
+    const coh2_cfg_t *c = &ctx->cfg;
+    coh2_cache_t *cc = &ctx->cache;
+    memset(cc, 0, sizeof(*cc));
+
+    const uint32_t C = c->subsampling_conv_ch;
+    uint32_t n_stages = 3u;
+    if (c->subsampling_factor <= 2u)      n_stages = 1u;
+    else if (c->subsampling_factor <= 4u) n_stages = 2u;
+
+    (void)coh2_load_vec_f32(f, "enc.pre.conv0.w", C * 9u, &cc->pre_w0);
+    (void)coh2_load_vec_f32(f, "enc.pre.conv0.b", C,      &cc->pre_b0);
+    if (n_stages >= 2u) {
+        (void)coh2_load_vec_f32(f, "enc.pre.conv2.w", C * 9u, &cc->pre_w2);
+        (void)coh2_load_vec_f32(f, "enc.pre.conv2.b", C,      &cc->pre_b2);
+        (void)coh2_load_vec_f32(f, "enc.pre.conv3.w", C * C,  &cc->pre_w3);
+        (void)coh2_load_vec_f32(f, "enc.pre.conv3.b", C,      &cc->pre_b3);
+    }
+    if (n_stages >= 3u) {
+        (void)coh2_load_vec_f32(f, "enc.pre.conv5.w", C * 9u, &cc->pre_w5);
+        (void)coh2_load_vec_f32(f, "enc.pre.conv5.b", C,      &cc->pre_b5);
+        (void)coh2_load_vec_f32(f, "enc.pre.conv6.w", C * C,  &cc->pre_w6);
+        (void)coh2_load_vec_f32(f, "enc.pre.conv6.b", C,      &cc->pre_b6);
+    }
+    coh2_resolve_lin(f, "enc.pre.out.w", "enc.pre.out.b", &cc->pre_out_w, &cc->pre_out_data, &cc->pre_out_b);
+
+    const uint32_t D   = c->enc_dim;
+    const uint32_t HD  = c->enc_head_dim;
+    const uint32_t K   = c->enc_conv_kernel;
+    if (c->enc_layers > 0u) {
+        cc->enc_layers = (coh2_enc_layer_t *)calloc(c->enc_layers, sizeof(coh2_enc_layer_t));
+        if (!cc->enc_layers) { coh2_cache_free(ctx); return false; }
+        cc->n_enc_layers = c->enc_layers;
+        for (uint32_t l = 0u; l < c->enc_layers; l++) {
+            coh2_enc_layer_t *L = &cc->enc_layers[l];
+            char nw[64], nb[64];
+
+            snprintf(nw, sizeof(nw), "enc.L%u.norm_ff1",  l); (void)coh2_load_vec_f32(f, nw, D, &L->norm_ff1);
+            snprintf(nw, sizeof(nw), "enc.L%u.norm_attn", l); (void)coh2_load_vec_f32(f, nw, D, &L->norm_attn);
+            snprintf(nw, sizeof(nw), "enc.L%u.norm_conv", l); (void)coh2_load_vec_f32(f, nw, D, &L->norm_conv);
+            snprintf(nw, sizeof(nw), "enc.L%u.norm_ff2",  l); (void)coh2_load_vec_f32(f, nw, D, &L->norm_ff2);
+
+            snprintf(nw, sizeof(nw), "enc.L%u.ff1.gate.w", l); snprintf(nb, sizeof(nb), "enc.L%u.ff1.gate.b", l);
+            coh2_resolve_lin(f, nw, nb, &L->ff1_gate_w, &L->ff1_gate_data, &L->ff1_gate_b);
+            snprintf(nw, sizeof(nw), "enc.L%u.ff1.up.w",   l); snprintf(nb, sizeof(nb), "enc.L%u.ff1.up.b",   l);
+            coh2_resolve_lin(f, nw, nb, &L->ff1_up_w,   &L->ff1_up_data,   &L->ff1_up_b);
+            snprintf(nw, sizeof(nw), "enc.L%u.ff1.down.w", l); snprintf(nb, sizeof(nb), "enc.L%u.ff1.down.b", l);
+            coh2_resolve_lin(f, nw, nb, &L->ff1_down_w, &L->ff1_down_data, &L->ff1_down_b);
+
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.q.w", l); coh2_resolve_lin(f, nw, NULL, &L->attn_q_w, &L->attn_q_data, NULL);
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.k.w", l); coh2_resolve_lin(f, nw, NULL, &L->attn_k_w, &L->attn_k_data, NULL);
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.v.w", l); coh2_resolve_lin(f, nw, NULL, &L->attn_v_w, &L->attn_v_data, NULL);
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.o.w", l); snprintf(nb, sizeof(nb), "enc.L%u.attn.o.b", l);
+            coh2_resolve_lin(f, nw, nb, &L->attn_o_w, &L->attn_o_data, &L->attn_o_b);
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.q_norm", l); (void)coh2_load_vec_f32(f, nw, HD, &L->attn_q_norm);
+            snprintf(nw, sizeof(nw), "enc.L%u.attn.k_norm", l); (void)coh2_load_vec_f32(f, nw, HD, &L->attn_k_norm);
+
+            snprintf(nw, sizeof(nw), "enc.L%u.conv_pw1.w", l); snprintf(nb, sizeof(nb), "enc.L%u.conv_pw1.b", l);
+            coh2_resolve_lin(f, nw, nb, &L->conv_pw1_w, &L->conv_pw1_data, &L->conv_pw1_b);
+            snprintf(nw, sizeof(nw), "enc.L%u.conv_pw2.w", l); snprintf(nb, sizeof(nb), "enc.L%u.conv_pw2.b", l);
+            coh2_resolve_lin(f, nw, nb, &L->conv_pw2_w, &L->conv_pw2_data, &L->conv_pw2_b);
+
+            /* Pre-load & transpose conv_dw.w [D, K] -> conv_dw_wt [K, D] for unit-stride NEON FMA */
+            float *dw_raw = NULL;
+            snprintf(nw, sizeof(nw), "enc.L%u.conv_dw.w", l);
+            if (coh2_load_vec_f32(f, nw, D * K, &dw_raw) == Q4_AUD_OK && dw_raw) {
+                L->conv_dw_wt = (float *)malloc((size_t)K * D * sizeof(float));
+                if (!L->conv_dw_wt) { free(dw_raw); coh2_cache_free(ctx); return false; }
+                for (uint32_t d = 0u; d < D; d++) {
+                    for (uint32_t k = 0u; k < K; k++) {
+                        L->conv_dw_wt[(size_t)k * D + d] = dw_raw[(size_t)d * K + k];
+                    }
+                }
+                free(dw_raw);
+            }
+            snprintf(nw, sizeof(nw), "enc.L%u.conv_dw.b", l); (void)coh2_load_vec_f32(f, nw, D, &L->conv_dw_b);
+
+            snprintf(nw, sizeof(nw), "enc.L%u.ff2.gate.w", l); snprintf(nb, sizeof(nb), "enc.L%u.ff2.gate.b", l);
+            coh2_resolve_lin(f, nw, nb, &L->ff2_gate_w, &L->ff2_gate_data, &L->ff2_gate_b);
+            snprintf(nw, sizeof(nw), "enc.L%u.ff2.up.w",   l); snprintf(nb, sizeof(nb), "enc.L%u.ff2.up.b",   l);
+            coh2_resolve_lin(f, nw, nb, &L->ff2_up_w,   &L->ff2_up_data,   &L->ff2_up_b);
+            snprintf(nw, sizeof(nw), "enc.L%u.ff2.down.w", l); snprintf(nb, sizeof(nb), "enc.L%u.ff2.down.b", l);
+            coh2_resolve_lin(f, nw, nb, &L->ff2_down_w, &L->ff2_down_data, &L->ff2_down_b);
+        }
+    }
+    (void)coh2_load_vec_f32(f, "enc.final_norm", D, &cc->enc_final_norm);
+
+    coh2_resolve_lin(f, "dec.bridge", NULL, &cc->dec_bridge_w, &cc->dec_bridge_data, NULL);
+    cc->dec_embed_te = q4_aud_find_tensor(f, "dec.embed");
+    cc->dec_lm_te    = q4_aud_find_tensor(f, "dec.lm_head");
+    if (!cc->dec_lm_te) cc->dec_lm_te = cc->dec_embed_te;
+    cc->dec_lm_data  = cc->dec_lm_te ? q4_aud_tensor_data(f, cc->dec_lm_te) : NULL;
+    (void)coh2_load_vec_f32(f, "dec.final_norm", c->dec_dim, &cc->dec_final_norm);
+
+    const uint32_t DD  = c->dec_dim;
+    const uint32_t DHD = c->dec_head_dim;
+    if (c->dec_layers > 0u) {
+        cc->dec_layers = (coh2_dec_layer_t *)calloc(c->dec_layers, sizeof(coh2_dec_layer_t));
+        if (!cc->dec_layers) { coh2_cache_free(ctx); return false; }
+        cc->n_dec_layers = c->dec_layers;
+        for (uint32_t l = 0u; l < c->dec_layers; l++) {
+            coh2_dec_layer_t *L = &cc->dec_layers[l];
+            char nw[64];
+            snprintf(nw, sizeof(nw), "dec.L%u.norm_sa",    l); (void)coh2_load_vec_f32(f, nw, DD,  &L->norm_sa);
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.q.w",     l); coh2_resolve_lin(f, nw, NULL, &L->sa_q_w, &L->sa_q_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.k.w",     l); coh2_resolve_lin(f, nw, NULL, &L->sa_k_w, &L->sa_k_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.v.w",     l); coh2_resolve_lin(f, nw, NULL, &L->sa_v_w, &L->sa_v_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.q_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->sa_q_norm);
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.k_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->sa_k_norm);
+            snprintf(nw, sizeof(nw), "dec.L%u.sa.o.w",     l); coh2_resolve_lin(f, nw, NULL, &L->sa_o_w, &L->sa_o_data, NULL);
+
+            snprintf(nw, sizeof(nw), "dec.L%u.norm_ca",    l); (void)coh2_load_vec_f32(f, nw, DD,  &L->norm_ca);
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.q.w",     l); coh2_resolve_lin(f, nw, NULL, &L->ca_q_w, &L->ca_q_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.k.w",     l); coh2_resolve_lin(f, nw, NULL, &L->ca_k_w, &L->ca_k_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.v.w",     l); coh2_resolve_lin(f, nw, NULL, &L->ca_v_w, &L->ca_v_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.q_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->ca_q_norm);
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.k_norm",  l); (void)coh2_load_vec_f32(f, nw, DHD, &L->ca_k_norm);
+            snprintf(nw, sizeof(nw), "dec.L%u.ca.o.w",     l); coh2_resolve_lin(f, nw, NULL, &L->ca_o_w, &L->ca_o_data, NULL);
+
+            snprintf(nw, sizeof(nw), "dec.L%u.norm_ffn",   l); (void)coh2_load_vec_f32(f, nw, DD,  &L->norm_ffn);
+            snprintf(nw, sizeof(nw), "dec.L%u.ffn.gate.w", l); coh2_resolve_lin(f, nw, NULL, &L->ffn_gate_w, &L->ffn_gate_data, NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ffn.up.w",   l); coh2_resolve_lin(f, nw, NULL, &L->ffn_up_w,   &L->ffn_up_data,   NULL);
+            snprintf(nw, sizeof(nw), "dec.L%u.ffn.down.w", l); coh2_resolve_lin(f, nw, NULL, &L->ffn_down_w, &L->ffn_down_data, NULL);
+        }
+    }
+
+    cc->ready = true;
+    return true;
+}
 
 int q4_asr_cohere2_open_from_file(q4_audio_file_t *f,
                                   int n_threads,
@@ -1996,15 +2562,24 @@ int q4_asr_cohere2_open_from_file(q4_audio_file_t *f,
         return rc;
     }
 
+    if (!coh2_cache_init(ctx)) {
+        free(ctx->fb); free(ctx->window);
+        coh2_vocab_free(&ctx->vocab);
+        free(ctx);
+        return Q4_AUD_ERR_OOM;
+    }
+
     *out_ctx = ctx;
     return Q4_AUD_OK;
 }
 
 void q4_asr_cohere2_close(q4_asr_cohere2_ctx_t *ctx) {
     if (!ctx) return;
+    coh2_cache_free(ctx);
     free(ctx->fb);
     free(ctx->window);
     coh2_vocab_free(&ctx->vocab);
+    q4_aud_scratch_release();
     q4_aud_file_close(ctx->file); /* calls madvise(MADV_DONTNEED) before munmap */
     free(ctx);
 }

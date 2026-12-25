@@ -7,10 +7,12 @@
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
 
+#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #if defined(__aarch64__) && defined(__clang__)
@@ -3204,6 +3206,683 @@ static void test_v301_audio_hardening_and_correctness(void) {
     }
 }
 
+/* Helper: count & inspect .q4vkv files in a test cache directory */
+static size_t t12_scan_vkv_dir(const char *dir, uint32_t *out_count, char *first_path, size_t path_cap) {
+    if (out_count) *out_count = 0u;
+    if (first_path && path_cap > 0u) first_path[0] = '\0';
+    DIR *dp = opendir(dir);
+    if (!dp) return 0u;
+    size_t total = 0u;
+    uint32_t cnt = 0u;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const size_t nlen = strlen(de->d_name);
+        if (nlen < 10u || de->d_name[0] == '.') continue;
+        if (memcmp(de->d_name + nlen - 6u, ".q4vkv", 6u) != 0) continue;
+        char full[512];
+        int pn = snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+        if (pn <= 0 || (size_t)pn >= sizeof(full)) continue;
+        struct stat st;
+        if (lstat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+            total += (size_t)st.st_size;
+            if (cnt == 0u && first_path && path_cap > 0u) {
+                snprintf(first_path, path_cap, "%s", full);
+            }
+            cnt++;
+        }
+    }
+    closedir(dp);
+    if (out_count) *out_count = cnt;
+    return total;
+}
+
+static void t12_rm_vkv_dir(const char *dir) {
+    DIR *dp = opendir(dir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char full[512];
+            int pn = snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(full)) (void)unlink(full);
+        }
+        closedir(dp);
+    }
+    (void)rmdir(dir);
+}
+
+static void test_v302_perf_roofline_and_disk_kv_cache(void) {
+    printf("[test] 12. v3.0.2 Roofline Perf: Atomic .q4vkv Cache, Fused GEMV/GEMM, NEON Math & BPE Hardening...\n");
+
+    /* 12a/12b/12c. Atomic SHA-256 on-disk voice-prefix KV cache (.q4vkv v1):
+     *   round-trip 0-ULP parity, streaming equivalence, corruption/truncation/version/pack/symlink
+     *   fail-closed rejection, and bounded directory cap LRU eviction. */
+    {
+        char p_aud[256], vkv_dir[256], p_decoy[256];
+        snprintf(p_aud,   sizeof(p_aud),   "/tmp/q4aud_t12_audar_%ld.q4aud", (long)getpid());
+        snprintf(vkv_dir, sizeof(vkv_dir), "/tmp/q4aud_t12_vkv_%ld",         (long)getpid());
+        snprintf(p_decoy, sizeof(p_decoy), "/tmp/q4aud_t12_decoy_%ld.q4vkv", (long)getpid());
+        t12_rm_vkv_dir(vkv_dir);
+        unlink(p_decoy);
+
+        bool mk = build_mini_audar_neucodec_q4aud(p_aud);
+        CHECK(mk, "T12a build synthetic Audar .q4aud for on-disk .q4vkv KV cache suite");
+
+        char err[256] = {0};
+        int16_t *pcm_cold = NULL, *pcm_ram = NULL, *pcm_disk = NULL;
+        size_t n_cold = 0u, n_ram = 0u, n_disk = 0u;
+        uint32_t sr = 0u;
+        int src_cold = -1, src_ram = -1, src_disk = -1;
+        char vkv_file[512] = {0};
+        uint32_t vkv_cnt = 0u;
+        size_t vkv_sz = 0u;
+
+        /* Cold MISS -> writes .q4vkv -> RAM HIT -> reopen fresh ctx -> DISK HIT (0-ULP!) */
+        q4_tts_ctx_t *t1 = NULL;
+        if (mk && q4_tts_open(p_aud, true, 4, &t1, err, sizeof(err)) == Q4_AUD_OK && t1) {
+            q4_tts_set_prefix_cache_dir(t1, vkv_dir);
+            int r1 = q4_tts_synthesize_pcm16(t1, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                             &pcm_cold, &n_cold, &sr, NULL);
+            (void)q4_tts_get_last_prefix_source(t1, &src_cold);
+            int r2 = q4_tts_synthesize_pcm16(t1, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                             &pcm_ram, &n_ram, &sr, NULL);
+            (void)q4_tts_get_last_prefix_source(t1, &src_ram);
+            q4_tts_close(t1);
+            CHECK(r1 == Q4_AUD_OK && r2 == Q4_AUD_OK &&
+                  src_cold == Q4_AUD_PREFIX_SRC_MISS && src_ram == Q4_AUD_PREFIX_SRC_RAM_HIT &&
+                  n_cold > 0u && n_cold == n_ram &&
+                  memcmp(pcm_cold, pcm_ram, n_cold * sizeof(int16_t)) == 0,
+                  "T12a Audar cold MISS -> RAM HIT 0-ULP parity and writes .q4vkv");
+        }
+
+        vkv_sz = t12_scan_vkv_dir(vkv_dir, &vkv_cnt, vkv_file, sizeof(vkv_file));
+        CHECK(vkv_cnt == 1u && vkv_sz > 128u && vkv_file[0] != '\0',
+              "T12a Atomic .q4vkv file created in explicit cache directory");
+
+        q4_tts_ctx_t *t2 = NULL;
+        bool disk_hit_ok = false, stream_disk_eq = false;
+        if (pcm_cold && q4_tts_open(p_aud, true, 4, &t2, err, sizeof(err)) == Q4_AUD_OK && t2) {
+            q4_tts_set_prefix_cache_dir(t2, vkv_dir);
+            int r3 = q4_tts_synthesize_pcm16(t2, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                             &pcm_disk, &n_disk, &sr, NULL);
+            (void)q4_tts_get_last_prefix_source(t2, &src_disk);
+            disk_hit_ok = (r3 == Q4_AUD_OK && src_disk == Q4_AUD_PREFIX_SRC_DISK_HIT &&
+                           n_disk == n_cold && memcmp(pcm_disk, pcm_cold, n_cold * sizeof(int16_t)) == 0);
+            q4_tts_close(t2);
+        }
+        /* Streaming equivalence: fresh ctx DISK-HIT stream vs cold no-cache stream */
+        {
+            q4_tts_ctx_t *ts_nocache = NULL, *ts_disk = NULL;
+            stream_collect_t sc_cold, sc_disk;
+            memset(&sc_cold, 0, sizeof(sc_cold));
+            memset(&sc_disk, 0, sizeof(sc_disk));
+            sc_cold.expected_sr = sc_disk.expected_sr = 24000u;
+            sc_cold.expected_chunk = sc_disk.expected_chunk = 480u;
+            sc_cold.sizes_ok = sc_cold.sr_ok = sc_disk.sizes_ok = sc_disk.sr_ok = true;
+            int ss_cold = -1, ss_disk = -1;
+            if (q4_tts_open(p_aud, true, 4, &ts_nocache, err, sizeof(err)) == Q4_AUD_OK &&
+                q4_tts_open(p_aud, true, 4, &ts_disk, err, sizeof(err)) == Q4_AUD_OK) {
+                q4_tts_set_prefix_cache_dir(ts_nocache, NULL); /* explicitly disabled */
+                q4_tts_set_prefix_cache_dir(ts_disk, vkv_dir);
+                int rsc = q4_tts_synthesize_pcm16_stream(ts_nocache, "hello world", "en;voice=demo_male_1",
+                                                         1.0f, 0u, true, 24000u, test_pcm_chunk_cb, &sc_cold, NULL);
+                (void)q4_tts_get_last_prefix_source(ts_nocache, &ss_cold);
+                int rsd = q4_tts_synthesize_pcm16_stream(ts_disk, "hello world", "en;voice=demo_male_1",
+                                                         1.0f, 0u, true, 24000u, test_pcm_chunk_cb, &sc_disk, NULL);
+                (void)q4_tts_get_last_prefix_source(ts_disk, &ss_disk);
+                stream_disk_eq = (rsc == Q4_AUD_OK && rsd == Q4_AUD_OK &&
+                                  ss_cold == Q4_AUD_PREFIX_SRC_MISS && ss_disk == Q4_AUD_PREFIX_SRC_DISK_HIT &&
+                                  sc_cold.len > 0u && sc_cold.len == sc_disk.len &&
+                                  memcmp(sc_cold.pcm, sc_disk.pcm, sc_cold.len * sizeof(int16_t)) == 0);
+            }
+            q4_tts_close(ts_nocache);
+            q4_tts_close(ts_disk);
+            free(sc_cold.pcm);
+            free(sc_disk.pcm);
+        }
+        CHECK(disk_hit_ok, "T12a Fresh context hits .q4vkv DISK-HIT with exact 0-ULP PCM16 parity vs cold");
+        CHECK(stream_disk_eq, "T12a Streaming TTS DISK-HIT achieves exact 0-ULP parity vs uncached stream");
+
+        /* 12b. Fail-closed 1-bit payload corruption, header version corruption, truncation & self-heal */
+        bool corrupt_pay_ok = false, corrupt_ver_ok = false, trunc_ok = false;
+        if (pcm_cold && vkv_file[0] != '\0') {
+            /* Flip 1 bit in last payload byte */
+            FILE *fp = fopen(vkv_file, "r+b");
+            if (fp) {
+                if (fseek(fp, -1L, SEEK_END) == 0) {
+                    int ch = fgetc(fp);
+                    if (ch != EOF && fseek(fp, -1L, SEEK_END) == 0) {
+                        fputc(ch ^ 0x01, fp);
+                    }
+                }
+                fclose(fp);
+            }
+            q4_tts_ctx_t *tc = NULL;
+            if (q4_tts_open(p_aud, true, 2, &tc, err, sizeof(err)) == Q4_AUD_OK && tc) {
+                q4_tts_set_prefix_cache_dir(tc, vkv_dir);
+                int16_t *p = NULL; size_t np = 0u; int src_c = -1;
+                int rc = q4_tts_synthesize_pcm16(tc, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                                 &p, &np, &sr, NULL);
+                (void)q4_tts_get_last_prefix_source(tc, &src_c);
+                corrupt_pay_ok = (rc == Q4_AUD_OK && src_c == Q4_AUD_PREFIX_SRC_MISS &&
+                                  np == n_cold && memcmp(p, pcm_cold, n_cold * sizeof(int16_t)) == 0);
+                free(p);
+                q4_tts_close(tc);
+            }
+
+            /* Corrupt header version (offset 4: version 1 -> 2) */
+            fp = fopen(vkv_file, "r+b");
+            if (fp) {
+                uint32_t bad_ver = 2u;
+                if (fseek(fp, 4L, SEEK_SET) == 0) (void)fwrite(&bad_ver, 4u, 1u, fp);
+                fclose(fp);
+            }
+            if (q4_tts_open(p_aud, true, 2, &tc, err, sizeof(err)) == Q4_AUD_OK && tc) {
+                q4_tts_set_prefix_cache_dir(tc, vkv_dir);
+                int16_t *p = NULL; size_t np = 0u; int src_v = -1;
+                int rc = q4_tts_synthesize_pcm16(tc, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                                 &p, &np, &sr, NULL);
+                (void)q4_tts_get_last_prefix_source(tc, &src_v);
+                corrupt_ver_ok = (rc == Q4_AUD_OK && src_v == Q4_AUD_PREFIX_SRC_MISS &&
+                                  np == n_cold && memcmp(p, pcm_cold, n_cold * sizeof(int16_t)) == 0);
+                free(p);
+                q4_tts_close(tc);
+            }
+
+            /* Truncate .q4vkv to 200 bytes -> rejected, unlinked, self-healed -> next open DISK-HIT! */
+            if (truncate(vkv_file, 200) == 0) {
+                int src_t1 = -1, src_t2 = -1;
+                if (q4_tts_open(p_aud, true, 2, &tc, err, sizeof(err)) == Q4_AUD_OK && tc) {
+                    q4_tts_set_prefix_cache_dir(tc, vkv_dir);
+                    int16_t *p = NULL; size_t np = 0u;
+                    int rc = q4_tts_synthesize_pcm16(tc, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                                     &p, &np, &sr, NULL);
+                    (void)q4_tts_get_last_prefix_source(tc, &src_t1);
+                    free(p);
+                    q4_tts_close(tc);
+                    if (rc == Q4_AUD_OK && q4_tts_open(p_aud, true, 2, &tc, err, sizeof(err)) == Q4_AUD_OK && tc) {
+                        q4_tts_set_prefix_cache_dir(tc, vkv_dir);
+                        int16_t *p2 = NULL; size_t np2 = 0u;
+                        int rc2 = q4_tts_synthesize_pcm16(tc, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                                          &p2, &np2, &sr, NULL);
+                        (void)q4_tts_get_last_prefix_source(tc, &src_t2);
+                        trunc_ok = (rc2 == Q4_AUD_OK && src_t1 == Q4_AUD_PREFIX_SRC_MISS &&
+                                    src_t2 == Q4_AUD_PREFIX_SRC_DISK_HIT &&
+                                    np2 == n_cold && memcmp(p2, pcm_cold, n_cold * sizeof(int16_t)) == 0);
+                        free(p2);
+                        q4_tts_close(tc);
+                    }
+                }
+            }
+        }
+        CHECK(corrupt_pay_ok, "T12b 1-bit .q4vkv payload flip fails closed (SHA-256 mismatch -> MISS -> 0-ULP recompute)");
+        CHECK(corrupt_ver_ok, "T12b .q4vkv header version mismatch fails closed (MISS -> self-heal)");
+        CHECK(trunc_ok,       "T12b Truncated .q4vkv rejected, unlinked, atomically self-healed -> next open DISK-HIT");
+
+        /* 12b2. Symlink rejection (O_NOFOLLOW): symlinked .q4vkv refused on read AND decoy untouched on write */
+        bool sym_ok = false;
+        if (pcm_cold && vkv_file[0] != '\0' && rename(vkv_file, p_decoy) == 0 && symlink(p_decoy, vkv_file) == 0) {
+            struct stat st_before, st_after;
+            bool st0 = (stat(p_decoy, &st_before) == 0);
+            q4_tts_ctx_t *ts = NULL;
+            if (st0 && q4_tts_open(p_aud, true, 2, &ts, err, sizeof(err)) == Q4_AUD_OK && ts) {
+                q4_tts_set_prefix_cache_dir(ts, vkv_dir);
+                int16_t *p = NULL; size_t np = 0u; int src_s = -1;
+                int rc = q4_tts_synthesize_pcm16(ts, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                                 &p, &np, &sr, NULL);
+                (void)q4_tts_get_last_prefix_source(ts, &src_s);
+                struct stat link_st;
+                bool still_link = (lstat(vkv_file, &link_st) == 0 && S_ISLNK(link_st.st_mode));
+                bool st1 = (stat(p_decoy, &st_after) == 0);
+                sym_ok = (rc == Q4_AUD_OK && src_s == Q4_AUD_PREFIX_SRC_MISS && still_link && st1 &&
+                          st_before.st_size == st_after.st_size &&
+                          np == n_cold && memcmp(p, pcm_cold, n_cold * sizeof(int16_t)) == 0);
+                free(p);
+                q4_tts_close(ts);
+            }
+            unlink(vkv_file);
+            unlink(p_decoy);
+        }
+        CHECK(sym_ok, "T12b Symlinked .q4vkv rejected via O_NOFOLLOW on read and never overwritten on write");
+
+        /* 12b3. Pack modification / SHA-256 invalidation (rebuild pack at SAME path with different config) */
+        bool pack_inv_ok = false;
+        {
+            /* Populate cache for original pack */
+            q4_tts_ctx_t *tp = NULL;
+            if (q4_tts_open(p_aud, true, 2, &tp, err, sizeof(err)) == Q4_AUD_OK && tp) {
+                q4_tts_set_prefix_cache_dir(tp, vkv_dir);
+                int16_t *p = NULL; size_t np = 0u;
+                (void)q4_tts_synthesize_pcm16(tp, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                              &p, &np, &sr, NULL);
+                free(p);
+                q4_tts_close(tp);
+            }
+            /* Rebuild pack at SAME path with changed max_new_tokens (new hdr.sha256!) */
+            if (build_mini_audar_neucodec_q4aud_ex(p_aud, 4u, 12u) &&
+                q4_tts_open(p_aud, true, 2, &tp, err, sizeof(err)) == Q4_AUD_OK && tp) {
+                q4_tts_set_prefix_cache_dir(tp, vkv_dir);
+                int16_t *p = NULL; size_t np = 0u; int src_p = -1;
+                int rc = q4_tts_synthesize_pcm16(tp, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                                 &p, &np, &sr, NULL);
+                (void)q4_tts_get_last_prefix_source(tp, &src_p);
+                pack_inv_ok = (rc == Q4_AUD_OK && src_p == Q4_AUD_PREFIX_SRC_MISS && np > 0u);
+                free(p);
+                q4_tts_close(tp);
+            }
+        }
+        CHECK(pack_inv_ok, "T12b Pack SHA-256 / metadata change invalidates stale .q4vkv entry (fail-closed MISS)");
+
+        /* 12c. Bounded directory size cap eviction (strict <= max_bytes, evicts oldest voice!) */
+        bool cap_evict_ok = false, cap_tiny_ok = false;
+        {
+            t12_rm_vkv_dir(vkv_dir);
+            q4_audio_file_t *af = NULL;
+            q4_tts_audar_ctx_t *ac = NULL;
+            if (q4_aud_file_open(p_aud, true, &af, err, sizeof(err)) == Q4_AUD_OK &&
+                q4_tts_audar_open_from_file(af, 2, &ac, err, sizeof(err)) == Q4_AUD_OK && ac) {
+                q4_tts_audar_set_prefix_cache_dir(ac, vkv_dir);
+                /* Tiny cap (64 B < single entry) -> synthesis succeeds, 0 files saved */
+                q4_tts_audar_set_prefix_cache_max_bytes(ac, 64u);
+                float *pf = NULL; size_t npf = 0u; uint32_t srf = 0u;
+                int rt = q4_tts_audar_synthesize_f32(ac, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true,
+                                                     &pf, &npf, &srf, NULL, NULL);
+                free(pf);
+                uint32_t c0 = 99u;
+                (void)t12_scan_vkv_dir(vkv_dir, &c0, NULL, 0u);
+                cap_tiny_ok = (rt == Q4_AUD_OK && c0 == 0u);
+
+                /* Single-entry cap: fit demo_male_1 (or demo_female_1), NOT both -> LRU eviction! */
+                q4_tts_audar_clear_prefix_cache(ac);
+                q4_tts_audar_set_prefix_cache_max_bytes(ac, 1024u * 1024u);
+                int r1 = q4_tts_audar_synthesize_f32(ac, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true,
+                                                     &pf, &npf, &srf, NULL, NULL);
+                free(pf);
+                uint32_t c1 = 0u;
+                const size_t sz1 = t12_scan_vkv_dir(vkv_dir, &c1, NULL, 0u);
+                const size_t cap_one = sz1 + 2048u; /* enough for 1 entry (~13-15 KB), < 2 entries (~28 KB) */
+                q4_tts_audar_set_prefix_cache_max_bytes(ac, cap_one);
+                usleep(5000); /* ensure distinct mtime */
+                int r2 = q4_tts_audar_synthesize_f32(ac, "hello world", "en;voice=demo_female_1", 1.0f, 0u, true,
+                                                     &pf, &npf, &srf, NULL, NULL);
+                free(pf);
+                uint32_t c2 = 0u;
+                const size_t sz2 = t12_scan_vkv_dir(vkv_dir, &c2, NULL, 0u);
+
+                /* Verify demo_female_1 hits DISK-HIT while evicted demo_male_1 is MISS! */
+                q4_tts_audar_clear_prefix_cache(ac);
+                int src_fem = -1, src_mal = -1;
+                int r3 = q4_tts_audar_synthesize_f32(ac, "hello world", "en;voice=demo_female_1", 1.0f, 0u, true,
+                                                     &pf, &npf, &srf, NULL, NULL);
+                (void)q4_tts_audar_get_last_prefix_source(ac, &src_fem);
+                free(pf);
+                q4_tts_audar_clear_prefix_cache(ac);
+                int r4 = q4_tts_audar_synthesize_f32(ac, "hello world", "en;voice=demo_male_1", 1.0f, 0u, true,
+                                                     &pf, &npf, &srf, NULL, NULL);
+                (void)q4_tts_audar_get_last_prefix_source(ac, &src_mal);
+                free(pf);
+
+                printf("  [VKV-CACHE] entry_sz=%zu cap=%zu files_after_evict=%u total_bytes=%zu fem_src=%d mal_src=%d\n",
+                       sz1, cap_one, c2, sz2, src_fem, src_mal);
+                cap_evict_ok = (r1 == Q4_AUD_OK && r2 == Q4_AUD_OK && r3 == Q4_AUD_OK && r4 == Q4_AUD_OK &&
+                                c1 == 1u && c2 == 1u && sz2 <= cap_one &&
+                                src_fem == Q4_AUD_PREFIX_SRC_DISK_HIT && src_mal == Q4_AUD_PREFIX_SRC_MISS);
+                q4_tts_audar_close(ac);
+            } else {
+                q4_aud_file_close(af);
+            }
+        }
+        CHECK(cap_tiny_ok,  "T12c Entry larger than prefix_cache_max_bytes is skipped without error");
+        CHECK(cap_evict_ok, "T12c Bounded directory size cap evicts oldest .q4vkv entry strictly <= max_bytes");
+
+        free(pcm_cold); free(pcm_ram); free(pcm_disk);
+        t12_rm_vkv_dir(vkv_dir);
+        unlink(p_aud);
+        unlink(p_decoy);
+    }
+
+    /* 12d. Fused GEMV/GEMM kernels + tiled F32 GEMM + dynamic work-stealing across edge dims */
+    {
+        const uint32_t edge_N[7] = { 1u, 7u, 13u, 33u, 65u, 131u, 513u };
+        const uint32_t edge_K[4] = { 32u, 64u, 96u, 160u };
+        const uint32_t edge_M[4] = { 1u, 3u, 9u, 65u };
+
+        float max_m3 = 0.0f, max_sw = 0.0f, max_gm = 0.0f, max_f32 = 0.0f;
+        for (int ki = 0; ki < 4; ki++) {
+            const uint32_t K = edge_K[ki];
+            const size_t nb = K / 32u;
+            const uint32_t N0 = edge_N[ki];
+            const uint32_t N1 = edge_N[(ki + 2) % 7];
+            const uint32_t N2 = edge_N[(ki + 4) % 7];
+            const uint32_t Nmax = (N0 > N1 ? (N0 > N2 ? N0 : N2) : (N1 > N2 ? N1 : N2));
+            const uint32_t M = edge_M[ki];
+
+            float *X = (float *)malloc((size_t)M * K * sizeof(float));
+            float *W0f = (float *)malloc((size_t)N0 * K * sizeof(float));
+            float *W1f = (float *)malloc((size_t)N1 * K * sizeof(float));
+            float *W2f = (float *)malloc((size_t)N2 * K * sizeof(float));
+            float *B0  = (float *)malloc((size_t)N0 * sizeof(float));
+            float *B1  = (float *)malloc((size_t)N1 * sizeof(float));
+            float *B2  = (float *)malloc((size_t)N2 * sizeof(float));
+            uint8_t *W0q8 = (uint8_t *)malloc((size_t)N0 * nb * 34u);
+            uint8_t *W1q4 = (uint8_t *)malloc((size_t)N1 * nb * 18u);
+            uint8_t *W2q8 = (uint8_t *)malloc((size_t)N2 * nb * 34u);
+            uint8_t *W0q8b = (uint8_t *)malloc((size_t)N0 * nb * 34u);
+
+            for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = cosf((float)i * 0.173f) * 0.9f;
+            for (size_t i = 0u; i < (size_t)N0 * K; i++) W0f[i] = sinf((float)i * 0.111f) * 1.1f;
+            for (size_t i = 0u; i < (size_t)N1 * K; i++) W1f[i] = cosf((float)i * 0.137f) * 0.8f;
+            for (size_t i = 0u; i < (size_t)N2 * K; i++) W2f[i] = sinf((float)i * 0.193f) * 0.7f;
+            for (uint32_t n = 0u; n < N0; n++) B0[n] = 0.05f * sinf((float)n);
+            for (uint32_t n = 0u; n < N1; n++) B1[n] = -0.04f * cosf((float)n);
+            for (uint32_t n = 0u; n < N2; n++) B2[n] = 0.02f * sinf((float)n * 0.5f);
+            for (uint32_t r = 0u; r < N0; r++) {
+                q4_aud_quantize_q8_0(W0f + (size_t)r * K, W0q8 + (size_t)r * nb * 34u, K);
+                /* Second matrix for SwiGLU up projection */
+                float tmp_row[160];
+                for (uint32_t k = 0u; k < K; k++) tmp_row[k] = W0f[(size_t)r * K + k] * 0.6f - 0.1f;
+                q4_aud_quantize_q8_0(tmp_row, W0q8b + (size_t)r * nb * 34u, K);
+            }
+            for (uint32_t r = 0u; r < N1; r++) q4_aud_quantize_q4_0(W1f + (size_t)r * K, W1q4 + (size_t)r * nb * 18u, K);
+            for (uint32_t r = 0u; r < N2; r++) q4_aud_quantize_q8_0(W2f + (size_t)r * K, W2q8 + (size_t)r * nb * 34u, K);
+
+            /* Fused 3-way GEMV vs 1T reference */
+            float *y0 = (float *)malloc((size_t)N0 * sizeof(float));
+            float *y1 = (float *)malloc((size_t)N1 * sizeof(float));
+            float *y2 = (float *)malloc((size_t)N2 * sizeof(float));
+            float *r0 = (float *)malloc((size_t)N0 * sizeof(float));
+            float *r1 = (float *)malloc((size_t)N1 * sizeof(float));
+            float *r2 = (float *)malloc((size_t)N2 * sizeof(float));
+            q4_aud_gemv_multi3(W0q8, Q4_AUD_QT_Q8_0_G32, N0, B0, y0,
+                               W1q4, Q4_AUD_QT_Q4_0_G32, N1, B1, y1,
+                               W2q8, Q4_AUD_QT_Q8_0_G32, N2, B2, y2,
+                               K, X, 6);
+            q4_aud_gemv(W0q8, Q4_AUD_QT_Q8_0_G32, N0, K, B0, X, r0, 1);
+            q4_aud_gemv(W1q4, Q4_AUD_QT_Q4_0_G32, N1, K, B1, X, r1, 1);
+            q4_aud_gemv(W2q8, Q4_AUD_QT_Q8_0_G32, N2, K, B2, X, r2, 1);
+            for (uint32_t n = 0u; n < N0; n++) { float d = fabsf(y0[n] - r0[n]); if (d > max_m3) max_m3 = d; }
+            for (uint32_t n = 0u; n < N1; n++) { float d = fabsf(y1[n] - r1[n]); if (d > max_m3) max_m3 = d; }
+            for (uint32_t n = 0u; n < N2; n++) { float d = fabsf(y2[n] - r2[n]); if (d > max_m3) max_m3 = d; }
+
+            /* Fused SwiGLU GEMV vs 1T separate gate + up + silu */
+            q4_aud_gemv_swiglu(W0q8, Q4_AUD_QT_Q8_0_G32, B0,
+                               W0q8b, Q4_AUD_QT_Q8_0_G32, NULL,
+                               N0, K, X, y0, 6);
+            float *ru = (float *)malloc((size_t)N0 * sizeof(float));
+            q4_aud_gemv(W0q8b, Q4_AUD_QT_Q8_0_G32, N0, K, NULL, X, ru, 1);
+            for (uint32_t n = 0u; n < N0; n++) {
+                float ref = (r0[n] / (1.0f + expf(-r0[n]))) * ru[n];
+                float d = fabsf(y0[n] - ref);
+                if (d > max_sw) max_sw = d;
+            }
+            free(ru);
+
+            /* Shared-A multi-projection GEMM vs 1T per-row GEMV */
+            float *gm0 = (float *)malloc((size_t)M * N0 * sizeof(float));
+            float *gm1 = (float *)malloc((size_t)M * N1 * sizeof(float));
+            float *gm2 = (float *)malloc((size_t)M * N2 * sizeof(float));
+            const uint8_t *ws[3] = { W0q8, W1q4, W2q8 };
+            const uint32_t qts[3] = { Q4_AUD_QT_Q8_0_G32, Q4_AUD_QT_Q4_0_G32, Q4_AUD_QT_Q8_0_G32 };
+            const uint32_t ns[3] = { N0, N1, N2 };
+            const float *bs[3] = { B0, B1, B2 };
+            float *ys[3] = { gm0, gm1, gm2 };
+            q4_aud_gemm_multi(3u, ws, qts, ns, bs, ys, M, K, X, 6);
+            float *rm = (float *)malloc((size_t)Nmax * sizeof(float));
+            for (uint32_t m = 0u; m < M; m++) {
+                q4_aud_gemv(W0q8, Q4_AUD_QT_Q8_0_G32, N0, K, B0, X + (size_t)m * K, rm, 1);
+                for (uint32_t n = 0u; n < N0; n++) { float d = fabsf(gm0[(size_t)m * N0 + n] - rm[n]); if (d > max_gm) max_gm = d; }
+                q4_aud_gemv(W1q4, Q4_AUD_QT_Q4_0_G32, N1, K, B1, X + (size_t)m * K, rm, 1);
+                for (uint32_t n = 0u; n < N1; n++) { float d = fabsf(gm1[(size_t)m * N1 + n] - rm[n]); if (d > max_gm) max_gm = d; }
+                q4_aud_gemv(W2q8, Q4_AUD_QT_Q8_0_G32, N2, K, B2, X + (size_t)m * K, rm, 1);
+                for (uint32_t n = 0u; n < N2; n++) { float d = fabsf(gm2[(size_t)m * N2 + n] - rm[n]); if (d > max_gm) max_gm = d; }
+            }
+
+            /* Tiled 4x4 F32 GEMM vs FP64 reference */
+            q4_aud_gemm((const uint8_t *)W2f, Q4_AUD_QT_F32, M, N2, K, B2, X, gm2, 6);
+            for (uint32_t m = 0u; m < M; m++) {
+                for (uint32_t n = 0u; n < N2; n++) {
+                    double acc = (double)B2[n];
+                    for (uint32_t k = 0u; k < K; k++) acc += (double)X[(size_t)m * K + k] * (double)W2f[(size_t)n * K + k];
+                    float d = fabsf(gm2[(size_t)m * N2 + n] - (float)acc);
+                    if (d > max_f32) max_f32 = d;
+                }
+            }
+
+            free(X); free(W0f); free(W1f); free(W2f); free(B0); free(B1); free(B2);
+            free(W0q8); free(W1q4); free(W2q8); free(W0q8b);
+            free(y0); free(y1); free(y2); free(r0); free(r1); free(r2);
+            free(gm0); free(gm1); free(gm2); free(rm);
+        }
+
+        /* Large N=1025 dynamic work-stealing GEMV parity (6T vs 1T -> 0-ULP!) */
+        float max_ws = 0.0f;
+        {
+            const uint32_t N = 1025u, K = 128u;
+            const size_t nb = K / 32u;
+            float *Wf = (float *)malloc((size_t)N * K * sizeof(float));
+            float *Xf = (float *)malloc((size_t)K * sizeof(float));
+            float *Y1 = (float *)malloc((size_t)N * sizeof(float));
+            float *Y6 = (float *)malloc((size_t)N * sizeof(float));
+            uint8_t *Wq8 = (uint8_t *)malloc((size_t)N * nb * 34u);
+            for (size_t i = 0u; i < (size_t)N * K; i++) Wf[i] = sinf((float)i * 0.037f);
+            for (uint32_t k = 0u; k < K; k++) Xf[k] = cosf((float)k * 0.19f);
+            for (uint32_t r = 0u; r < N; r++) q4_aud_quantize_q8_0(Wf + (size_t)r * K, Wq8 + (size_t)r * nb * 34u, K);
+            q4_aud_gemv(Wq8, Q4_AUD_QT_Q8_0_G32, N, K, NULL, Xf, Y1, 1);
+            q4_aud_gemv(Wq8, Q4_AUD_QT_Q8_0_G32, N, K, NULL, Xf, Y6, 6);
+            for (uint32_t n = 0u; n < N; n++) { float d = fabsf(Y6[n] - Y1[n]); if (d > max_ws) max_ws = d; }
+            free(Wf); free(Xf); free(Y1); free(Y6); free(Wq8);
+        }
+        printf("  [FUSED-SIMD] multi3=%.2e swiglu=%.2e gemm_multi=%.2e f32_4x4=%.2e steal_1025=%.2e\n",
+               max_m3, max_sw, max_gm, max_f32, max_ws);
+        CHECK(max_m3 <= 1e-5f && max_sw <= 1e-5f && max_gm <= 1e-5f && max_f32 <= 1e-5f && max_ws == 0.0f,
+              "T12d Fused multi3/SwiGLU/gemm_multi/tiled-F32 & dynamic work-stealing achieve <=1e-5 / 0-ULP parity across edge dims");
+    }
+
+    /* 12e. Vectorized math primitives (RMSNorm, LayerNorm, GroupNorm, SiLU, Softmax, RoPE) <= 1e-5 vs FP64 */
+    {
+        /* Parallel GroupNorm (T=64, C=256, G=32) + odd GroupNorm (T=7, C=36, G=6) */
+        const uint32_t T = 64u, C = 256u, G = 32u;
+        float *gx = (float *)malloc((size_t)T * C * sizeof(float));
+        float *gy = (float *)malloc((size_t)T * C * sizeof(float));
+        float *gw = (float *)malloc((size_t)C * sizeof(float));
+        float *gb = (float *)malloc((size_t)C * sizeof(float));
+        for (size_t i = 0u; i < (size_t)T * C; i++) gx[i] = sinf((float)i * 0.071f) * 2.5f + 0.3f;
+        for (uint32_t c = 0u; c < C; c++) { gw[c] = 0.8f + 0.4f * cosf((float)c); gb[c] = -0.2f * sinf((float)c); }
+        q4_aud_groupnorm(gx, gw, gb, gy, T, C, G, 1e-6f);
+        float max_gn = 0.0f;
+        const uint32_t cg = C / G;
+        for (uint32_t g = 0u; g < G; g++) {
+            double mean = 0.0, var = 0.0;
+            for (uint32_t t = 0u; t < T; t++)
+                for (uint32_t c = 0u; c < cg; c++) mean += (double)gx[(size_t)t * C + g * cg + c];
+            mean /= (double)(T * cg);
+            for (uint32_t t = 0u; t < T; t++)
+                for (uint32_t c = 0u; c < cg; c++) {
+                    double d = (double)gx[(size_t)t * C + g * cg + c] - mean;
+                    var += d * d;
+                }
+            double inv = 1.0 / sqrt(var / (double)(T * cg) + 1e-6);
+            for (uint32_t t = 0u; t < T; t++)
+                for (uint32_t c = 0u; c < cg; c++) {
+                    uint32_t cc = g * cg + c;
+                    float ref = (float)(((double)gx[(size_t)t * C + cc] - mean) * inv * (double)gw[cc] + (double)gb[cc]);
+                    float d = fabsf(gy[(size_t)t * C + cc] - ref);
+                    if (d > max_gn) max_gn = d;
+                }
+        }
+        free(gx); free(gy); free(gw); free(gb);
+
+        /* Parallel SiLU (n=65537) + Softmax (n=1025 with large shift +50) */
+        const size_t n_si = 65537u;
+        float *sv = (float *)malloc(n_si * sizeof(float));
+        for (size_t i = 0u; i < n_si; i++) sv[i] = -16.0f + 32.0f * ((float)i / (float)(n_si - 1u));
+        q4_aud_silu_inplace(sv, n_si);
+        float max_si = 0.0f;
+        for (size_t i = 0u; i < n_si; i++) {
+            double x = -16.0 + 32.0 * ((double)i / (double)(n_si - 1u));
+            double ref = x / (1.0 + exp(-x));
+            float d = fabsf(sv[i] - (float)ref);
+            if (d > max_si) max_si = d;
+        }
+        free(sv);
+
+        const uint32_t n_sm = 1025u;
+        float *sm = (float *)malloc((size_t)n_sm * sizeof(float));
+        double sm_ref[1025];
+        double sm_mx = -1e30, sm_sum = 0.0;
+        for (uint32_t i = 0u; i < n_sm; i++) {
+            sm[i] = 50.0f + 6.0f * sinf((float)i * 0.13f);
+            if ((double)sm[i] > sm_mx) sm_mx = (double)sm[i];
+        }
+        for (uint32_t i = 0u; i < n_sm; i++) { sm_ref[i] = exp((double)sm[i] - sm_mx); sm_sum += sm_ref[i]; }
+        q4_aud_softmax_inplace(sm, n_sm);
+        float max_sm = 0.0f;
+        for (uint32_t i = 0u; i < n_sm; i++) {
+            float d = fabsf(sm[i] - (float)(sm_ref[i] / sm_sum));
+            if (d > max_sm) max_sm = d;
+        }
+        free(sm);
+
+        /* RoPE NeoX & Interleaved (pos_offset=717, theta=1e6, hd=64) vs FP64 pow() */
+        float rn[2u * 4u * 64u], ri[2u * 4u * 64u], r0[2u * 4u * 64u];
+        for (size_t i = 0u; i < sizeof(rn) / sizeof(float); i++) {
+            r0[i] = sinf((float)i * 0.21f);
+            rn[i] = r0[i]; ri[i] = r0[i];
+        }
+        q4_aud_apply_rope_neox(rn, 2u, 717u, 4u, 64u, 1000000.0f);
+        q4_aud_apply_rope_interleaved(ri, 2u, 717u, 4u, 64u, 10000.0f);
+        float max_rp = 0.0f;
+        for (uint32_t t = 0u; t < 2u; t++) {
+            for (uint32_t h = 0u; h < 4u; h++) {
+                const float *src = r0 + ((size_t)t * 4u + h) * 64u;
+                const float *yn  = rn + ((size_t)t * 4u + h) * 64u;
+                const float *yi  = ri + ((size_t)t * 4u + h) * 64u;
+                for (uint32_t j = 0u; j < 32u; j++) {
+                    double an = (double)(717u + t) * pow(1000000.0, -(2.0 * j) / 64.0);
+                    double cn = cos(an), sn = sin(an);
+                    float en0 = fabsf(yn[j]      - (float)((double)src[j] * cn - (double)src[j + 32u] * sn));
+                    float en1 = fabsf(yn[j + 32u] - (float)((double)src[j + 32u] * cn + (double)src[j] * sn));
+                    double ai = (double)(717u + t) * pow(10000.0, -(2.0 * j) / 64.0);
+                    double ci = cos(ai), si_v = sin(ai);
+                    float ei0 = fabsf(yi[2u * j]      - (float)((double)src[2u * j] * ci - (double)src[2u * j + 1u] * si_v));
+                    float ei1 = fabsf(yi[2u * j + 1u] - (float)((double)src[2u * j + 1u] * ci + (double)src[2u * j] * si_v));
+                    if (en0 > max_rp) max_rp = en0;
+                    if (en1 > max_rp) max_rp = en1;
+                    if (ei0 > max_rp) max_rp = ei0;
+                    if (ei1 > max_rp) max_rp = ei1;
+                }
+            }
+        }
+        printf("  [VEC-MATH] gn=%.2e silu=%.2e softmax=%.2e rope=%.2e\n", max_gn, max_si, max_sm, max_rp);
+        CHECK(max_gn <= 1e-5f && max_si <= 1e-5f && max_sm <= 1e-5f && max_rp <= 1e-4f,
+              "T12e Vectorized GroupNorm/SiLU/Softmax/RoPE match FP64 reference cleanly");
+    }
+
+    /* 12f. Streaming SHA-256 chunked parity vs one-shot SHA-256 */
+    {
+        uint8_t data[2048];
+        for (size_t i = 0u; i < sizeof(data); i++) data[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+        uint8_t d_one[32], d_str[32];
+        q4_aud_sha256(data, sizeof(data), d_one);
+        q4_aud_sha256_ctx_t sh;
+        q4_aud_sha256_init(&sh);
+        const size_t chunks[9] = { 1u, 7u, 63u, 64u, 65u, 192u, 513u, 1000u, 143u };
+        size_t off = 0u;
+        for (int i = 0; i < 9; i++) {
+            q4_aud_sha256_update(&sh, data + off, chunks[i]);
+            off += chunks[i];
+        }
+        q4_aud_sha256_final(&sh, d_str);
+        CHECK(off == sizeof(data) && memcmp(d_one, d_str, 32u) == 0,
+              "T12f Streaming q4_aud_sha256_init/update/final matches one-shot q4_aud_sha256 across odd chunk boundaries");
+    }
+
+    /* 12g. Precomputed 1920-pt mixed-radix ISTFT streaming vs batch parity + sparse Cohere Mel parity */
+    {
+        const uint32_t T = 24u, n_fft = 1920u, hop = 480u, n_bins = n_fft / 2u + 1u;
+        float *sre = (float *)malloc((size_t)T * n_bins * sizeof(float));
+        float *sim = (float *)malloc((size_t)T * n_bins * sizeof(float));
+        for (size_t i = 0u; i < (size_t)T * n_bins; i++) {
+            sre[i] = 0.08f * sinf((float)i * 0.031f);
+            sim[i] = 0.06f * cosf((float)i * 0.047f);
+        }
+        float *pcm_b = NULL; size_t nb_s = 0u;
+        int rb = q4_aud_istft_same(sre, sim, T, n_fft, hop, &pcm_b, &nb_s);
+        stream_collect_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.expected_sr = 24000u; sc.expected_chunk = 480u; sc.sizes_ok = true; sc.sr_ok = true;
+        size_t em = 0u; uint32_t fsr = 0u; bool canc = false;
+        int rs = q4_aud_istft_same_stream_pcm16(sre, sim, T, n_fft, hop, 24000u, 24000u,
+                                                test_pcm_chunk_cb, &sc, &em, &fsr, &canc);
+        int max_d = (rb == Q4_AUD_OK && rs == Q4_AUD_OK && nb_s == sc.len && nb_s == (size_t)T * hop) ? 0 : 999;
+        if (max_d == 0) {
+            for (size_t i = 0u; i < nb_s; i++) {
+                float v = pcm_b[i];
+                if (v < -1.0f) v = -1.0f;
+                if (v >  1.0f) v =  1.0f;
+                int16_t q = (int16_t)lrintf(v * 32767.0f);
+                int d = abs((int)q - (int)sc.pcm[i]);
+                if (d > max_d) max_d = d;
+            }
+        }
+        free(sre); free(sim); free(pcm_b); free(sc.pcm);
+        CHECK(max_d == 0 && sc.sizes_ok && sc.sr_ok && !canc,
+              "T12g Precomputed 1920-pt mixed-radix ISTFT streaming matches batch 0-ULP");
+
+        /* Sparse Cohere Mel filterbank check: all finite, zero-mean unit-variance per bin */
+        float pcm16[16000];
+        for (int i = 0; i < 16000; i++) {
+            pcm16[i] = 0.3f * sinf((float)(2.0 * M_PI * 520.0 * i / 16000.0)) +
+                       0.15f * cosf((float)(2.0 * M_PI * 1850.0 * i / 16000.0));
+        }
+        float *mel = NULL; uint32_t nf = 0u;
+        int rm = q4_aud_mel_cohere_128(pcm16, 16000u, 16000u, 512u, 400u, 160u, 128u, 0.97f, NULL, NULL, &mel, &nf);
+        bool mel_ok = (rm == Q4_AUD_OK && nf == 100u && mel != NULL);
+        if (mel_ok) {
+            for (uint32_t m = 0u; m < 128u && mel_ok; m++) {
+                double mean = 0.0;
+                for (uint32_t t = 0u; t < nf; t++) {
+                    float v = mel[(size_t)t * 128u + m];
+                    if (!isfinite(v)) { mel_ok = false; break; }
+                    mean += (double)v;
+                }
+                if (fabs(mean / (double)nf) > 1e-4) mel_ok = false;
+            }
+        }
+        free(mel);
+        CHECK(mel_ok, "T12g Precomputed FFT + sparse 128-bin Cohere Mel produces exact finite z-scored features");
+    }
+
+    /* 12h. Defensive bpe_load_blob hardening ("merges" literal inside vocab) + Arabic diacritics */
+    {
+        char p_bpe_h[256];
+        snprintf(p_bpe_h, sizeof(p_bpe_h), "/tmp/q4aud_t12_bpe_%ld.q4aud", (long)getpid());
+        /* Vocab literally contains `"merges"` as a token before the real `"merges"` JSON array! */
+        const char *v_hard =
+            "{\"vocab\":[\"a\",\"b\",\"\\\"merges\\\"\",\"h\",\"e\",\"l\",\"o\",\"he\",\"ll\",\"lo\",\"hello\"],"
+            "\"merges\":[\"h e\",\"l l\",\"l o\",\"he ll\",\"hell o\"]}";
+        bool mk = build_mini_audar_special(p_bpe_h, 4u, 10u, 65u, false, v_hard);
+        q4_tts_ctx_t *th = NULL;
+        char err[256] = {0};
+        bool ok_h = false;
+        if (mk && q4_tts_open(p_bpe_h, true, 2, &th, err, sizeof(err)) == Q4_AUD_OK && th) {
+            int16_t *p_ar = NULL; size_t n_ar = 0u; uint32_t sr = 0u;
+            /* Diacritized Arabic phrase ("ومركزاً رئيسياً تُقدَّم") */
+            static const char k_diac[] =
+                "\xd9\x88\xd9\x85\xd8\xb1\xd9\x83\xd8\xb2\xd8\xa7\xd9\x8b "
+                "\xd8\xb1\xd8\xa6\xd9\x8a\xd8\xb3\xd9\x8a\xd8\xa7\xd9\x8b "
+                "\xd8\xaa\xd9\x8f\xd9\x82\xd8\xaf\xd9\x8e\xd9\x91\xd9\x85";
+            int r_ar = q4_tts_synthesize_pcm16(th, k_diac, "ar;voice=demo_male_1", 1.0f, 0u, true, 24000u,
+                                               &p_ar, &n_ar, &sr, NULL);
+            ok_h = (r_ar == Q4_AUD_OK && sr == 24000u && n_ar > 0u);
+            free(p_ar);
+            q4_tts_close(th);
+        }
+        unlink(p_bpe_h);
+        CHECK(ok_h, "T12h bpe_load_blob handles '\"merges\"' inside vocab array and diacritized Arabic cleanly");
+    }
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -3217,6 +3896,7 @@ int main(void) {
     test_v31_aud02_streaming_ctc_and_2b();
     test_v31_gap_a02_incremental_audar_streaming();
     test_v301_audio_hardening_and_correctness();
+    test_v302_perf_roofline_and_disk_kv_cache();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -809,6 +809,16 @@ bool q4_tts_get_last_stream_info(const q4_tts_ctx_t *ctx,
                                              out_total_codes, out_n_flushes, out_aborted);
 }
 
+void q4_tts_set_prefix_cache_dir(q4_tts_ctx_t *ctx, const char *dir_or_null) {
+    if (!ctx || !ctx->audar) return;
+    q4_tts_audar_set_prefix_cache_dir(ctx->audar, dir_or_null);
+}
+
+bool q4_tts_get_last_prefix_source(const q4_tts_ctx_t *ctx, int *out_source) {
+    if (!ctx || !ctx->audar) return false;
+    return q4_tts_audar_get_last_prefix_source(ctx->audar, out_source);
+}
+
 /* F5-TTS Sway Sampling ODE schedule (s = -1.0f):
  *   t_sway = t + s * (cos(pi/2 * t) - 1 + t)  for t in [0, 1]
  *   For s = -1.0f: t_sway = 1 - cos(pi/2 * t), strictly monotone 0 -> 1. */
@@ -1172,6 +1182,7 @@ void q4_audio_engine_close(q4_audio_engine_t *eng) {
     if (!eng) return;
     q4_asr_close(eng->asr);
     q4_tts_close(eng->tts);
+    q4_aud_scratch_release();
     if (eng->vad_mutex) {
         pthread_mutex_t *mu = (pthread_mutex_t *)eng->vad_mutex;
         pthread_mutex_destroy(mu);
