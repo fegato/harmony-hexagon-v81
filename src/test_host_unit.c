@@ -35,6 +35,7 @@
 #include "q4_kv_streamer.h"
 #include "thermal_guard.h"
 #include "q4_prewake.h"
+#include "q4_8gb_ace_skip.h"
 #if defined(Q4_USE_DSP_HOST_REF)
 #include "q4_dsp_internal.h"
 #endif
@@ -32214,6 +32215,69 @@ static void test_v302_e3_fuzz_regressions(void) {
     }
 }
 
+/* ---- V7 8 GB Cold-Miss-Only ACE + Watch-Your-Norms Eq. 4 token_alpha ---- */
+static void test_v7_8gb_cold_miss_ace_skip(void) {
+    q4_ace_cfg_t cfg;
+    q4_ace_cfg_default(&cfg);
+    cfg.default_score_thresh = 0.08f;
+
+    q4_ace_ctx_t ctx;
+    CHECK(q4_ace_ctx_init_uniform(&ctx, &cfg) == Q4_ACE_OK,
+          "v7 ace_skip: uniform init ok");
+
+    /* 1. Exact 20 KiB Q4AC serialize/load round-trip + fail-closed corruption */
+    uint8_t *blob = (uint8_t *)malloc(Q4_ACE_FILE_BYTES);
+    CHECK(blob != NULL, "v7 ace_skip: alloc Q4AC buffer");
+    if (blob) {
+        CHECK(q4_ace_ctx_serialize_buf(&ctx, blob, Q4_ACE_FILE_BYTES) == Q4_ACE_OK,
+              "v7 ace_skip: serialize Q4AC 20,736 B");
+        q4_ace_ctx_t loaded;
+        CHECK(q4_ace_ctx_load_buf(&loaded, blob, Q4_ACE_FILE_BYTES, NULL) == Q4_ACE_OK,
+              "v7 ace_skip: load valid Q4AC");
+        blob[Q4_ACE_HEADER_BYTES + 16u] ^= 0x01u;
+        CHECK(q4_ace_ctx_load_buf(&loaded, blob, Q4_ACE_FILE_BYTES, NULL) == Q4_ACE_ERR_BAD_MAGIC,
+              "v7 ace_skip: reject corrupted payload CRC32");
+        free(blob);
+    }
+
+    /* 2. Cold-miss-only skipping + RAM-hit & top-4 protection + Eq. 4 token_alpha */
+    const uint16_t eids[8]  = { 3u, 11u, 19u, 27u, 45u, 88u, 144u, 220u };
+    const float    probs[8] = { 0.36f, 0.22f, 0.14f, 0.10f, 0.06f, 0.05f, 0.04f, 0.03f };
+    const bool     all_hot[8] = { true, true, true, true, true, true, true, true };
+    const bool     mix[8]     = { true, true, false, false, true, false, false, false };
+    q4_ace_decision_t dec;
+
+    CHECK(q4_ace_select_cold_misses(&ctx, 5u, eids, probs, all_hot, NULL, 8u, 1.0f,
+                                    Q4_ACE_TOK_FLAG_NONE, &dec) == Q4_ACE_OK &&
+          dec.n_skipped == 0u && dec.token_alpha == 1.0f,
+          "v7 ace_skip: 100% RAM-cached eval skips 0 experts");
+
+    CHECK(q4_ace_select_cold_misses(&ctx, 5u, eids, probs, mix, NULL, 8u, 1.0f,
+                                    Q4_ACE_TOK_FLAG_NONE, &dec) == Q4_ACE_OK &&
+          (dec.keep_mask & 0x1Fu) == 0x1Fu && dec.n_skipped == 3u &&
+          dec.ufs_bytes_saved == 3ULL * Q4_ACE_DEFAULT_COLD_EXPERT_BYTES &&
+          fabsf(dec.token_alpha - 0.88f) <= 1.0e-5f,
+          "v7 ace_skip: skips only uncached ranks 5..7, keeps top-4 + RAM-hit slot 4, exact Eq. 4 alpha=0.88");
+
+    /* 3. High-entropy / Arabic protection disables skipping */
+    const float flat_p[8] = { 0.16f, 0.15f, 0.14f, 0.13f, 0.12f, 0.11f, 0.10f, 0.09f };
+    CHECK(q4_ace_select_cold_misses(&ctx, 5u, eids, flat_p, mix, NULL, 8u, 1.0f,
+                                    Q4_ACE_TOK_FLAG_NONE, &dec) == Q4_ACE_OK &&
+          dec.n_skipped == 0u && dec.guard_reason == Q4_ACE_GUARD_HIGH_ENTROPY,
+          "v7 ace_skip: high-entropy guard disables skipping");
+    CHECK(q4_ace_select_cold_misses(&ctx, 5u, eids, probs, mix, NULL, 8u, 1.0f,
+                                    Q4_ACE_TOK_FLAG_ARABIC_PROTECT, &dec) == Q4_ACE_OK &&
+          dec.n_skipped == 0u && dec.guard_reason == Q4_ACE_GUARD_ARABIC_PROTECTED,
+          "v7 ace_skip: Arabic protection flag disables skipping");
+
+    q4_ace_stats_t st;
+    q4_ace_get_stats(&ctx, &st);
+    CHECK(st.total_evals == 4ULL && st.cold_skipped == 3ULL &&
+          st.entropy_guard_overrides == 2ULL &&
+          st.ufs_bytes_saved == 3ULL * Q4_ACE_DEFAULT_COLD_EXPERT_BYTES,
+          "v7 ace_skip: telemetry counters match exact eval history");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -32309,6 +32373,7 @@ int main(void) {
     test_v325_1752_dfly2_mb_embd_fetch();
     test_v302_e3_fuzz_regressions();
     test_v302_multisoc_va_ledger();
+    test_v7_8gb_cold_miss_ace_skip();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
