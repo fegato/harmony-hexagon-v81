@@ -1893,15 +1893,11 @@ static void test_mushaf_tiler_and_anchored_stitcher(void) {
  * Test 7: Community Audit Hardening (#209 PR203-1..7 & #200 PR185-1)
  * ========================================================================= */
 
-static int write_synthetic_q4vo_json_vocab(const char *path, uint32_t seed) {
-    /* Write a standard 24L synthetic .q4vo, then rewrite its Q4VT token table so EVERY
-     * token decodes to a valid grounded JSON block (allowing max_new_tokens=1 to emit
-     * authentic grounded JSON on every Mushaf strip!). */
-    if (write_synthetic_q4vo_ex(path, 24u, Q4_VLOCR_OVISOCR3_GQA_MASK,
-                                Q4_VLOCR_QT_W4_G64, true, false, seed) != 0) {
-        return -1;
-    }
-    FILE *fp = fopen(path, "rb");
+static int rewrite_q4vo_token_table(const char *src_path, const char *dst_path,
+                                    const char *default_piece,
+                                    int32_t special_tok_id,
+                                    const char *special_piece) {
+    FILE *fp = fopen(src_path, "rb");
     if (!fp) return -1;
     fseek(fp, 0, SEEK_END);
     const long fsz = ftell(fp);
@@ -1917,22 +1913,26 @@ static int write_synthetic_q4vo_json_vocab(const char *path, uint32_t seed) {
     memcpy(&hdr, orig, sizeof(hdr));
     const uint32_t V = hdr.vocab_size;
 
-    const char *jblk =
-        "[{\"bbox\":[100,200,900,800],\"type\":\"text\",\"text\":"
-        "\"\xD8\xA8\xD9\x90\xD8\xB3\xD9\x92\xD9\x85\xD9\x90 \xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90\"}]";
-    const size_t jlen = strlen(jblk);
-
     syn_buf_t tok_tbl = { NULL, 0u, 0u };
+    syn_buf_t blob    = { NULL, 0u, 0u };
+    uint32_t *offs    = (uint32_t *)calloc((size_t)V + 1u, sizeof(uint32_t));
+    if (!offs) { free(orig); return -1; }
+
+    for (uint32_t i = 0u; i < V; i++) {
+        offs[i] = (uint32_t)blob.len;
+        const char *piece = ((int32_t)i == special_tok_id && special_piece)
+                          ? special_piece : default_piece;
+        sb_append(&blob, piece, strlen(piece));
+    }
+    offs[V] = (uint32_t)blob.len;
+
     const uint32_t magic_t = Q4_VLOCR_TOK_MAGIC;
     sb_append(&tok_tbl, &magic_t, 4u);
     sb_append(&tok_tbl, &V, 4u);
-    for (uint32_t i = 0u; i <= V; i++) {
-        const uint32_t off = (uint32_t)((size_t)i * jlen);
-        sb_append(&tok_tbl, &off, 4u);
-    }
-    for (uint32_t i = 0u; i < V; i++) {
-        sb_append(&tok_tbl, jblk, jlen);
-    }
+    sb_append(&tok_tbl, offs, ((size_t)V + 1u) * 4u);
+    sb_append(&tok_tbl, blob.data, blob.len);
+    free(offs);
+    free(blob.data);
 
     /* Rebuild file with updated tok_table (shifted offsets if vit_data_off grows) */
     syn_buf_t fbuf = { NULL, 0u, 0u };
@@ -1965,7 +1965,7 @@ static int write_synthetic_q4vo_json_vocab(const char *path, uint32_t seed) {
     hdr.header_crc32 = q4_vlocr_crc32(&hdr, offsetof(q4_vlocr_header_t, header_crc32));
     memcpy(fbuf.data, &hdr, sizeof(hdr));
 
-    FILE *wf = fopen(path, "wb");
+    FILE *wf = fopen(dst_path, "wb");
     int wrc = -1;
     if (wf) {
         if (fwrite(fbuf.data, 1u, fbuf.len, wf) == fbuf.len) wrc = 0;
@@ -1975,6 +1975,17 @@ static int write_synthetic_q4vo_json_vocab(const char *path, uint32_t seed) {
     free(fbuf.data);
     free(orig);
     return wrc;
+}
+
+static int write_synthetic_q4vo_json_vocab(const char *path, uint32_t seed) {
+    if (write_synthetic_q4vo_ex(path, 24u, Q4_VLOCR_OVISOCR3_GQA_MASK,
+                                Q4_VLOCR_QT_W4_G64, true, false, seed) != 0) {
+        return -1;
+    }
+    const char *jblk =
+        "[{\"bbox\":[100,200,900,800],\"type\":\"text\",\"text\":"
+        "\"\xD8\xA8\xD9\x90\xD8\xB3\xD9\x92\xD9\x85\xD9\x90 \xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90\"}]";
+    return rewrite_q4vo_token_table(path, path, jblk, -1, NULL);
 }
 
 static int write_synthetic_q4vo_kv_oom_bomb(const char *path) {
@@ -2193,15 +2204,19 @@ static void test_community_209_200_vlocr_hardening(const char *argv0) {
             const long sz = ftell(fp);
             fseek(fp, 0, SEEK_SET);
             uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-            if (buf && fread(buf, 1u, (size_t)sz, fp) == (size_t)sz) {
+            if (buf && sz > 0 && fread(buf, 1u, (size_t)sz, fp) == (size_t)sz) {
                 q4_vlocr_header_t h;
-                memcpy(&h, buf, sizeof(h));
-                /* Attacker clears Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256, tampers LLM weight,
-                 * and updates only non-cryptographic header_crc32! */
-                h.flags &= ~Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256;
-                buf[h.llm_data_off] ^= 0xA5u;
-                h.header_crc32 = q4_vlocr_crc32(&h, offsetof(q4_vlocr_header_t, header_crc32));
-                memcpy(buf, &h, sizeof(h));
+                if ((size_t)sz >= sizeof(h)) {
+                    memcpy(&h, buf, sizeof(h));
+                    /* Attacker clears Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256, tampers LLM weight,
+                     * and updates only non-cryptographic header_crc32! */
+                    h.flags &= ~Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256;
+                    if (h.llm_data_off < (uint64_t)sz) {
+                        buf[h.llm_data_off] ^= 0xA5u;
+                    }
+                    h.header_crc32 = q4_vlocr_crc32(&h, offsetof(q4_vlocr_header_t, header_crc32));
+                    memcpy(buf, &h, sizeof(h));
+                }
 
                 FILE *wf = fopen(bypass_p, "wb");
                 if (wf) {
@@ -2352,6 +2367,167 @@ static void test_community_209_200_vlocr_hardening(const char *argv0) {
                 (void)remove(jpdf);
             }
             q4_vlocr_result_free(&tres);
+
+            /* 7.3c [PR203-4 P0]: Empty grounded JSON containers ("[]", {"blocks":[]}, empty figure)
+             * MUST parse as valid 0-block JSON (not non-JSON prose!), and a blank middle strip
+             * returning "[]" MUST NOT abort JSON merging or destroy Y-remapping on 3-strip pages! */
+            {
+                q4_vlocr_doc_t ed;
+                CHECK(q4_vlocr_parse_grounded_json_only("[]", 100u, 100u, &ed) == 1 && ed.n_blocks == 0u,
+                      "7.3c parse_grounded_json_only accepts empty [] as valid 0-block JSON");
+                q4_vlocr_doc_free(&ed);
+                CHECK(q4_vlocr_parse_grounded_json_only("{\"blocks\":[]}", 100u, 100u, &ed) == 1 && ed.n_blocks == 0u,
+                      "7.3c parse_grounded_json_only accepts {\"blocks\":[]} as valid 0-block JSON");
+                q4_vlocr_doc_free(&ed);
+                CHECK(q4_vlocr_parse_grounded_json_only("[{\"bbox\":[10,20,30,40],\"type\":\"figure\",\"text\":\"\"}]",
+                                                        100u, 100u, &ed) == 1 && ed.n_blocks == 0u,
+                      "7.3c parse_grounded_json_only accepts empty-text figure block as valid 0-block JSON");
+                q4_vlocr_doc_free(&ed);
+                CHECK(q4_vlocr_parse_grounded_json_only("```json\n[]\n```", 100u, 100u, &ed) == 1 && ed.n_blocks == 0u,
+                      "7.3c parse_grounded_json_only accepts fenced empty [] as valid 0-block JSON");
+                q4_vlocr_doc_free(&ed);
+                CHECK(q4_vlocr_parse_grounded_json_only("[1] footnote prose", 100u, 100u, &ed) == 0 &&
+                      q4_vlocr_parse_grounded_json_only("[10,20,30,40] inline", 100u, 100u, &ed) == 0 &&
+                      q4_vlocr_parse_grounded_json_only("[] trailing prose", 100u, 100u, &ed) == 0 &&
+                      q4_vlocr_parse_grounded_json_only("plain Arabic text", 100u, 100u, &ed) == 0,
+                      "7.3c parse_grounded_json_only still rejects non-JSON prose and inline boxes");
+
+                /* Build untied 4-layer synthetic .q4vo so opaque white vs opaque dark
+                 * strips predict distinct token IDs, map blank token -> "[]" and dark
+                 * token -> LineA JSON, and verify 3-strip 16x72 tiling! */
+                char j3model[160];
+                snprintf(j3model, sizeof(j3model), "/tmp/test_vlocr_c209_j3_%ld.q4vo", pid);
+                CHECK(write_synthetic_q4vo_ex(j3model, 4u, 0x8ULL,
+                                              Q4_VLOCR_QT_F16, false, false, 2u) == 0,
+                      "7.3c build untied synthetic .q4vo for 3-strip empty-JSON test");
+                q4_vlocr_engine_t *j3probe = NULL;
+                int32_t tok_blank = -1, tok_dark = -1;
+                q4_vlocr_gen_opts_t go3;
+                q4_vlocr_gen_opts_default(&go3);
+                go3.max_new_tokens = 1u;
+                go3.stop_on_eos    = false;
+                if (q4_vlocr_open(j3model, &jopts, &j3probe) == Q4_VLOCR_OK && j3probe != NULL) {
+                    uint8_t s_blank[16u * 24u * 4u];
+                    uint8_t s_dark[16u * 24u * 4u];
+                    fill_rgba_rect(s_blank, 16u, 24u, 0u, 0u, 16u, 24u, 255u, 255u, 255u);
+                    fill_rgba_rect(s_dark,  16u, 24u, 0u, 0u, 16u, 24u,  10u,  10u,  10u);
+                    q4_vlocr_result_t r_bl, r_dk;
+                    if (q4_vlocr_recognize_rgba(j3probe, s_blank, 16u, 24u, pref, 1u, NULL, 0u, &go3,
+                                                NULL, NULL, &r_bl) == Q4_VLOCR_OK && r_bl.n_tokens == 1u) {
+                        tok_blank = r_bl.token_ids[0];
+                    }
+                    q4_vlocr_result_free(&r_bl);
+                    if (q4_vlocr_recognize_rgba(j3probe, s_dark, 16u, 24u, pref, 1u, NULL, 0u, &go3,
+                                                NULL, NULL, &r_dk) == Q4_VLOCR_OK && r_dk.n_tokens == 1u) {
+                        tok_dark = r_dk.token_ids[0];
+                    }
+                    q4_vlocr_result_free(&r_dk);
+                    q4_vlocr_close(j3probe);
+                }
+                CHECK(tok_blank >= 0 && tok_dark >= 0 && tok_blank != tok_dark,
+                      "7.3c distinct blank vs dark strip tokens for 3-strip empty-JSON repro");
+
+                if (tok_blank >= 0 && tok_dark >= 0 && tok_blank != tok_dark) {
+                    CHECK(rewrite_q4vo_token_table(j3model, j3model,
+                              "[{\"bbox\":[100,200,900,800],\"type\":\"text\",\"text\":\"LineA\"}]",
+                              tok_blank, "[]") == 0,
+                          "7.3c write 3-strip mixed empty-JSON/LineA synthetic .q4vo");
+                    q4_vlocr_engine_t *j3eng = NULL;
+                    CHECK(q4_vlocr_open(j3model, &jopts, &j3eng) == Q4_VLOCR_OK && j3eng != NULL,
+                          "7.3c open 3-strip mixed empty-JSON/LineA engine");
+                    if (j3eng) {
+                        const uint32_t w3 = 16u, h3 = 72u;
+                        uint8_t p3[16u * 72u * 4u];
+                        fill_rgba_rect(p3, w3, h3, 0u, 0u, w3, h3, 255u, 255u, 255u);
+                        /* Strip 0 [0..24) dark, Strip 1 [24..48) blank, Strip 2 [48..72) dark */
+                        fill_rgba_rect(p3, w3, h3, 0u,  0u, w3, 24u, 10u, 10u, 10u);
+                        fill_rgba_rect(p3, w3, h3, 0u, 48u, w3, 72u, 10u, 10u, 10u);
+
+                        q4_vlocr_strip_opts_t so3;
+                        q4_vlocr_strip_opts_default(&so3);
+                        so3.max_strip_height = 24u;
+                        so3.overlap_px       = 1u; /* half_ov == 0 -> exact [0..24), [24..48), [48..72) */
+                        so3.valley_search_px = 0u;
+                        so3.flags           |= Q4_VLOCR_TILER_NO_PAGE_CROP |
+                                               Q4_VLOCR_TILER_NO_DESKEW |
+                                               Q4_VLOCR_TILER_NO_ILLUM_NORM;
+
+                        q4_vlocr_result_t r3;
+                        CHECK(q4_vlocr_recognize_tiled_rgba(j3eng, p3, w3, h3, &so3,
+                                                            pref, 1u, NULL, 0u, &go3,
+                                                            NULL, NULL, &r3) == Q4_VLOCR_OK &&
+                              r3.stats.n_strips == 3u && r3.text != NULL,
+                              "7.3c 3-strip page with blank middle \"[]\" strip succeeds");
+                        if (r3.text) {
+                            q4_vlocr_doc_t d3;
+                            CHECK(r3.text[0] == '[' && strstr(r3.text, "]\n[") == NULL &&
+                                  q4_vlocr_parse_grounded_output(r3.text, w3, h3, &d3) == Q4_OCR_OK &&
+                                  d3.n_blocks == 2u &&
+                                  d3.blocks[0].bbox_norm[1] < 100.0f &&
+                                  d3.blocks[0].bbox_norm[3] < 350.0f &&
+                                  d3.blocks[1].bbox_norm[1] > 700.0f &&
+                                  d3.blocks[1].bbox_norm[3] > 900.0f,
+                                  "7.3c [P0] blank middle \"[]\" strip preserves full-page Y remap & both dark strips!");
+                            q4_vlocr_doc_free(&d3);
+                        }
+                        q4_vlocr_result_free(&r3);
+
+                        /* All-blank 3-strip page returning "[]" on every strip -> emits "[]" */
+                        fill_rgba_rect(p3, w3, h3, 0u, 0u, w3, h3, 255u, 255u, 255u);
+                        q4_vlocr_result_t r_all_bl;
+                        CHECK(q4_vlocr_recognize_tiled_rgba(j3eng, p3, w3, h3, &so3,
+                                                            pref, 1u, NULL, 0u, &go3,
+                                                            NULL, NULL, &r_all_bl) == Q4_VLOCR_OK &&
+                              r_all_bl.text != NULL && strcmp(r_all_bl.text, "[]") == 0,
+                              "7.3c [P0] all-blank grounded JSON strips emit clean \"[]\"");
+                        q4_vlocr_result_free(&r_all_bl);
+                        q4_vlocr_close(j3eng);
+                    }
+                }
+                (void)remove(j3model);
+            }
+
+            /* 7.3d [PR203-4 P1]: Single-strip cropped Mushaf grounded JSON stream_cb == out_res->text */
+            {
+                const uint32_t mw = 256u, mh = 256u;
+                uint8_t *mpage = (uint8_t *)malloc((size_t)mw * (size_t)mh * 4u);
+                CHECK(mpage != NULL, "7.3d alloc 256x256 cropped single-strip page");
+                if (mpage) {
+                    /* Dark outer desk margins [0..48) & [208..256), bright inner page [48..208) with 2 text lines */
+                    fill_rgba_rect(mpage, mw, mh, 0u, 0u, mw, mh, 20u, 20u, 24u);
+                    fill_rgba_rect(mpage, mw, mh, 48u, 24u, 208u, 232u, 248u, 246u, 240u);
+                    fill_rgba_rect(mpage, mw, mh, 70u, 70u, 186u, 96u, 22u, 22u, 24u);
+                    fill_rgba_rect(mpage, mw, mh, 70u, 140u, 186u, 166u, 22u, 22u, 24u);
+
+                    q4_vlocr_strip_opts_t sm;
+                    q4_vlocr_strip_opts_default(&sm);
+                    sm.flags |= Q4_VLOCR_TILER_NO_DESKEW | Q4_VLOCR_TILER_NO_ILLUM_NORM;
+
+                    stream_acc_t macc;
+                    memset(&macc, 0, sizeof(macc));
+                    macc.all_valid_utf8 = true;
+                    q4_vlocr_result_t mres;
+                    CHECK(q4_vlocr_recognize_tiled_rgba(jeng, mpage, mw, mh, &sm,
+                                                        pref, 1u, suff, 1u, &go,
+                                                        test_stream_cb, &macc, &mres) == Q4_VLOCR_OK &&
+                          mres.text != NULL,
+                          "7.3d single-strip cropped Mushaf grounded JSON recognize succeeds");
+                    if (mres.text) {
+                        q4_vlocr_doc_t md;
+                        CHECK(macc.all_valid_utf8 &&
+                              strcmp(macc.buf, mres.text) == 0 &&
+                              q4_vlocr_parse_grounded_output(mres.text, mw, mh, &md) == Q4_OCR_OK &&
+                              md.n_blocks == 1u &&
+                              md.blocks[0].bbox_norm[0] > 180.0f &&
+                              md.blocks[0].bbox_norm[2] < 820.0f,
+                              "7.3d [P1] single-strip cropped stream_cb matches remapped out_res->text byte-for-byte!");
+                        q4_vlocr_doc_free(&md);
+                    }
+                    q4_vlocr_result_free(&mres);
+                    free(mpage);
+                }
+            }
+
             q4_vlocr_close(jeng);
         }
         (void)remove(jmodel);

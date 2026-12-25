@@ -1333,6 +1333,10 @@ int q4_vlocr_open(const char *q4vo_path,
     }
 
     /* 7. Map ONLY LLM section (ViT remains unmapped -> 0 B ViT RAM at rest!) */
+    if (eng->hdr.llm_data_bytes > (uint64_t)SIZE_MAX) {
+        q4_vlocr_close(eng);
+        return Q4_VLOCR_ERR_OOM;
+    }
     rc = vl_mmap_section(fd, eng->hdr.llm_data_off, (size_t)eng->hdr.llm_data_bytes, &eng->llm_map);
     if (rc != Q4_VLOCR_OK) { q4_vlocr_close(eng); return rc; }
     eng->stats.llm_mapped_bytes = eng->hdr.llm_data_bytes;
@@ -2015,6 +2019,9 @@ int q4_vlocr_encode_rgba(q4_vlocr_engine_t *eng,
     }
 
     /* Lazily mmap ONLY the ViT section [vit_data_off .. +vit_data_bytes) */
+    if (h->vit_data_bytes > (uint64_t)SIZE_MAX) {
+        return Q4_VLOCR_ERR_OOM;
+    }
     vl_mmap_region_t vit_map;
     rc = vl_mmap_section(eng->fd, h->vit_data_off, (size_t)h->vit_data_bytes, &vit_map);
     if (rc != Q4_VLOCR_OK) return rc;
@@ -5908,32 +5915,51 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
         if (rc != Q4_VLOCR_OK) return rc;
         n_strips = plan.n_strips;
         if (n_strips <= 1u) {
+            q4_vlocr_rect_t sr;
+            sr.x0 = plan.page_crop_box.x0 + plan.strips[0].src_box.x0;
+            sr.y0 = plan.page_crop_box.y0 + plan.strips[0].src_box.y0;
+            sr.x1 = plan.page_crop_box.x0 + plan.strips[0].src_box.x1;
+            sr.y1 = plan.page_crop_box.y0 + plan.strips[0].src_box.y1;
+            if (sr.x0 > width)  sr.x0 = width;
+            if (sr.y0 > height) sr.y0 = height;
+            if (sr.x1 > width)  sr.x1 = width;
+            if (sr.y1 > height) sr.y1 = height;
+            const bool cropped = (sr.x0 > 0u || sr.y0 > 0u || sr.x1 < width || sr.y1 < height);
+
+            vl_tiled_cancel_probe_t sprobe;
+            sprobe.inner_cb   = stream_cb;
+            sprobe.inner_user = stream_user;
+
             rc = q4_vlocr_recognize_rgba(eng, plan.strips[0].rgba,
                                          plan.strips[0].width, plan.strips[0].height,
                                          prefix_tokens_opt, n_prefix,
                                          suffix_tokens_opt, n_suffix,
-                                         gopts_opt, stream_cb, stream_user, out_res);
-            if (rc == Q4_VLOCR_OK && out_res->text && out_res->text[0]) {
-                q4_vlocr_rect_t sr;
-                sr.x0 = plan.page_crop_box.x0 + plan.strips[0].src_box.x0;
-                sr.y0 = plan.page_crop_box.y0 + plan.strips[0].src_box.y0;
-                sr.x1 = plan.page_crop_box.x0 + plan.strips[0].src_box.x1;
-                sr.y1 = plan.page_crop_box.y0 + plan.strips[0].src_box.y1;
-                if (sr.x0 > width)  sr.x0 = width;
-                if (sr.y0 > height) sr.y0 = height;
-                if (sr.x1 > width)  sr.x1 = width;
-                if (sr.y1 > height) sr.y1 = height;
-                if (sr.x0 > 0u || sr.y0 > 0u || sr.x1 < width || sr.y1 < height) {
-                    const char *tarr[1] = { out_res->text };
-                    char *remapped = NULL;
-                    int mrc = vl_merge_grounded_json_strips(tarr, &sr, 1u, width, height, &remapped);
-                    if (mrc == 1 && remapped) {
-                        free(out_res->text);
-                        out_res->text = remapped;
-                    } else if (mrc < 0) {
-                        q4_vlocr_result_free(out_res);
-                        rc = mrc;
-                    }
+                                         gopts_opt,
+                                         (cropped && stream_cb) ? vl_tiled_cancel_probe_cb : stream_cb,
+                                         (cropped && stream_cb) ? (void *)&sprobe : stream_user,
+                                         out_res);
+            if (rc == Q4_VLOCR_OK && cropped && out_res->text && out_res->text[0]) {
+                const char *tarr[1] = { out_res->text };
+                char *remapped = NULL;
+                int mrc = vl_merge_grounded_json_strips(tarr, &sr, 1u, width, height, &remapped);
+                if (mrc == 1 && remapped) {
+                    free(out_res->text);
+                    out_res->text = remapped;
+                } else if (mrc < 0) {
+                    q4_vlocr_result_free(out_res);
+                    rc = mrc;
+                }
+            }
+            if (rc == Q4_VLOCR_OK && cropped && stream_cb &&
+                !out_res->stopped_by_cancel && out_res->text && out_res->text[0]) {
+                if (vl_emit_utf8_stream_chunks(out_res->text, strlen(out_res->text),
+                                               stream_cb, stream_user)) {
+                    out_res->stopped_by_cancel       = true;
+                    out_res->stopped_by_eos          = false;
+                    out_res->stats.stopped_by_cancel = true;
+                    out_res->stats.stopped_by_eos    = false;
+                    eng->stats.stopped_by_cancel     = true;
+                    eng->stats.stopped_by_eos        = false;
                 }
             }
             q4_vlocr_mushaf_plan_free(&plan);

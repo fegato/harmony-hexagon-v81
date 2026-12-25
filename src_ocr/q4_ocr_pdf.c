@@ -1913,11 +1913,15 @@ static void vlocr_json_skip_value(const char *s, size_t len, size_t *pos) {
     }
 }
 
-static int vlocr_try_parse_json_blocks(const char *s, size_t len, q4_vlocr_doc_t *doc, uint32_t *cap) {
+static int vlocr_try_parse_json_blocks(const char *s, size_t len, q4_vlocr_doc_t *doc,
+                                       uint32_t *cap, bool *out_valid_json_opt) {
     /* Iterate across one or more consecutive whitespace/fence-separated JSON arrays
      * or wrapper objects (e.g., multi-strip Mushaf grounded outputs "[...]\n[...]"). */
+    if (out_valid_json_opt) *out_valid_json_opt = false;
     size_t pos = 0u;
     uint32_t parsed = 0u;
+    uint32_t containers_closed = 0u;
+    bool saw_syntax_err = false;
 
     while (pos < len) {
         const size_t iter_start = pos;
@@ -1930,7 +1934,10 @@ static int vlocr_try_parse_json_blocks(const char *s, size_t len, q4_vlocr_doc_t
             while (pos < len && s[pos] != '\n') pos++;
             continue;
         }
-        if (s[pos] != '[' && s[pos] != '{') break;
+        if (s[pos] != '[' && s[pos] != '{') {
+            saw_syntax_err = true;
+            break;
+        }
 
         bool in_wrapper_obj = false;
         if (s[pos] == '{') {
@@ -1960,12 +1967,16 @@ static int vlocr_try_parse_json_blocks(const char *s, size_t len, q4_vlocr_doc_t
             }
             if (!entered_arr) {
                 pos = save;
+                saw_syntax_err = true;
                 break;
             }
             in_wrapper_obj = true;
         }
 
-        if (pos >= len || s[pos] != '[') break;
+        if (pos >= len || s[pos] != '[') {
+            saw_syntax_err = true;
+            break;
+        }
         pos++; /* skip '[' */
         bool saw_close = false;
 
@@ -1977,21 +1988,36 @@ static int vlocr_try_parse_json_blocks(const char *s, size_t len, q4_vlocr_doc_t
                 saw_close = true;
                 break;
             }
-            if (s[pos] != '{') break;
+            if (s[pos] != '{') {
+                saw_syntax_err = true;
+                break;
+            }
             pos++; /* skip '{' */
 
             float bbox[4] = { 0.0f, 0.0f, 1000.0f, 1000.0f };
             bool  has_bbox = false;
+            bool  saw_elem_close = false;
             char *text_val = NULL;
             char *type_val = NULL;
 
             while (pos < len) {
                 vlocr_skip_ws(s, len, &pos);
-                if (pos >= len || s[pos] == '}') { if (pos < len) pos++; break; }
-                if (s[pos] != '"') break;
+                if (pos >= len) break;
+                if (s[pos] == '}') {
+                    pos++;
+                    saw_elem_close = true;
+                    break;
+                }
+                if (s[pos] != '"') {
+                    saw_syntax_err = true;
+                    break;
+                }
                 const size_t field_start = pos;
                 char *key = NULL;
-                if (!vlocr_json_parse_string(s, len, &pos, &key)) break;
+                if (!vlocr_json_parse_string(s, len, &pos, &key)) {
+                    saw_syntax_err = true;
+                    break;
+                }
                 vlocr_skip_ws(s, len, &pos);
                 if (pos < len && s[pos] == ':') pos++;
                 vlocr_skip_ws(s, len, &pos);
@@ -2031,11 +2057,17 @@ static int vlocr_try_parse_json_blocks(const char *s, size_t len, q4_vlocr_doc_t
                     vlocr_json_skip_value(s, len, &pos);
                 }
                 free(key);
-                if (pos <= field_start) break;
+                if (pos <= field_start) {
+                    saw_syntax_err = true;
+                    break;
+                }
                 vlocr_skip_ws(s, len, &pos);
                 if (pos < len && s[pos] == ',') pos++;
             }
 
+            if (!saw_elem_close) {
+                saw_syntax_err = true;
+            }
             if (text_val && text_val[0] && has_bbox) {
                 const q4_vlocr_block_type_t bt = vlocr_classify_type(type_val, text_val);
                 int rc = vlocr_doc_push_block(doc, cap, bt, bbox, text_val);
@@ -2044,34 +2076,66 @@ static int vlocr_try_parse_json_blocks(const char *s, size_t len, q4_vlocr_doc_t
             }
             free(text_val);
             free(type_val);
+            if (saw_syntax_err) break;
 
             vlocr_skip_ws(s, len, &pos);
-            if (pos < len && s[pos] == ',') pos++;
+            if (pos < len && s[pos] == ',') {
+                pos++;
+                vlocr_skip_ws(s, len, &pos);
+                if (pos >= len || s[pos] != '{') {
+                    saw_syntax_err = true;
+                    break;
+                }
+            }
         }
 
-        if (!saw_close) break;
+        if (!saw_close || saw_syntax_err) {
+            saw_syntax_err = true;
+            break;
+        }
 
         if (in_wrapper_obj) {
+            bool saw_obj_close = false;
             while (pos < len) {
                 vlocr_skip_ws(s, len, &pos);
                 if (pos >= len) break;
-                if (s[pos] == '}') { pos++; break; }
+                if (s[pos] == '}') {
+                    pos++;
+                    saw_obj_close = true;
+                    break;
+                }
                 if (s[pos] == ',') { pos++; continue; }
                 if (s[pos] == '"') {
                     char *k = NULL;
-                    if (!vlocr_json_parse_string(s, len, &pos, &k)) break;
+                    if (!vlocr_json_parse_string(s, len, &pos, &k)) {
+                        saw_syntax_err = true;
+                        break;
+                    }
                     free(k);
                     vlocr_skip_ws(s, len, &pos);
                     if (pos < len && s[pos] == ':') pos++;
                     const size_t before = pos;
                     vlocr_json_skip_value(s, len, &pos);
-                    if (pos == before) break;
+                    if (pos == before) {
+                        saw_syntax_err = true;
+                        break;
+                    }
                 } else {
+                    saw_syntax_err = true;
                     break;
                 }
             }
+            if (!saw_obj_close || saw_syntax_err) {
+                saw_syntax_err = true;
+                break;
+            }
         }
+        containers_closed++;
         if (pos <= iter_start) break;
+    }
+
+    if (out_valid_json_opt) {
+        *out_valid_json_opt = (!saw_syntax_err && containers_closed > 0u && pos == len);
     }
     return (parsed > 0u) ? 1 : 0;
 }
@@ -2091,12 +2155,18 @@ int q4_vlocr_parse_grounded_json_only(const char *vlm_output_utf8,
     if (len == 0u) return 0;
 
     uint32_t cap = 0u;
-    int jrc = vlocr_try_parse_json_blocks(vlm_output_utf8, len, out_doc, &cap);
-    if (jrc <= 0) {
+    bool valid_json_container = false;
+    int jrc = vlocr_try_parse_json_blocks(vlm_output_utf8, len, out_doc, &cap,
+                                          &valid_json_container);
+    if (jrc < 0) {
         q4_vlocr_doc_free(out_doc);
         return jrc;
     }
-    return 1;
+    if (jrc > 0 || valid_json_container) {
+        return 1;
+    }
+    q4_vlocr_doc_free(out_doc);
+    return 0;
 }
 
 int q4_vlocr_parse_grounded_output(const char *vlm_output_utf8,
@@ -2117,7 +2187,7 @@ int q4_vlocr_parse_grounded_output(const char *vlm_output_utf8,
     uint32_t cap = 0u;
 
     /* Pass 1: OvisOCR3 / Nuqta structured JSON with normalized [0, 1000) bboxes */
-    int jrc = vlocr_try_parse_json_blocks(vlm_output_utf8, len, out_doc, &cap);
+    int jrc = vlocr_try_parse_json_blocks(vlm_output_utf8, len, out_doc, &cap, NULL);
     if (jrc < 0) { q4_vlocr_doc_free(out_doc); return jrc; }
     if (jrc > 0) return Q4_OCR_OK;
 

@@ -661,8 +661,9 @@ typedef struct q4_vlocr_doc {
 int  q4_vlocr_parse_table_to_text(const char *markup_utf8,
                                   char **out_plain_utf8);
 
-/* Parse ONLY OvisOCR3 / Nuqta structured JSON blocks (returns 1 if >= 1 JSON block
- * was parsed, 0 if input is not grounded JSON, or negative Q4_OCR_ERR_* on error). */
+/* Parse ONLY OvisOCR3 / Nuqta structured JSON blocks (returns 1 if valid grounded JSON
+ * container — including empty "[]" / {"blocks":[]} with out_doc->n_blocks == 0,
+ * 0 if input is not grounded JSON, or negative Q4_OCR_ERR_* on error). */
 int  q4_vlocr_parse_grounded_json_only(const char *vlm_output_utf8,
                                        uint32_t page_w,
                                        uint32_t page_h,
