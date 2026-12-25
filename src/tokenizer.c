@@ -24,6 +24,52 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#if defined(__aarch64__) && !defined(Q4_NO_ASM)
+#include <arm_neon.h>
+#define Q4_TOK_HAVE_NEON 1
+#else
+#define Q4_TOK_HAVE_NEON 0
+#endif
+
+/* O(1) L1-resident Unicode category bitmasks (exact match to uc_is_* below) */
+#define UC_CLS_NONE   0u
+#define UC_CLS_LETTER 1u
+#define UC_CLS_MARK   2u
+#define UC_CLS_NUMBER 4u
+#define UC_CLS_SPACE  8u
+
+/* 128 B exact ASCII classification LUT (0x00..0x7F) */
+static const uint8_t kAsciiClass128[128] = {
+    0,0,0,0,0,0,0,0, 0,8,8,8,8,8,0,0, /* 0x00..0x0F: \t \n \v \f \r = SPACE (8) */
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, /* 0x10..0x1F */
+    8,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, /* 0x20..0x2F: ' ' = SPACE (8) */
+    4,4,4,4,4,4,4,4, 4,4,0,0,0,0,0,0, /* 0x30..0x3F: '0'..'9' = NUMBER (4) */
+    0,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, /* 0x40..0x4F: 'A'..'O' = LETTER (1) */
+    1,1,1,1,1,1,1,1, 1,1,1,0,0,0,0,0, /* 0x50..0x5F: 'P'..'Z' = LETTER (1) */
+    0,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, /* 0x60..0x6F: 'a'..'o' = LETTER (1) */
+    1,1,1,1,1,1,1,1, 1,1,1,0,0,0,0,0  /* 0x70..0x7F: 'p'..'z' = LETTER (1) */
+};
+
+/* 256 B exact Arabic block classification LUT (U+0600..U+06FF: letters, Tashkeel, Arabic-Indic digits) */
+static const uint8_t kArabicClass256[256] = {
+    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, /* 0x0600..0x060F */
+    2,2,2,2, 2,2,2,2, 2,2,2,0, 0,0,0,0, /* 0x0610..0x061F */
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, /* 0x0620..0x062F */
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, /* 0x0630..0x063F */
+    1,1,1,1, 1,1,1,1, 1,1,1,2, 2,2,2,2, /* 0x0640..0x064F */
+    2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2, /* 0x0650..0x065F */
+    4,4,4,4, 4,4,4,4, 4,4,0,0, 0,0,1,1, /* 0x0660..0x066F */
+    2,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, /* 0x0670..0x067F */
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, /* 0x0680..0x068F */
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, /* 0x0690..0x069F */
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, /* 0x06A0..0x06AF */
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, /* 0x06B0..0x06BF */
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, /* 0x06C0..0x06CF */
+    1,1,1,1, 1,1,2,2, 2,2,2,2, 2,0,0,2, /* 0x06D0..0x06DF */
+    2,2,2,2, 2,1,1,2, 2,0,2,2, 2,2,1,1, /* 0x06E0..0x06EF */
+    4,4,4,4, 4,4,4,4, 4,4,1,1, 1,0,0,1  /* 0x06F0..0x06FF */
+};
+
 /* ---- FNV-1a hashing ---- */
 static inline uint64_t fnv1a_bytes(const uint8_t *p, size_t len) {
     uint64_t h = 14695981039346656037ULL;
@@ -187,6 +233,16 @@ static bool uc_is_letter(uint32_t cp) {
     return false;
 }
 
+static inline uint8_t uc_classify(uint32_t cp) {
+    if (cp < 0x80u) return kAsciiClass128[cp];
+    if (cp >= 0x0600u && cp <= 0x06FFu) return kArabicClass256[cp - 0x0600u];
+    if (uc_is_letter(cp)) return UC_CLS_LETTER;
+    if (uc_is_mark(cp))   return UC_CLS_MARK;
+    if (uc_is_number(cp)) return UC_CLS_NUMBER;
+    if (uc_is_space(cp))  return UC_CLS_SPACE;
+    return UC_CLS_NONE;
+}
+
 /* ---- GPT-2 byte <-> unicode decode (if .q4t carries GPT-2 encoded pieces) ---- */
 static void build_gpt2_u2b(int16_t u2b[512]) {
     for (int i = 0; i < 512; i++) u2b[i] = -1;
@@ -220,6 +276,7 @@ typedef struct special_entry {
     int32_t  id;
     uint32_t off;
     uint32_t len;
+    uint8_t  first_byte;
 } special_entry_t;
 
 struct q4_tokenizer {
@@ -256,6 +313,9 @@ struct q4_tokenizer {
     size_t        mmask;
 
     special_entry_t *specials; /* sorted by descending length for longest-match */
+    uint64_t         special_first_mask[4]; /* 256-bit O(1) lead-byte bitmap */
+    bool             special_single_lead;
+    uint8_t          special_lead_byte;
 };
 
 static int32_t vtab_find(const q4_tokenizer_t *tok, const uint8_t *p, size_t len) {
@@ -368,18 +428,30 @@ static int tok_finalize_tables(q4_tokenizer_t *tok) {
         else vtab_insert(tok, (int32_t)i);
     }
     tok->num_special = sp_count;
+    memset(tok->special_first_mask, 0, sizeof(tok->special_first_mask));
+    tok->special_single_lead = false;
+    tok->special_lead_byte   = 0u;
     if (sp_count > 0) {
         tok->specials = (special_entry_t *)malloc(sp_count * sizeof(special_entry_t));
         if (!tok->specials) return -1;
         uint32_t k = 0;
+        bool all_same = true;
+        uint8_t first_lead = 0u;
         for (uint32_t i = 0; i < tok->vocab_size; i++) {
             if (tok->is_special[i] && tok->piece_len[i] > 0) {
-                tok->specials[k].id = (int32_t)i;
-                tok->specials[k].off = tok->piece_off[i];
-                tok->specials[k].len = tok->piece_len[i];
+                uint8_t fb = tok->blob[tok->piece_off[i]];
+                tok->specials[k].id         = (int32_t)i;
+                tok->specials[k].off        = tok->piece_off[i];
+                tok->specials[k].len        = tok->piece_len[i];
+                tok->specials[k].first_byte = fb;
+                tok->special_first_mask[fb >> 6] |= (1ULL << (fb & 63u));
+                if (k == 0u) first_lead = fb;
+                else if (fb != first_lead) all_same = false;
                 k++;
             }
         }
+        tok->special_single_lead = all_same;
+        tok->special_lead_byte   = first_lead;
         qsort(tok->specials, sp_count, sizeof(special_entry_t), cmp_special_desc);
     }
     return 0;
@@ -723,8 +795,12 @@ bool q4_tok_is_stop(const q4_tokenizer_t *tok, int32_t id) {
 int32_t q4_tok_special_id(const q4_tokenizer_t *tok, const char *name) {
     if (!tok || !name) return -1;
     size_t l = strlen(name);
+    if (l == 0u) return -1;
+    uint8_t fb = (uint8_t)name[0];
+    if (((tok->special_first_mask[fb >> 6] >> (fb & 63u)) & 1ULL) == 0ULL) return -1;
     for (uint32_t i = 0; i < tok->num_special; i++) {
-        if (tok->specials[i].len == l &&
+        if (tok->specials[i].first_byte == fb &&
+            tok->specials[i].len == l &&
             memcmp(tok->blob + tok->specials[i].off, name, l) == 0) {
             return tok->specials[i].id;
         }
@@ -751,11 +827,37 @@ size_t q4_tok_piece(const q4_tokenizer_t *tok, int32_t id, const uint8_t **out_p
  * | \s+(?!\S)
  * | \s+
  */
+/* Fast inner scanner for [\p{L}\p{M}]+ after the initial letter/mark match */
+static inline size_t scan_letters_marks(const uint8_t *s, size_t len, size_t p) {
+    while (p < len) {
+        uint8_t b0 = s[p];
+        if (b0 < 0x80u) {
+            if (kAsciiClass128[b0] != UC_CLS_LETTER) break;
+            p++;
+            continue;
+        }
+        /* Fast 2-byte Arabic block U+0600..U+06FF (letters + Tashkeel combining marks) */
+        if ((b0 & 0xFCu) == 0xD8u && p + 1u < len && (s[p + 1u] & 0xC0u) == 0x80u) {
+            uint8_t cls = kArabicClass256[(((uint32_t)b0 & 3u) << 6) | ((uint32_t)s[p + 1u] & 0x3Fu)];
+            if ((cls & (UC_CLS_LETTER | UC_CLS_MARK)) == 0u) break;
+            p += 2u;
+            continue;
+        }
+        uint32_t cp = 0u;
+        size_t st = utf8_decode_one(s + p, len - p, &cp);
+        if ((uc_classify(cp) & (UC_CLS_LETTER | UC_CLS_MARK)) == 0u) break;
+        p += st;
+    }
+    return p;
+}
+
 static size_t qwen4_next_piece(const uint8_t *s, size_t len) {
     if (len == 0) return 0;
 
+    uint8_t b0 = s[0];
+
     /* Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) */
-    if (s[0] == '\'' && len >= 2) {
+    if (b0 == '\'' && len >= 2) {
         int c1 = tolower((unsigned char)s[1]);
         if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
         if (len >= 3) {
@@ -766,49 +868,84 @@ static size_t qwen4_next_piece(const uint8_t *s, size_t len) {
         }
     }
 
-    uint32_t cp0 = 0;
-    size_t st0 = utf8_decode_one(s, len, &cp0);
+    /* Ultra-fast ASCII & 2-byte Arabic lead classification */
+    uint32_t cp0 = 0u;
+    size_t   st0 = 1u;
+    uint8_t  cls0 = UC_CLS_NONE;
+    if (b0 < 0x80u) {
+        cp0  = b0;
+        cls0 = kAsciiClass128[b0];
+    } else if ((b0 & 0xFCu) == 0xD8u && len >= 2u && (s[1] & 0xC0u) == 0x80u) {
+        st0  = 2u;
+        cp0  = (((uint32_t)b0 & 0x1Fu) << 6) | ((uint32_t)s[1] & 0x3Fu);
+        cls0 = kArabicClass256[cp0 - 0x0600u];
+    } else {
+        st0  = utf8_decode_one(s, len, &cp0);
+        cls0 = uc_classify(cp0);
+    }
 
     /* Alt 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ */
-    if (uc_is_letter(cp0) || uc_is_mark(cp0)) {
-        size_t p = st0;
-        while (p < len) {
-            uint32_t cp = 0;
-            size_t st = utf8_decode_one(s + p, len - p, &cp);
-            if (!uc_is_letter(cp) && !uc_is_mark(cp)) break;
-            p += st;
-        }
-        return p;
+    if ((cls0 & (UC_CLS_LETTER | UC_CLS_MARK)) != 0u) {
+        return scan_letters_marks(s, len, st0);
     }
-    if (cp0 != '\r' && cp0 != '\n' && !uc_is_number(cp0) && st0 < len) {
-        uint32_t cp1 = 0;
-        size_t st1 = utf8_decode_one(s + st0, len - st0, &cp1);
-        if (uc_is_letter(cp1) || uc_is_mark(cp1)) {
-            size_t p = st0 + st1;
-            while (p < len) {
-                uint32_t cp = 0;
-                size_t st = utf8_decode_one(s + p, len - p, &cp);
-                if (!uc_is_letter(cp) && !uc_is_mark(cp)) break;
-                p += st;
-            }
-            return p;
+    if (cp0 != '\r' && cp0 != '\n' && cls0 != UC_CLS_NUMBER && st0 < len) {
+        uint8_t b1 = s[st0];
+        size_t  st1 = 1u;
+        uint8_t cls1 = UC_CLS_NONE;
+        if (b1 < 0x80u) {
+            cls1 = kAsciiClass128[b1];
+        } else if ((b1 & 0xFCu) == 0xD8u && st0 + 1u < len && (s[st0 + 1u] & 0xC0u) == 0x80u) {
+            st1  = 2u;
+            cls1 = kArabicClass256[(((uint32_t)b1 & 3u) << 6) | ((uint32_t)s[st0 + 1u] & 0x3Fu)];
+        } else {
+            uint32_t cp1 = 0u;
+            st1  = utf8_decode_one(s + st0, len - st0, &cp1);
+            cls1 = uc_classify(cp1);
+        }
+        if ((cls1 & (UC_CLS_LETTER | UC_CLS_MARK)) != 0u) {
+            return scan_letters_marks(s, len, st0 + st1);
         }
     }
 
     /* Alt 3: \p{N} (single digit) */
-    if (uc_is_number(cp0)) return st0;
+    if (cls0 == UC_CLS_NUMBER) return st0;
 
     /* Alt 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* */
     {
-        size_t p = (s[0] == ' ') ? 1 : 0;
+        size_t p = (b0 == ' ') ? 1u : 0u;
         if (p < len) {
-            uint32_t cp = 0;
-            size_t st = utf8_decode_one(s + p, len - p, &cp);
-            if (!uc_is_space(cp) && !uc_is_letter(cp) && !uc_is_mark(cp) && !uc_is_number(cp)) {
+            uint8_t bp = s[p];
+            size_t  st = 1u;
+            uint8_t cl = UC_CLS_NONE;
+            if (bp < 0x80u) {
+                cl = kAsciiClass128[bp];
+            } else if ((bp & 0xFCu) == 0xD8u && p + 1u < len && (s[p + 1u] & 0xC0u) == 0x80u) {
+                st = 2u;
+                cl = kArabicClass256[(((uint32_t)bp & 3u) << 6) | ((uint32_t)s[p + 1u] & 0x3Fu)];
+            } else {
+                uint32_t cp = 0u;
+                st = utf8_decode_one(s + p, len - p, &cp);
+                cl = uc_classify(cp);
+            }
+            if (cl == UC_CLS_NONE) {
                 p += st;
                 while (p < len) {
+                    uint8_t bx = s[p];
+                    if (bx < 0x80u) {
+                        if (kAsciiClass128[bx] != UC_CLS_NONE) break;
+                        p++;
+                        continue;
+                    }
+                    if ((bx & 0xFCu) == 0xD8u && p + 1u < len && (s[p + 1u] & 0xC0u) == 0x80u) {
+                        if (kArabicClass256[(((uint32_t)bx & 3u) << 6) | ((uint32_t)s[p + 1u] & 0x3Fu)] != UC_CLS_NONE) {
+                            break;
+                        }
+                        p += 2u;
+                        continue;
+                    }
+                    uint32_t cp = 0u;
                     st = utf8_decode_one(s + p, len - p, &cp);
-                    if (uc_is_space(cp) || uc_is_letter(cp) || uc_is_mark(cp) || uc_is_number(cp)) break;
+                    if (uc_classify(cp) != UC_CLS_NONE) break;
                     p += st;
                 }
                 while (p < len && (s[p] == '\r' || s[p] == '\n')) p++;
@@ -817,30 +954,30 @@ static size_t qwen4_next_piece(const uint8_t *s, size_t len) {
         }
     }
 
-    /* Alt 5, 6, 7: whitespace runs */
-    if (uc_is_space(cp0)) {
+    /* Alt 5, 6, 7: whitespace runs (O(1) single-pass prev_p tracking) */
+    if (cls0 == UC_CLS_SPACE) {
         size_t p = st0;
-        size_t last_nl_end = (cp0 == '\r' || cp0 == '\n') ? st0 : 0;
+        size_t prev_p = 0u;
+        size_t last_nl_end = (cp0 == '\r' || cp0 == '\n') ? st0 : 0u;
         while (p < len) {
-            uint32_t cp = 0;
+            uint8_t bx = s[p];
+            if (bx < 0x80u) {
+                if (kAsciiClass128[bx] != UC_CLS_SPACE) break;
+                prev_p = p;
+                p++;
+                if (bx == '\r' || bx == '\n') last_nl_end = p;
+                continue;
+            }
+            uint32_t cp = 0u;
             size_t st = utf8_decode_one(s + p, len - p, &cp);
             if (!uc_is_space(cp)) break;
+            prev_p = p;
             p += st;
-            if (cp == '\r' || cp == '\n') last_nl_end = p;
         }
         /* Alt 5: \s*[\r\n]+ (greedy up to last CR/LF in contiguous whitespace) */
-        if (last_nl_end > 0) return last_nl_end;
+        if (last_nl_end > 0u) return last_nl_end;
         /* Alt 6: \s+(?!\S) -> if followed by non-space, leave the final whitespace char! */
-        if (p < len) {
-            /* Step back 1 UTF-8 codepoint */
-            size_t prev = 0, cur = 0;
-            while (cur < p) {
-                uint32_t cp = 0;
-                prev = cur;
-                cur += utf8_decode_one(s + cur, p - cur, &cp);
-            }
-            if (prev > 0) return prev;
-        }
+        if (p < len && prev_p > 0u) return prev_p;
         /* Alt 7: \s+ */
         return p;
     }
@@ -869,12 +1006,21 @@ static inline bool edge_lt(bpe_edge_t a, bpe_edge_t b) {
     return (a.rank < b.rank) || (a.rank == b.rank && a.left < b.left);
 }
 
-static void bpe_heap_push(bpe_edge_t **h, size_t *n, size_t *cap, bpe_edge_t e) {
+static void bpe_heap_push(bpe_edge_t **h, bpe_edge_t *stack_buf,
+                          size_t *n, size_t *cap, bpe_edge_t e) {
     if (*n >= *cap) {
-        size_t nc = (*cap) ? (*cap * 2) : 64;
-        bpe_edge_t *nh = (bpe_edge_t *)realloc(*h, nc * sizeof(bpe_edge_t));
-        if (!nh) return;
-        *h = nh; *cap = nc;
+        size_t nc = (*cap) ? (*cap * 2u) : 64u;
+        bpe_edge_t *nh = NULL;
+        if (*h == stack_buf) {
+            nh = (bpe_edge_t *)malloc(nc * sizeof(bpe_edge_t));
+            if (!nh) return;
+            memcpy(nh, stack_buf, (*n) * sizeof(bpe_edge_t));
+        } else {
+            nh = (bpe_edge_t *)realloc(*h, nc * sizeof(bpe_edge_t));
+            if (!nh) return;
+        }
+        *h = nh;
+        *cap = nc;
     }
     size_t i = (*n)++;
     (*h)[i] = e;
@@ -904,60 +1050,285 @@ static bpe_edge_t bpe_heap_pop(bpe_edge_t *h, size_t *n) {
     return top;
 }
 
-static int32_t encode_piece(const q4_tokenizer_t *tok,
-                            const uint8_t *p, size_t len,
-                            int32_t *out, int32_t cap, int32_t count) {
-    if (len == 0) return count;
-    /* Fast path: exact whole-piece hit in vocab table */
+/* ---- Per-call lock-free BPE piece memo cache (0 shared state, 0 TSan races, 0 persistent RAM) ----
+ * 48 B key / 16 IDs covers vocalized Arabic Tashkeel words (4 B/vocalized letter -> up to 12 chars)
+ * as well as long code identifiers and JSON keys. */
+#define BPE_PCACHE_MAX_KEY 48u
+#define BPE_PCACHE_MAX_IDS 16u
+#define BPE_PCACHE_STACK_N 64u
+#define BPE_PCACHE_HEAP_N  512u
+
+typedef struct bpe_pcache_slot {
+    uint64_t hash;
+    uint8_t  key_len;
+    uint8_t  n_ids;
+    uint8_t  key[BPE_PCACHE_MAX_KEY];
+    int32_t  ids[BPE_PCACHE_MAX_IDS];
+} bpe_pcache_slot_t;
+
+typedef struct bpe_pcache {
+    bpe_pcache_slot_t *slots;
+    size_t             mask;
+    bool               heap_owned;
+} bpe_pcache_t;
+
+static inline void bpe_pcache_init(bpe_pcache_t *pc, bpe_pcache_slot_t *stack_slots, size_t hint_bytes) {
+    pc->slots = NULL;
+    pc->mask  = 0u;
+    pc->heap_owned = false;
+    if (hint_bytes >= 2048u) {
+        bpe_pcache_slot_t *hs = (bpe_pcache_slot_t *)calloc(BPE_PCACHE_HEAP_N, sizeof(bpe_pcache_slot_t));
+        if (hs) {
+            pc->slots = hs;
+            pc->mask  = BPE_PCACHE_HEAP_N - 1u;
+            pc->heap_owned = true;
+            return;
+        }
+    }
+    if (hint_bytes >= 128u && stack_slots) {
+        memset(stack_slots, 0, BPE_PCACHE_STACK_N * sizeof(bpe_pcache_slot_t));
+        pc->slots = stack_slots;
+        pc->mask  = BPE_PCACHE_STACK_N - 1u;
+    }
+}
+
+static inline void bpe_pcache_destroy(bpe_pcache_t *pc) {
+    if (pc && pc->heap_owned) {
+        free(pc->slots);
+    }
+    if (pc) {
+        pc->slots = NULL;
+        pc->mask  = 0u;
+        pc->heap_owned = false;
+    }
+}
+
+/* ---- Growable ID buffer & unified zero-overhead token sink ---- */
+typedef struct id_vec {
+    int32_t *data;
+    size_t   len;
+    size_t   cap;
+    bool     oom;
+} id_vec_t;
+
+static void id_vec_reserve(id_vec_t *v, size_t extra) {
+    if (v->oom) return;
+    if (v->len + extra <= v->cap) return;
+    size_t nc = v->cap ? v->cap * 2u : 256u;
+    while (nc < v->len + extra) nc *= 2u;
+    int32_t *nd = (int32_t *)realloc(v->data, nc * sizeof(int32_t));
+    if (!nd) { v->oom = true; return; }
+    v->data = nd;
+    v->cap = nc;
+}
+
+static inline void id_vec_push(id_vec_t *v, int32_t id) {
+    id_vec_reserve(v, 1u);
+    if (!v->oom) v->data[v->len++] = id;
+}
+
+typedef struct tok_sink {
+    int32_t  *out;
+    int32_t   cap;
+    int32_t   count;
+    id_vec_t *vec; /* If non-NULL, emit directly into growable id_vec (single-pass chat encode!) */
+} tok_sink_t;
+
+static inline void tok_sink_emit1(tok_sink_t *sk, int32_t id) {
+    if (sk->vec) {
+        id_vec_push(sk->vec, id);
+    } else if (sk->out && sk->count < sk->cap) {
+        sk->out[sk->count] = id;
+    }
+    sk->count++;
+}
+
+static inline void tok_sink_emit_n(tok_sink_t *sk, const int32_t *ids, size_t n) {
+    if (n == 0u) return;
+    if (sk->vec) {
+        id_vec_reserve(sk->vec, n);
+        if (!sk->vec->oom) {
+            memcpy(sk->vec->data + sk->vec->len, ids, n * sizeof(int32_t));
+            sk->vec->len += n;
+        }
+    } else if (sk->out && sk->count < sk->cap) {
+        size_t avail = (size_t)(sk->cap - sk->count);
+        size_t cp = (n < avail) ? n : avail;
+        memcpy(sk->out + sk->count, ids, cp * sizeof(int32_t));
+    }
+    sk->count += (int32_t)n;
+}
+
+/* Exact register-resident small-piece BPE (2 <= len <= 32): zero heap, zero malloc,
+ * covers both English/Code and vocalized Arabic UTF-8 words with exact (rank ASC, left ASC) parity! */
+static size_t encode_piece_small_bpe(const q4_tokenizer_t *tok,
+                                     const uint8_t *p, size_t len,
+                                     int32_t out_ids[32]) {
+    uint32_t pair_rank[32];
+    int32_t  pair_merged[32];
+    size_t m = len;
+    for (size_t i = 0u; i < m; i++) {
+        int32_t bid = tok->byte_tok[p[i]];
+        out_ids[i] = (bid >= 0) ? bid : 0;
+    }
+    for (size_t i = 0u; i + 1u < m; i++) {
+        uint32_t rk = UINT32_MAX;
+        int32_t  md = -1;
+        if (mtab_find(tok, out_ids[i], out_ids[i + 1u], &rk, &md)) {
+            pair_rank[i]   = rk;
+            pair_merged[i] = md;
+        } else {
+            pair_rank[i]   = UINT32_MAX;
+            pair_merged[i] = -1;
+        }
+    }
+    while (m > 1u) {
+        uint32_t best_rk = UINT32_MAX;
+        size_t   best_i  = 0u;
+        for (size_t i = 0u; i + 1u < m; i++) {
+            if (pair_rank[i] < best_rk) { /* strict '<' preserves smallest left index on ties */
+                best_rk = pair_rank[i];
+                best_i  = i;
+            }
+        }
+        if (best_rk == UINT32_MAX) break;
+
+        out_ids[best_i] = pair_merged[best_i];
+        size_t tail = m - best_i - 2u;
+        if (tail > 0u) {
+            memmove(out_ids + best_i + 1u, out_ids + best_i + 2u, tail * sizeof(int32_t));
+            if (tail > 1u) {
+                memmove(pair_rank + best_i + 1u, pair_rank + best_i + 2u, (tail - 1u) * sizeof(uint32_t));
+                memmove(pair_merged + best_i + 1u, pair_merged + best_i + 2u, (tail - 1u) * sizeof(int32_t));
+            }
+        }
+        m--;
+
+        if (best_i > 0u) {
+            uint32_t rk = UINT32_MAX; int32_t md = -1;
+            if (mtab_find(tok, out_ids[best_i - 1u], out_ids[best_i], &rk, &md)) {
+                pair_rank[best_i - 1u]   = rk;
+                pair_merged[best_i - 1u] = md;
+            } else {
+                pair_rank[best_i - 1u]   = UINT32_MAX;
+                pair_merged[best_i - 1u] = -1;
+            }
+        }
+        if (best_i + 1u < m) {
+            uint32_t rk = UINT32_MAX; int32_t md = -1;
+            if (mtab_find(tok, out_ids[best_i], out_ids[best_i + 1u], &rk, &md)) {
+                pair_rank[best_i]   = rk;
+                pair_merged[best_i] = md;
+            } else {
+                pair_rank[best_i]   = UINT32_MAX;
+                pair_merged[best_i] = -1;
+            }
+        }
+    }
+    return m;
+}
+
+static void encode_piece_sink(const q4_tokenizer_t *tok,
+                              const uint8_t *p, size_t len,
+                              bpe_pcache_t *pcache,
+                              tok_sink_t *sk) {
+    if (len == 0u) return;
+
+    /* Fast path 1: single byte */
+    if (len == 1u) {
+        int32_t bid = tok->byte_tok[p[0]];
+        if (bid >= 0) {
+            tok_sink_emit1(sk, bid);
+            return;
+        }
+        int32_t direct = vtab_find(tok, p, 1u);
+        tok_sink_emit1(sk, (direct >= 0 && !tok->is_special[direct]) ? direct : 0);
+        return;
+    }
+
+    /* Fast path 2: per-call piece memo cache (covers both direct vocab hits & repeated multi-token BPE!) */
+    uint64_t h_piece = 0ULL;
+    bpe_pcache_slot_t *cslot = NULL;
+    if (pcache && pcache->slots && len <= BPE_PCACHE_MAX_KEY) {
+        h_piece = fnv1a_bytes(p, len);
+        cslot = &pcache->slots[(size_t)h_piece & pcache->mask];
+        if (cslot->hash == h_piece && cslot->key_len == (uint8_t)len &&
+            memcmp(cslot->key, p, len) == 0) {
+            tok_sink_emit_n(sk, cslot->ids, cslot->n_ids);
+            return;
+        }
+    }
+
+    /* Fast path 3: exact whole-piece hit in vocab table */
     int32_t direct = vtab_find(tok, p, len);
     if (direct >= 0 && !tok->is_special[direct]) {
-        if (out && count < cap) out[count] = direct;
-        return count + 1;
-    }
-
-    if (tok->num_merges == 0 || len == 1) {
-        for (size_t i = 0; i < len; i++) {
-            int32_t bid = tok->byte_tok[p[i]];
-            if (bid < 0) bid = 0;
-            if (out && count < cap) out[count] = bid;
-            count++;
+        if (cslot) {
+            cslot->hash    = h_piece;
+            cslot->key_len = (uint8_t)len;
+            cslot->n_ids   = 1u;
+            memcpy(cslot->key, p, len);
+            cslot->ids[0]  = direct;
         }
-        return count;
+        tok_sink_emit1(sk, direct);
+        return;
     }
 
+    if (tok->num_merges == 0u) {
+        for (size_t i = 0u; i < len; i++) {
+            int32_t bid = tok->byte_tok[p[i]];
+            tok_sink_emit1(sk, (bid >= 0) ? bid : 0);
+        }
+        return;
+    }
+
+    /* Fast path 4: small piece (2 <= len <= 32) register-resident exact BPE (0 malloc/heap!) */
+    if (len <= 32u) {
+        int32_t small_ids[32];
+        size_t n_out = encode_piece_small_bpe(tok, p, len, small_ids);
+        if (cslot && n_out <= BPE_PCACHE_MAX_IDS) {
+            cslot->hash    = h_piece;
+            cslot->key_len = (uint8_t)len;
+            cslot->n_ids   = (uint8_t)n_out;
+            memcpy(cslot->key, p, len);
+            memcpy(cslot->ids, small_ids, n_out * sizeof(int32_t));
+        }
+        tok_sink_emit_n(sk, small_ids, n_out);
+        return;
+    }
+
+    /* General O(n log n) min-heap + doubly-linked list BPE with stack_nodes[128] & stack_heap[256] */
     bpe_node_t stack_nodes[128];
-    bpe_node_t *nodes = (len <= 128) ? stack_nodes : (bpe_node_t *)malloc(len * sizeof(bpe_node_t));
+    bpe_node_t *nodes = (len <= 128u) ? stack_nodes : (bpe_node_t *)malloc(len * sizeof(bpe_node_t));
     if (!nodes) {
         /* Never silently drop user text on OOM: fall back to raw byte emission */
-        for (size_t i = 0; i < len; i++) {
+        for (size_t i = 0u; i < len; i++) {
             int32_t bid = tok->byte_tok[p[i]];
-            if (bid < 0) bid = 0;
-            if (out && count < cap) out[count] = bid;
-            count++;
+            tok_sink_emit1(sk, (bid >= 0) ? bid : 0);
         }
-        return count;
+        return;
     }
 
-    for (size_t i = 0; i < len; i++) {
+    for (size_t i = 0u; i < len; i++) {
         int32_t bid = tok->byte_tok[p[i]];
         nodes[i].tok   = (bid >= 0) ? bid : 0;
-        nodes[i].prev  = (i > 0) ? (int32_t)(i - 1) : -1;
-        nodes[i].next  = (i + 1 < len) ? (int32_t)(i + 1) : -1;
-        nodes[i].gen   = 0;
+        nodes[i].prev  = (i > 0u) ? (int32_t)(i - 1u) : -1;
+        nodes[i].next  = (i + 1u < len) ? (int32_t)(i + 1u) : -1;
+        nodes[i].gen   = 0u;
         nodes[i].alive = true;
     }
 
-    bpe_edge_t *heap = NULL;
-    size_t hlen = 0, hcap = 0;
-    for (size_t i = 0; i + 1 < len; i++) {
-        uint32_t rank = 0; int32_t mid = -1;
-        if (mtab_find(tok, nodes[i].tok, nodes[i + 1].tok, &rank, &mid)) {
-            bpe_edge_t e = { rank, (int32_t)i, mid, 0, 0 };
-            bpe_heap_push(&heap, &hlen, &hcap, e);
+    bpe_edge_t stack_heap[256];
+    bpe_edge_t *heap = stack_heap;
+    size_t hlen = 0u, hcap = 256u;
+    for (size_t i = 0u; i + 1u < len; i++) {
+        uint32_t rank = 0u; int32_t mid = -1;
+        if (mtab_find(tok, nodes[i].tok, nodes[i + 1u].tok, &rank, &mid)) {
+            bpe_edge_t e = { rank, (int32_t)i, mid, 0u, 0u };
+            bpe_heap_push(&heap, stack_heap, &hlen, &hcap, e);
         }
     }
 
-    while (hlen > 0) {
+    while (hlen > 0u) {
         bpe_edge_t e = bpe_heap_pop(heap, &hlen);
         int32_t l = e.left;
         if (!nodes[l].alive || nodes[l].gen != e.gen_l) continue;
@@ -975,93 +1346,101 @@ static int32_t encode_piece(const q4_tokenizer_t *tok,
 
         int32_t lp = nodes[l].prev;
         if (lp >= 0) {
-            uint32_t rank = 0; int32_t mid = -1;
+            uint32_t rank = 0u; int32_t mid = -1;
             if (mtab_find(tok, nodes[lp].tok, nodes[l].tok, &rank, &mid)) {
                 bpe_edge_t ne = { rank, lp, mid, nodes[lp].gen, nodes[l].gen };
-                bpe_heap_push(&heap, &hlen, &hcap, ne);
+                bpe_heap_push(&heap, stack_heap, &hlen, &hcap, ne);
             }
         }
         if (rn >= 0) {
-            uint32_t rank = 0; int32_t mid = -1;
+            uint32_t rank = 0u; int32_t mid = -1;
             if (mtab_find(tok, nodes[l].tok, nodes[rn].tok, &rank, &mid)) {
                 bpe_edge_t ne = { rank, l, mid, nodes[l].gen, nodes[rn].gen };
-                bpe_heap_push(&heap, &hlen, &hcap, ne);
+                bpe_heap_push(&heap, stack_heap, &hlen, &hcap, ne);
             }
         }
     }
 
+    int32_t cache_buf[BPE_PCACHE_MAX_IDS];
+    size_t  n_emitted = 0u;
     for (int32_t cur = 0; cur >= 0; cur = nodes[cur].next) {
         if (nodes[cur].alive) {
-            if (out && count < cap) out[count] = nodes[cur].tok;
-            count++;
+            if (cslot && n_emitted < BPE_PCACHE_MAX_IDS) {
+                cache_buf[n_emitted] = nodes[cur].tok;
+            }
+            n_emitted++;
+            tok_sink_emit1(sk, nodes[cur].tok);
         }
     }
+    if (cslot && n_emitted > 0u && n_emitted <= BPE_PCACHE_MAX_IDS) {
+        cslot->hash    = h_piece;
+        cslot->key_len = (uint8_t)len;
+        cslot->n_ids   = (uint8_t)n_emitted;
+        memcpy(cslot->key, p, len);
+        memcpy(cslot->ids, cache_buf, n_emitted * sizeof(int32_t));
+    }
 
-    free(heap);
+    if (heap != stack_heap) free(heap);
     if (nodes != stack_nodes) free(nodes);
-    return count;
 }
 
-static int32_t encode_span_plain(const q4_tokenizer_t *tok,
-                                 const uint8_t *s, size_t len,
-                                 int32_t *out, int32_t cap, int32_t count) {
-    size_t pos = 0;
+static void encode_span_plain_sink(const q4_tokenizer_t *tok,
+                                   const uint8_t *s, size_t len,
+                                   bpe_pcache_t *pcache,
+                                   tok_sink_t *sk) {
+    size_t pos = 0u;
     while (pos < len) {
         size_t step = qwen4_next_piece(s + pos, len - pos);
-        if (step == 0) step = 1;
-        count = encode_piece(tok, s + pos, step, out, cap, count);
+        if (step == 0u) step = 1u;
+        encode_piece_sink(tok, s + pos, step, pcache, sk);
         pos += step;
     }
-    return count;
 }
 
-int32_t q4_tok_encode(const q4_tokenizer_t *tok,
-                      const char *text, size_t text_len,
-                      bool allow_special,
-                      int32_t *out_ids, int32_t out_cap) {
-    if (!tok || (!text && text_len > 0)) return 0;
-    const uint8_t *s = (const uint8_t *)text;
-    int32_t count = 0;
-
-    if (!allow_special || tok->num_special == 0) {
-        return encode_span_plain(tok, s, text_len, out_ids, out_cap, 0);
+static void encode_dispatch_sink(const q4_tokenizer_t *tok,
+                                 const uint8_t *s, size_t text_len,
+                                 bool allow_special,
+                                 bpe_pcache_t *pcache,
+                                 tok_sink_t *sk) {
+    if (!allow_special || tok->num_special == 0u) {
+        encode_span_plain_sink(tok, s, text_len, pcache, sk);
+        return;
     }
 
-    size_t span_start = 0;
-    size_t pos = 0;
+    size_t span_start = 0u;
+    size_t pos = 0u;
     while (pos < text_len) {
-        int32_t matched_id = -1;
-        size_t matched_len = 0;
-        uint8_t c0 = s[pos];
-        if (c0 == '<') { /* All Qwen4 special tokens begin with '<', fallback loop checks any */
-            for (uint32_t i = 0; i < tok->num_special; i++) {
-                size_t sl = tok->specials[i].len;
-                if (sl <= text_len - pos &&
-                    memcmp(s + pos, tok->blob + tok->specials[i].off, sl) == 0) {
-                    matched_id = tok->specials[i].id;
-                    matched_len = sl;
-                    break;
-                }
-            }
+        if (tok->special_single_lead) {
+            const uint8_t *hit = (const uint8_t *)memchr(s + pos, tok->special_lead_byte, text_len - pos);
+            if (!hit) break;
+            pos = (size_t)(hit - s);
         } else {
-            for (uint32_t i = 0; i < tok->num_special; i++) {
-                const uint8_t *sp = tok->blob + tok->specials[i].off;
-                if (sp[0] == c0) {
-                    size_t sl = tok->specials[i].len;
-                    if (sl <= text_len - pos && memcmp(s + pos, sp, sl) == 0) {
-                        matched_id = tok->specials[i].id;
-                        matched_len = sl;
-                        break;
-                    }
-                }
+            while (pos < text_len) {
+                uint8_t c = s[pos];
+                if (((tok->special_first_mask[c >> 6] >> (c & 63u)) & 1ULL) != 0ULL) break;
+                pos++;
+            }
+            if (pos >= text_len) break;
+        }
+
+        int32_t matched_id  = -1;
+        size_t  matched_len = 0u;
+        uint8_t c0 = s[pos];
+        for (uint32_t i = 0u; i < tok->num_special; i++) {
+            if (tok->specials[i].first_byte != c0) continue;
+            size_t sl = tok->specials[i].len;
+            if (sl <= text_len - pos &&
+                memcmp(s + pos, tok->blob + tok->specials[i].off, sl) == 0) {
+                matched_id  = tok->specials[i].id;
+                matched_len = sl;
+                break;
             }
         }
         if (matched_id >= 0) {
             if (pos > span_start) {
-                count = encode_span_plain(tok, s + span_start, pos - span_start, out_ids, out_cap, count);
+                encode_span_plain_sink(tok, s + span_start, pos - span_start, pcache, sk);
             }
-            if (out_ids && count < out_cap) out_ids[count] = matched_id;
-            count++;
+            tok_sink_emit1(sk, matched_id);
             pos += matched_len;
             span_start = pos;
         } else {
@@ -1069,9 +1448,22 @@ int32_t q4_tok_encode(const q4_tokenizer_t *tok,
         }
     }
     if (text_len > span_start) {
-        count = encode_span_plain(tok, s + span_start, text_len - span_start, out_ids, out_cap, count);
+        encode_span_plain_sink(tok, s + span_start, text_len - span_start, pcache, sk);
     }
-    return count;
+}
+
+int32_t q4_tok_encode(const q4_tokenizer_t *tok,
+                      const char *text, size_t text_len,
+                      bool allow_special,
+                      int32_t *out_ids, int32_t out_cap) {
+    if (!tok || (!text && text_len > 0u)) return 0;
+    bpe_pcache_slot_t stack_slots[BPE_PCACHE_STACK_N];
+    bpe_pcache_t pcache;
+    bpe_pcache_init(&pcache, stack_slots, text_len);
+    tok_sink_t sk = { out_ids, out_cap, 0, NULL };
+    encode_dispatch_sink(tok, (const uint8_t *)text, text_len, allow_special, &pcache, &sk);
+    bpe_pcache_destroy(&pcache);
+    return sk.count;
 }
 
 size_t q4_tok_decode(const q4_tokenizer_t *tok,
@@ -1079,63 +1471,53 @@ size_t q4_tok_decode(const q4_tokenizer_t *tok,
                      bool skip_special,
                      char *out, size_t out_cap) {
     if (!tok || !ids) {
-        if (out && out_cap > 0) out[0] = '\0';
-        return 0;
+        if (out && out_cap > 0u) out[0] = '\0';
+        return 0u;
     }
-    size_t total = 0;
-    for (size_t i = 0; i < n_ids; i++) {
+    const uint32_t vocab_size   = tok->vocab_size;
+    const uint8_t *blob         = tok->blob;
+    const uint32_t *piece_off   = tok->piece_off;
+    const uint16_t *piece_len   = tok->piece_len;
+    const uint8_t *is_special   = tok->is_special;
+    const size_t   max_write    = (out && out_cap > 1u) ? (out_cap - 1u) : 0u;
+    size_t total = 0u;
+
+    for (size_t i = 0u; i < n_ids; i++) {
         int32_t id = ids[i];
-        if (id < 0 || (uint32_t)id >= tok->vocab_size) continue;
-        if (skip_special && tok->is_special[id]) continue;
-        const uint8_t *p = tok->blob + tok->piece_off[id];
-        size_t l = tok->piece_len[id];
-        if (out && out_cap > 1 && total < out_cap - 1) {
-            size_t copy = l;
-            if (total + copy > out_cap - 1) copy = out_cap - 1 - total;
-            memcpy(out + total, p, copy);
+        if ((uint32_t)id >= vocab_size) continue;
+        if (skip_special && is_special[id]) continue;
+        size_t l = piece_len[id];
+        if (l > 0u && total < max_write) {
+            size_t avail = max_write - total;
+            size_t copy = (l < avail) ? l : avail;
+            memcpy(out + total, blob + piece_off[id], copy);
         }
         total += l;
     }
-    if (out && out_cap > 0) {
-        size_t end = (total < out_cap - 1) ? total : (out_cap - 1);
+    if (out && out_cap > 0u) {
+        size_t end = (total < out_cap - 1u) ? total : (out_cap - 1u);
         out[end] = '\0';
     }
     return total;
 }
 
-/* ---- Growable ID buffer for chat template ---- */
-typedef struct id_vec {
-    int32_t *data;
-    size_t   len;
-    size_t   cap;
-    bool     oom;
-} id_vec_t;
-
-static void id_vec_reserve(id_vec_t *v, size_t extra) {
-    if (v->oom) return;
-    if (v->len + extra <= v->cap) return;
-    size_t nc = v->cap ? v->cap * 2 : 256;
-    while (nc < v->len + extra) nc *= 2;
-    int32_t *nd = (int32_t *)realloc(v->data, nc * sizeof(int32_t));
-    if (!nd) { v->oom = true; return; }
-    v->data = nd;
-    v->cap = nc;
-}
-
-static void id_vec_push(id_vec_t *v, int32_t id) {
-    id_vec_reserve(v, 1);
-    if (!v->oom) v->data[v->len++] = id;
+/* Single-pass direct encode into growable id_vec (eliminates 2x double-encode!) */
+static void id_vec_push_seg_cached(id_vec_t *v, const q4_tokenizer_t *tok,
+                                   const char *s, size_t len, bool allow_special,
+                                   bpe_pcache_t *pcache) {
+    if (!s || len == 0u || v->oom) return;
+    tok_sink_t sk = { NULL, 0, 0, v };
+    encode_dispatch_sink(tok, (const uint8_t *)s, len, allow_special, pcache, &sk);
 }
 
 static void id_vec_push_text(id_vec_t *v, const q4_tokenizer_t *tok,
                              const char *s, size_t len) {
-    if (!s || len == 0 || v->oom) return;
-    int32_t need = q4_tok_encode(tok, s, len, false /* anti-injection */, NULL, 0);
-    if (need <= 0) return;
-    id_vec_reserve(v, (size_t)need);
-    if (v->oom) return;
-    q4_tok_encode(tok, s, len, false, v->data + v->len, need);
-    v->len += (size_t)need;
+    if (!s || len == 0u || v->oom) return;
+    bpe_pcache_slot_t stack_slots[BPE_PCACHE_STACK_N];
+    bpe_pcache_t pcache;
+    bpe_pcache_init(&pcache, stack_slots, len);
+    id_vec_push_seg_cached(v, tok, s, len, false /* anti-injection */, &pcache);
+    bpe_pcache_destroy(&pcache);
 }
 
 static void id_vec_push_cstr(id_vec_t *v, const q4_tokenizer_t *tok, const char *s) {
@@ -1278,13 +1660,12 @@ static void trim_span_utf8(const char *s, const char **out_p, size_t *out_len) {
 
 static void id_vec_push_seg(id_vec_t *v, const q4_tokenizer_t *tok,
                             const char *s, size_t len, bool allow_special) {
-    if (!s || len == 0 || v->oom) return;
-    int32_t need = q4_tok_encode(tok, s, len, allow_special, NULL, 0);
-    if (need <= 0) return;
-    id_vec_reserve(v, (size_t)need);
-    if (v->oom) return;
-    q4_tok_encode(tok, s, len, allow_special, v->data + v->len, need);
-    v->len += (size_t)need;
+    if (!s || len == 0u || v->oom) return;
+    bpe_pcache_slot_t stack_slots[BPE_PCACHE_STACK_N];
+    bpe_pcache_t pcache;
+    bpe_pcache_init(&pcache, stack_slots, len);
+    id_vec_push_seg_cached(v, tok, s, len, allow_special, &pcache);
+    bpe_pcache_destroy(&pcache);
 }
 
 static void id_vec_push_repeat(id_vec_t *v, int32_t id, uint32_t count) {
@@ -1756,43 +2137,135 @@ static void emit_bytes(char *out, size_t out_cap, size_t *pos, const uint8_t *sr
     *pos += cp;
 }
 
+static inline bool utf8_valid_3(uint8_t b0, uint8_t b1, uint8_t b2) {
+    if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+    if (b0 == 0xE0u && b1 < 0xA0u) return false; /* overlong */
+    if (b0 == 0xEDu && b1 >= 0xA0u) return false; /* surrogate */
+    return true;
+}
+
+static inline bool utf8_valid_4(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+    if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+    if (b0 == 0xF0u && b1 < 0x90u) return false; /* overlong */
+    if (b0 == 0xF4u && b1 >= 0x90u) return false; /* > U+10FFFF */
+    return true;
+}
+
 size_t q4_utf8_stream_push(q4_utf8_stream_t *st,
                            const uint8_t *in, size_t in_len,
                            char *out, size_t out_cap) {
     static const uint8_t kRepl[3] = { 0xEF, 0xBF, 0xBD }; /* U+FFFD */
-    size_t out_pos = 0;
+    if (!st || (in_len > 0u && !in)) {
+        if (out && out_cap > 0u) out[0] = '\0';
+        return 0u;
+    }
+    const size_t max_out = (out && out_cap > 0u) ? (out_cap - 1u) : 0u;
+    size_t out_pos = 0u;
+    size_t i = 0u;
 
-    for (size_t i = 0; i < in_len; i++) {
-        uint8_t b = in[i];
-        if (st->len == 0) {
-            if (b < 0x80) {
-                emit_bytes(out, out_cap, &out_pos, &b, 1);
-            } else {
-                size_t exp = utf8_expected_len(b);
-                if (exp == 0) emit_bytes(out, out_cap, &out_pos, kRepl, 3);
-                else st->buf[st->len++] = b;
+    /* Ultra-fast whole-piece path for typical single-token decode (st->len == 0, in_len <= 16):
+     * avoids inner loop dispatch when entire token piece is valid ASCII or 2-byte UTF-8 (Arabic). */
+    if (st->len == 0u && in_len > 0u && in_len <= 16u) {
+        bool all_ascii = true;
+        for (size_t k = 0u; k < in_len; k++) {
+            if (in[k] >= 0x80u) { all_ascii = false; break; }
+        }
+        if (all_ascii) {
+            if (!out || out_cap == 0u) return in_len;
+            size_t cp = (in_len < max_out) ? in_len : max_out;
+            if (cp > 0u) memcpy(out, in, cp);
+            out[cp] = '\0';
+            return cp;
+        }
+    }
+
+    while (i < in_len) {
+        if (st->len == 0u) {
+            uint8_t b = in[i];
+            /* Fast path 1: contiguous ASCII run (ARMv8.0 NEON 16B / SWAR 8B -> single bulk memcpy) */
+            if (b < 0x80u) {
+                size_t run_start = i;
+                i++;
+#if Q4_TOK_HAVE_NEON
+                while (i + 16u <= in_len) {
+                    if (vmaxvq_u8(vld1q_u8(in + i)) >= 0x80u) break;
+                    i += 16u;
+                }
+#endif
+                while (i + 8u <= in_len) {
+                    uint64_t w = 0ULL;
+                    memcpy(&w, in + i, sizeof(w));
+                    if ((w & 0x8080808080808080ULL) != 0ULL) break;
+                    i += 8u;
+                }
+                while (i < in_len && in[i] < 0x80u) i++;
+                emit_bytes(out, out_cap, &out_pos, in + run_start, i - run_start);
+                continue;
             }
+            /* Fast path 2: complete in-buffer 2-byte UTF-8 (all Arabic 0xD8..0xDB, Latin-Ext, etc.) */
+            if (b >= 0xC2u && b <= 0xDFu) {
+                if (i + 2u <= in_len && (in[i + 1u] & 0xC0u) == 0x80u) {
+                    size_t run_start = i;
+                    i += 2u;
+                    while (i + 2u <= in_len &&
+                           in[i] >= 0xC2u && in[i] <= 0xDFu &&
+                           (in[i + 1u] & 0xC0u) == 0x80u) {
+                        i += 2u;
+                    }
+                    emit_bytes(out, out_cap, &out_pos, in + run_start, i - run_start);
+                    continue;
+                }
+                st->buf[st->len++] = b;
+                i++;
+                continue;
+            }
+            /* Fast path 3: complete in-buffer 3-byte UTF-8 (CJK, Arabic Pres Forms, ZWNJ/Bidi) */
+            if (b >= 0xE0u && b <= 0xEFu) {
+                if (i + 3u <= in_len && utf8_valid_3(b, in[i + 1u], in[i + 2u])) {
+                    emit_bytes(out, out_cap, &out_pos, in + i, 3u);
+                    i += 3u;
+                    continue;
+                }
+                st->buf[st->len++] = b;
+                i++;
+                continue;
+            }
+            /* Fast path 4: complete in-buffer 4-byte UTF-8 (Emoji / supplementary planes) */
+            if (b >= 0xF0u && b <= 0xF4u) {
+                if (i + 4u <= in_len && utf8_valid_4(b, in[i + 1u], in[i + 2u], in[i + 3u])) {
+                    emit_bytes(out, out_cap, &out_pos, in + i, 4u);
+                    i += 4u;
+                    continue;
+                }
+                st->buf[st->len++] = b;
+                i++;
+                continue;
+            }
+            /* Invalid leading byte -> U+FFFD */
+            emit_bytes(out, out_cap, &out_pos, kRepl, 3u);
+            i++;
         } else {
+            uint8_t b = in[i];
             size_t exp = utf8_expected_len(st->buf[0]);
-            if ((b & 0xC0) != 0x80) {
+            if ((b & 0xC0u) != 0x80u) {
                 /* Interrupted incomplete sequence -> emit U+FFFD and reprocess b */
-                emit_bytes(out, out_cap, &out_pos, kRepl, 3);
-                st->len = 0;
-                i--;
+                emit_bytes(out, out_cap, &out_pos, kRepl, 3u);
+                st->len = 0u;
                 continue;
             }
             st->buf[st->len++] = b;
+            i++;
             if (st->len == exp) {
                 if (utf8_valid_seq(st->buf, exp)) {
                     emit_bytes(out, out_cap, &out_pos, st->buf, exp);
                 } else {
-                    emit_bytes(out, out_cap, &out_pos, kRepl, 3);
+                    emit_bytes(out, out_cap, &out_pos, kRepl, 3u);
                 }
-                st->len = 0;
+                st->len = 0u;
             }
         }
     }
-    if (out && out_cap > 0) out[out_pos < out_cap ? out_pos : out_cap - 1] = '\0';
+    if (out && out_cap > 0u) out[out_pos < out_cap ? out_pos : out_cap - 1u] = '\0';
     return out_pos;
 }
 

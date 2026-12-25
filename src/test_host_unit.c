@@ -42,6 +42,7 @@
 #include "q4_spec_turbo.h"
 #include "q4_effort_router.h"
 #include "q4_moe_lookahead.h"
+#include "q4_engram_async.h"
 #if defined(Q4_USE_DSP_HOST_REF)
 #include "q4_dsp_internal.h"
 #endif
@@ -36206,6 +36207,157 @@ static void test_v7_moonshot_moe_lookahead(void) {
     (void)unlink(fpath);
 }
 
+static void test_v7_moonshot_hetero_overlap(void) {
+    printf("[test] v7 Moonshot Hetero CPU<->NPU Async Overlap (Engram PLE + NEON Dequant + preadv + Tokenizer/Detok)\n");
+
+    /* 1. 0-ULP non-FTZ FP16->FP32 + ARMv8.0 base NEON Q4E2 I8/Q4_SYM/Q4_LLOYD */
+    {
+        bool f16_ok = true;
+        for (uint32_t h = 0u; h < 65536u; h++) {
+            float got = q4_engram_fp16_to_fp32_exact((uint16_t)h);
+            float ref = engram_page4k_f16_to_f32((uint16_t)h);
+            uint32_t ug = 0u, ur = 0u;
+            memcpy(&ug, &got, 4u);
+            memcpy(&ur, &ref, 4u);
+            if (ug != ur) { f16_ok = false; break; }
+        }
+        CHECK(f16_ok, "v7 hetero: q4_engram_fp16_to_fp32_exact 0-ULP across all 65,536 FP16 patterns");
+
+        static const uint16_t kSc[4] = { 0x0001u, 0x03FFu, 0x3C00u, 0x8000u };
+        static const float kLut[16] = {
+            -2.5f,-2.0f,-1.6f,-1.2f,-0.9f,-0.6f,-0.3f,-0.1f,
+             0.1f, 0.3f, 0.6f, 0.9f, 1.2f, 1.6f, 2.0f, 2.5f
+        };
+        int8_t  i8r[128];
+        uint8_t q4r[64];
+        for (uint32_t i = 0u; i < 128u; i++) i8r[i] = (int8_t)((int)i - 64);
+        for (uint32_t j = 0u; j < 64u; j++) q4r[j] = (uint8_t)(((j * 5u) & 0xFu) | ((((j * 3u) + 7u) & 0xFu) << 4));
+        bool dq_ok = true;
+        for (int si = 0; si < 4; si++) {
+            float sc = engram_page4k_f16_to_f32(kSc[si]);
+            float g[128], r[128];
+            q4_engram_dequant_p4k_i8_neon(i8r, kSc[si], g);
+            for (uint32_t i = 0u; i < 128u; i++) r[i] = (float)i8r[i] * sc;
+            if (memcmp(g, r, sizeof(r)) != 0) dq_ok = false;
+            q4_engram_dequant_p4k_q4_sym_neon(q4r, kSc[si], g);
+            for (uint32_t j = 0u; j < 64u; j++) {
+                r[2u * j]      = (float)(2 * (int)(q4r[j] & 0xFu) - 15) * sc;
+                r[2u * j + 1u] = (float)(2 * (int)(q4r[j] >> 4) - 15) * sc;
+            }
+            if (memcmp(g, r, sizeof(r)) != 0) dq_ok = false;
+            q4_engram_dequant_p4k_q4_lloyd_neon(q4r, kSc[si], kLut, g);
+            for (uint32_t j = 0u; j < 64u; j++) {
+                r[2u * j]      = kLut[q4r[j] & 0xFu] * sc;
+                r[2u * j + 1u] = kLut[q4r[j] >> 4] * sc;
+            }
+            if (memcmp(g, r, sizeof(r)) != 0) dq_ok = false;
+        }
+        CHECK(dq_ok, "v7 hetero: ARMv8.0 base NEON Q4E2 I8/Q4_SYM/Q4_LLOYD 0-ULP bit-exact");
+    }
+
+    /* 2. Batched preadv coalescing + Lock-Free Async Engram PLE Lookahead (0-ULP parity + prefix hit) */
+    {
+        char p_q4[160];
+        snprintf(p_q4, sizeof(p_q4), "/tmp/q4_test_v7_ho_%ld.q4e2", (long)getpid());
+        q4_engram_page4k_header_t q4_hdr;
+        uint8_t *q4_pages = NULL;
+        uint64_t q4_np = 0ULL;
+        CHECK(write_q4e2_synth_file(p_q4, ENGRAM_P4K_QT_Q4_LLOYD, 16ULL * 62ULL,
+                                    ENGRAM_Q4E2_FLAG_PAGE_CRC32, &q4_hdr, &q4_pages, &q4_np) == 0 &&
+              q4_np == 16ULL,
+              "v7 hetero: synthesized 16-page Q4E2 Q4_LLOYD w/ PAGE_CRC32");
+
+        q4_engram_ctx_t *eg = q4_engram_open(p_q4, 2);
+        q4_engram_async_cfg_t cfg;
+        q4_engram_async_cfg_default(&cfg);
+        cfg.ring_slots = 8u;
+        cfg.num_workers = 2u;
+        q4_engram_async_t *ea = q4_engram_async_create(eg, &cfg);
+        CHECK(eg != NULL && ea != NULL, "v7 hetero: q4_engram_async_create succeeds");
+
+        if (eg && ea) {
+            const int32_t hist[8] = { 760, 61445, 314, 9338, 369, 42, 77, 99 };
+            float *ref_f32 = (float *)calloc(6u * Q4_PLE_TOTAL_DIM, sizeof(float));
+            float *got_f32 = (float *)calloc(6u * Q4_PLE_TOTAL_DIM, sizeof(float));
+            int sj = q4_engram_prefetch_async(eg, hist, 8u, 2u, 6u, ref_f32, NULL);
+            uint64_t tk = 0ULL;
+            CHECK(q4_engram_wait(eg, sj) == 0 &&
+                  q4_engram_async_submit_tokens(ea, hist, 8u, 2u, 6u, &tk) == Q4_ENGRAM_ASYNC_OK &&
+                  q4_engram_async_collect(ea, tk, got_f32, 6u * Q4_PLE_TOTAL_DIM) == Q4_ENGRAM_ASYNC_OK &&
+                  memcmp(ref_f32, got_f32, 6u * Q4_PLE_TOTAL_DIM * sizeof(float)) == 0,
+                  "v7 hetero: async PLE submit+collect is 0-ULP bit-exact vs synchronous engram_ufs");
+
+            uint64_t ptk = 0ULL;
+            memset(got_f32, 0, 6u * Q4_PLE_TOTAL_DIM * sizeof(float));
+            CHECK(q4_engram_async_submit_speculative(ea, 760, 61445, hist + 2, 6u, &ptk) == Q4_ENGRAM_ASYNC_OK &&
+                  q4_engram_async_collect_prefix(ea, 760, 61445, hist + 2, 3u, got_f32, 3u * Q4_PLE_TOTAL_DIM) == 1 &&
+                  memcmp(ref_f32, got_f32, 3u * Q4_PLE_TOTAL_DIM * sizeof(float)) == 0,
+                  "v7 hetero: speculative prefix collect (K_acc=3 of K_draft=6) is 0-ULP exact");
+
+            /* Contiguous 4K preadv coalescing check */
+            q4_engram_io_desc_t io;
+            void *pbuf_mem = NULL;
+            size_t pa = q4_page_align_bytes();
+            if (pa < 4096u) pa = 4096u;
+            if (q4_engram_get_io_desc(eg, &io) && posix_memalign(&pbuf_mem, pa, 4u * 4096u) == 0 && pbuf_mem) {
+                const uint64_t pgs[4] = { 2ULL, 3ULL, 4ULL, 5ULL };
+                uint8_t *pbufs[4] = {
+                    (uint8_t *)pbuf_mem,
+                    (uint8_t *)pbuf_mem + 4096u,
+                    (uint8_t *)pbuf_mem + 8192u,
+                    (uint8_t *)pbuf_mem + 12288u
+                };
+                q4_engram_preadv_stats_t pvs;
+                int prc = q4_engram_preadv_pages(io.fd, io.o_direct, io.data_offset,
+                                                 pgs, 4u, pbufs, NULL, 0u, 0u, 16u, &pvs);
+                bool p_ok = (prc == Q4_ENGRAM_ASYNC_OK && pvs.syscalls == 1ULL && pvs.pages_coalesced == 3ULL);
+                for (int k = 0; k < 4 && p_ok; k++) {
+                    if (memcmp(pbufs[k], q4_pages + pgs[k] * 4096ULL, 4096u) != 0) p_ok = false;
+                }
+                CHECK(p_ok, "v7 hetero: q4_engram_preadv_pages coalesces 4 contiguous 4K pages in 1 syscall");
+                free(pbuf_mem);
+            }
+
+            /* Async hetero token pipe + Arabic/Bidi/Tool/Emoji streaming detok parity */
+            q4_tokenizer_t *tok = q4_tok_create_dummy(512u);
+            if (tok) {
+                const char *sample_ar =
+                    "العَرَبِيَّةُ ٠١٢٣٤٥٦٧٨٩ مي\xE2\x80\x8Cخواهم \xE2\x80\x8Fمرحبا\xE2\x80\x8E 🚀 <tool_call>ok</tool_call>";
+                int32_t tids[256];
+                int32_t nt = q4_tok_encode(tok, sample_ar, strlen(sample_ar), true, tids, 256);
+                char dec_a[512];
+                size_t da = q4_tok_decode(tok, tids, (size_t)nt, false, dec_a, sizeof(dec_a));
+                CHECK(da == strlen(sample_ar) && strcmp(dec_a, sample_ar) == 0,
+                      "v7 hetero: Arabic+Tashkeel+ZWNJ+Bidi+digits+Emoji+<tool_call> tokenizer round-trip 100% exact");
+
+                q4_hetero_pipe_cfg_t pcfg;
+                q4_hetero_pipe_cfg_default(&pcfg);
+                q4_hetero_token_pipe_t *pipe = q4_hetero_pipe_create(tok, ea, &pcfg);
+                if (pipe) {
+                    for (int32_t i = 0; i < nt; i++) {
+                        (void)q4_hetero_pipe_push_token(pipe, tids[i], -1, -1, (i == nt - 1));
+                    }
+                    CHECK(q4_hetero_pipe_flush(pipe) == Q4_ENGRAM_ASYNC_OK,
+                          "v7 hetero: async post-decode token pipe flushes cleanly");
+                    q4_hetero_pipe_stats_t ps;
+                    q4_hetero_pipe_get_stats(pipe, &ps);
+                    CHECK(ps.tokens_processed == (uint64_t)nt && ps.ple_lookaheads_fired >= 1ULL,
+                          "v7 hetero: async post-decode pipe processed all tokens & fired PLE lookahead");
+                    q4_hetero_pipe_destroy(pipe);
+                }
+                q4_tok_free(tok);
+            }
+
+            free(ref_f32);
+            free(got_f32);
+        }
+        q4_engram_async_destroy(ea);
+        q4_engram_close(eg);
+        free(q4_pages);
+        unlink(p_q4);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -36315,6 +36467,7 @@ int main(void) {
     test_v7_phase_d_fitq2_host_loader();
     test_v8_effort_router();
     test_v7_moonshot_moe_lookahead();
+    test_v7_moonshot_hetero_overlap();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
