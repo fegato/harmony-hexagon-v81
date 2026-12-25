@@ -932,7 +932,8 @@ static void img_swiglu_worker(void *arg, uint32_t wid, uint32_t nw) {
 }
 
 typedef struct {
-    float       *acc;
+    float       *dst;
+    const float *x_in;
     const float *add;
     uint32_t     n_elems;
     int          use_ref;
@@ -946,11 +947,61 @@ static void img_vec_add_worker(void *arg, uint32_t wid, uint32_t nw) {
     uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
     uint32_t n  = i1 - i0;
     if (!j->use_ref && (n & 31u) == 0u &&
-        (((uintptr_t)(j->acc + i0) | (uintptr_t)(j->add + i0)) & 127u) == 0u) {
-        q4_hvx_vec_add_f32_v81(j->acc + i0, j->acc + i0, j->add + i0, n);
+        (((uintptr_t)(j->dst + i0) | (uintptr_t)(j->x_in + i0) |
+          (uintptr_t)(j->add + i0)) & 127u) == 0u) {
+        q4_hvx_vec_add_f32_v81(j->dst + i0, j->x_in + i0, j->add + i0, n);
         return;
     }
-    for (uint32_t i = i0; i < i1; i++) j->acc[i] += j->add[i];
+    for (uint32_t i = i0; i < i1; i++) j->dst[i] = j->x_in[i] + j->add[i];
+}
+
+typedef struct {
+    float       *dst;
+    const float *x_in;
+    const float *gate;
+    const float *y;
+    uint32_t     n_tok;
+    uint32_t     H;
+    int          use_ref;
+} img_gate_res_out_job_t;
+
+static void img_gate_res_out_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const img_gate_res_out_job_t *j = (const img_gate_res_out_job_t *)arg;
+    for (uint32_t t = wid; t < j->n_tok; t += nw) {
+        float       *dr = j->dst  + (size_t)t * j->H;
+        const float *xr = j->x_in + (size_t)t * j->H;
+        const float *yr = j->y    + (size_t)t * j->H;
+        if (!j->use_ref && (j->H & 31u) == 0u) {
+            if (dr == xr) {
+                q4_hvx_gate_res_add_f32_v81(dr, j->gate, yr, j->H);
+            } else {
+                q4_img_hvx_gate_res_add_out_f32_v81(dr, xr, j->gate, yr, j->H);
+            }
+            continue;
+        }
+        for (uint32_t d = 0u; d < j->H; d++) dr[d] = xr[d] + j->gate[d] * yr[d];
+    }
+}
+
+typedef struct {
+    float       *dst;
+    const float *src;
+    uint32_t     n_elems;
+    int          use_ref;
+} img_copy_f32_job_t;
+
+static void img_copy_f32_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const img_copy_f32_job_t *j = (const img_copy_f32_job_t *)arg;
+    uint32_t chunk = ((j->n_elems + nw - 1u) / nw + 31u) & ~31u;
+    uint32_t i0 = wid * chunk;
+    if (i0 >= j->n_elems) return;
+    uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
+    uint32_t n  = i1 - i0;
+    if (!j->use_ref && (n & 31u) == 0u) {
+        q4_img_hvx_copy_f32_v81(j->dst + i0, j->src + i0, n);
+        return;
+    }
+    memcpy(j->dst + i0, j->src + i0, (size_t)n * sizeof(float));
 }
 
 static int img_run_gemm_helper(q4_img_session_t *s, const q4_img_weight_ref_t *w,
@@ -1145,19 +1196,23 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
     rc = q4_img_attn_run(s, &att);
     if (rc != Q4_OK) return rc;
 
-    /* 5. Output proj + gate1 residual + AdaLN(2) + fused SwiGLU MLP + gate2 residual.
+    /* 5. Output proj + out-of-place gate1 residual + AdaLN(2) + fused SwiGLU MLP + gate2 residual.
      * Stage txt_work in dead q_all and img_work in dead k_all (both >= n_tot*H, 128B-aligned)
-     * so neither caller txt nor caller img is mutated if preempted or errored mid-Stage-5. */
+     * so neither caller txt nor caller img is mutated if preempted or errored mid-Stage-5.
+     * Out-of-place HVX gate_res_add eliminates 3 of 4 scalar DDR memcpys; final txt commit
+     * (when n_img > 0) uses 8-thread HVX vector copy. */
+    (void)txt_bytes;
+    (void)img_bytes;
     if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     float *txt_work = q_all;
     float *img_work = k_all;
     if (n_txt > 0u) {
-        memcpy(txt_work, txt, txt_bytes);
         rc = img_run_gemm_helper(s, &p->w_txt_proj, o_all, mod_buf, n_txt, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_adaln_helper(s, txt_work, mod_buf, NULL, NULL, mod_txt + 2u * H,
-                                  n_txt, H, p->norm_eps, 1u, op_f);
-        if (rc != Q4_OK) return rc;
+        {
+            img_gate_res_out_job_t gj = { txt_work, txt, mod_txt + 2u * H, mod_buf, n_txt, H, use_ref };
+            q4_img_pool_dispatch(s, img_gate_res_out_worker, &gj);
+        }
         rc = img_run_adaln_helper(s, mod_buf, txt_work, mod_txt + 3u * H, mod_txt + 4u * H, NULL,
                                   n_txt, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
@@ -1187,19 +1242,21 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         }
         rc = img_run_gemm_helper(s, &p->w_txt_mlp_down, mlp_act, mod_buf, n_txt, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_adaln_helper(s, txt_work, mod_buf, NULL, NULL, mod_txt + 5u * H,
-                                  n_txt, H, p->norm_eps, 1u, op_f);
-        if (rc != Q4_OK) return rc;
+        {
+            float *txt_dst = (n_img == 0u) ? txt : txt_work;
+            img_gate_res_out_job_t gj = { txt_dst, txt_work, mod_txt + 5u * H, mod_buf, n_txt, H, use_ref };
+            q4_img_pool_dispatch(s, img_gate_res_out_worker, &gj);
+        }
     }
 
     if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     if (n_img > 0u) {
-        memcpy(img_work, img, img_bytes);
         rc = img_run_gemm_helper(s, &p->w_img_proj, o_all + (size_t)n_txt * H, mod_buf, n_img, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_adaln_helper(s, img_work, mod_buf, NULL, NULL, mod_img + 2u * H,
-                                  n_img, H, p->norm_eps, 1u, op_f);
-        if (rc != Q4_OK) return rc;
+        {
+            img_gate_res_out_job_t gj = { img_work, img, mod_img + 2u * H, mod_buf, n_img, H, use_ref };
+            q4_img_pool_dispatch(s, img_gate_res_out_worker, &gj);
+        }
         rc = img_run_adaln_helper(s, mod_buf, img_work, mod_img + 3u * H, mod_img + 4u * H, NULL,
                                   n_img, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
@@ -1229,13 +1286,16 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         }
         rc = img_run_gemm_helper(s, &p->w_img_mlp_down, mlp_act, mod_buf, n_img, op_f);
         if (rc != Q4_OK) return rc;
-        rc = img_run_adaln_helper(s, img_work, mod_buf, NULL, NULL, mod_img + 5u * H,
-                                  n_img, H, p->norm_eps, 1u, op_f);
-        if (rc != Q4_OK) return rc;
+        /* Final fallible op succeeded: commit img directly out-of-place & txt via 8T HVX copy! */
+        {
+            img_gate_res_out_job_t gj = { img, img_work, mod_img + 5u * H, mod_buf, n_img, H, use_ref };
+            q4_img_pool_dispatch(s, img_gate_res_out_worker, &gj);
+        }
+        if (n_txt > 0u) {
+            img_copy_f32_job_t cj = { txt, txt_work, n_txt * H, use_ref };
+            q4_img_pool_dispatch(s, img_copy_f32_worker, &cj);
+        }
     }
-
-    if (n_txt > 0u) memcpy(txt, txt_work, txt_bytes);
-    if (n_img > 0u) memcpy(img, img_work, img_bytes);
     return Q4_OK;
 }
 
@@ -1559,9 +1619,9 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
         if (!x_work_heap) return Q4_ERR_INTERNAL;
         x_work = x_work_heap;
     }
-    memcpy(x_work, x, x_bytes);
 
-    img_vec_add_job_t aj = { x_work, x_norm, n_tok * H, use_ref };
+    /* Out-of-place x_work = x + x_norm (eliminates 1st scalar memcpy(x_work, x)!) */
+    img_vec_add_job_t aj = { x_work, x, x_norm, n_tok * H, use_ref };
     q4_img_pool_dispatch(s, img_vec_add_worker, &aj);
 
     rn.src = x_work;
@@ -1605,8 +1665,10 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
         free(x_work_heap);
         return rc;
     }
+    /* Final fallible op succeeded: out-of-place x = x_work + x_norm (eliminates 2nd memcpy!) */
+    aj.dst  = x;
+    aj.x_in = x_work;
     q4_img_pool_dispatch(s, img_vec_add_worker, &aj);
-    memcpy(x, x_work, x_bytes);
     free(x_work_heap);
     return Q4_OK;
 }
@@ -1883,6 +1945,25 @@ static inline void img_dcache_clean_or_flush_inv(uint64_t va, size_t n_bytes, in
     }
 }
 
+/* Inter-layer L2-residency-aware cache exit: skips clean on Q4_OK only when caller sets
+ * Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT; fail-closed flushes dirty L2 lines on ANY error
+ * (including Q4_ERR_INVALID_ARG when X_IN_DSP_RESIDENT was set by the prior block!). */
+static inline void img_dcache_finish_io_buf(uint64_t va, size_t n_bytes,
+                                            uint32_t blk_flags, int rc) {
+    if (va == 0ULL || (va >> 32) != 0ULL || n_bytes == 0u) return;
+    if (rc == Q4_OK) {
+        if ((blk_flags & Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT) == 0u) {
+            q4_dcache_clean((const void *)(uintptr_t)va, n_bytes);
+        }
+    } else if (rc == Q4_ERR_INVALID_ARG) {
+        if ((blk_flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u) {
+            q4_dcache_flush_inv((const void *)(uintptr_t)va, n_bytes);
+        }
+    } else {
+        q4_dcache_flush_inv((const void *)(uintptr_t)va, n_bytes);
+    }
+}
+
 static inline void img_dcache_flush_inv_scratch(uint64_t scr_va, uint64_t scr_bytes, int rc) {
     if (rc == Q4_OK || rc == Q4_ERR_INVALID_ARG) return;
     if (scr_va == 0ULL || (scr_va >> 32) != 0ULL || scr_bytes == 0ULL) return;
@@ -2122,31 +2203,46 @@ int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLe
     if (!s || !params || paramsLen < (int)sizeof(q4_img_double_block_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    q4_img_double_block_params_t p;
+    memcpy(&p, params, sizeof(p));
     int hvx_locked = 0;
     int enter_rc = img_rpc_enter(s, &hvx_locked);
     if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        if ((p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u) {
+            size_t ib = 0u, tb = 0u;
+            if (p.img_va && p.n_img && q4_img_f32_bytes((size_t)p.n_img, (size_t)p.hidden_size, &ib)) {
+                img_dcache_finish_io_buf(p.img_va, ib, p.flags, Q4_ERR_INVALID_ARG);
+            }
+            if (p.txt_va && p.n_txt && q4_img_f32_bytes((size_t)p.n_txt, (size_t)p.hidden_size, &tb)) {
+                img_dcache_finish_io_buf(p.txt_va, tb, p.flags, Q4_ERR_INVALID_ARG);
+            }
+        }
         *status  = (int32)enter_rc;
         *pcycles = 0ULL;
         return AEE_SUCCESS;
     }
-    q4_img_double_block_params_t p;
-    memcpy(&p, params, sizeof(p));
     uint64_t c0 = HAP_perf_get_pcycles();
-    if (p.img_va && p.n_img) q4_dcache_invalidate((const void *)(uintptr_t)p.img_va,
-                                                  (size_t)p.n_img * p.hidden_size * sizeof(float));
-    if (p.txt_va && p.n_txt) q4_dcache_invalidate((const void *)(uintptr_t)p.txt_va,
-                                                  (size_t)p.n_txt * p.hidden_size * sizeof(float));
+    const int x_in_res    = (p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u;
+    const int rope_in_res = (p.flags & Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT) != 0u;
+    if (!x_in_res) {
+        if (p.img_va && p.n_img) q4_dcache_invalidate((const void *)(uintptr_t)p.img_va,
+                                                      (size_t)p.n_img * p.hidden_size * sizeof(float));
+        if (p.txt_va && p.n_txt) q4_dcache_invalidate((const void *)(uintptr_t)p.txt_va,
+                                                      (size_t)p.n_txt * p.hidden_size * sizeof(float));
+    }
     if (p.mod_img_va && p.hidden_size) q4_dcache_invalidate((const void *)(uintptr_t)p.mod_img_va,
                                                             6u * (size_t)p.hidden_size * sizeof(float));
     if (p.mod_txt_va && p.hidden_size) q4_dcache_invalidate((const void *)(uintptr_t)p.mod_txt_va,
                                                             6u * (size_t)p.hidden_size * sizeof(float));
-    if (p.cos_va && (p.n_txt + p.n_img)) {
-        q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
-                             (size_t)(p.n_txt + p.n_img) * 64u * sizeof(float));
-    }
-    if (p.sin_va && (p.n_txt + p.n_img)) {
-        q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
-                             (size_t)(p.n_txt + p.n_img) * 64u * sizeof(float));
+    if (!rope_in_res) {
+        if (p.cos_va && (p.n_txt + p.n_img)) {
+            q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
+                                 (size_t)(p.n_txt + p.n_img) * 64u * sizeof(float));
+        }
+        if (p.sin_va && (p.n_txt + p.n_img)) {
+            q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
+                                 (size_t)(p.n_txt + p.n_img) * 64u * sizeof(float));
+        }
     }
     if (p.img_q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.img_q_norm_va, 128u * sizeof(float));
     if (p.img_k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.img_k_norm_va, 128u * sizeof(float));
@@ -2165,10 +2261,10 @@ int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLe
     {
         size_t ib = 0u, tb = 0u;
         if (p.img_va && p.n_img && q4_img_f32_bytes((size_t)p.n_img, (size_t)p.hidden_size, &ib)) {
-            img_dcache_clean_or_flush_inv(p.img_va, ib, rc);
+            img_dcache_finish_io_buf(p.img_va, ib, p.flags, rc);
         }
         if (p.txt_va && p.n_txt && q4_img_f32_bytes((size_t)p.n_txt, (size_t)p.hidden_size, &tb)) {
-            img_dcache_clean_or_flush_inv(p.txt_va, tb, rc);
+            img_dcache_finish_io_buf(p.txt_va, tb, p.flags, rc);
         }
         img_dcache_flush_inv_scratch(p.scratch_va, p.scratch_bytes, rc);
     }
@@ -2186,24 +2282,36 @@ int q4_img_dsp_single_block(remote_handle64 h, const uint8 *params, int paramsLe
     if (!s || !params || paramsLen < (int)sizeof(q4_img_single_block_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    q4_img_single_block_params_t p;
+    memcpy(&p, params, sizeof(p));
     int hvx_locked = 0;
     int enter_rc = img_rpc_enter(s, &hvx_locked);
     if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        if ((p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u) {
+            size_t xb = 0u;
+            if (p.x_va && p.n_tot && q4_img_f32_bytes((size_t)p.n_tot, (size_t)p.hidden_size, &xb)) {
+                img_dcache_finish_io_buf(p.x_va, xb, p.flags, Q4_ERR_INVALID_ARG);
+            }
+        }
         *status  = (int32)enter_rc;
         *pcycles = 0ULL;
         return AEE_SUCCESS;
     }
-    q4_img_single_block_params_t p;
-    memcpy(&p, params, sizeof(p));
     uint64_t c0 = HAP_perf_get_pcycles();
-    if (p.x_va && p.n_tot) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
-                                                (size_t)p.n_tot * p.hidden_size * sizeof(float));
+    const int x_in_res    = (p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u;
+    const int rope_in_res = (p.flags & Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT) != 0u;
+    if (!x_in_res && p.x_va && p.n_tot) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
+                             (size_t)p.n_tot * p.hidden_size * sizeof(float));
+    }
     if (p.mod_va && p.hidden_size) q4_dcache_invalidate((const void *)(uintptr_t)p.mod_va,
                                                         3u * (size_t)p.hidden_size * sizeof(float));
-    if (p.cos_va && p.n_tot) q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
-                                                  (size_t)p.n_tot * 64u * sizeof(float));
-    if (p.sin_va && p.n_tot) q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
-                                                  (size_t)p.n_tot * 64u * sizeof(float));
+    if (!rope_in_res) {
+        if (p.cos_va && p.n_tot) q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
+                                                      (size_t)p.n_tot * 64u * sizeof(float));
+        if (p.sin_va && p.n_tot) q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
+                                                      (size_t)p.n_tot * 64u * sizeof(float));
+    }
     if (p.q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.q_norm_va, 128u * sizeof(float));
     if (p.k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.k_norm_va, 128u * sizeof(float));
     img_dcache_inv_weight_meta(&p.w_linear1);
@@ -2213,7 +2321,7 @@ int q4_img_dsp_single_block(remote_handle64 h, const uint8 *params, int paramsLe
     {
         size_t xb = 0u;
         if (p.x_va && p.n_tot && q4_img_f32_bytes((size_t)p.n_tot, (size_t)p.hidden_size, &xb)) {
-            img_dcache_clean_or_flush_inv(p.x_va, xb, rc);
+            img_dcache_finish_io_buf(p.x_va, xb, p.flags, rc);
         }
         img_dcache_flush_inv_scratch(p.scratch_va, p.scratch_bytes, rc);
     }
@@ -2231,18 +2339,28 @@ int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
     if (!s || !params || paramsLen < (int)sizeof(q4_img_te_layer_params_t) || !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    q4_img_te_layer_params_t p;
+    memcpy(&p, params, sizeof(p));
     int hvx_locked = 0;
     int enter_rc = img_rpc_enter(s, &hvx_locked);
     if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        if ((p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u) {
+            size_t xb = 0u;
+            if (p.x_va && p.n_tok && q4_img_f32_bytes((size_t)p.n_tok, (size_t)p.hidden_size, &xb)) {
+                img_dcache_finish_io_buf(p.x_va, xb, p.flags, Q4_ERR_INVALID_ARG);
+            }
+        }
         *status  = (int32)enter_rc;
         *pcycles = 0ULL;
         return AEE_SUCCESS;
     }
-    q4_img_te_layer_params_t p;
-    memcpy(&p, params, sizeof(p));
     uint64_t c0 = HAP_perf_get_pcycles();
-    if (p.x_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
-                                                (size_t)p.n_tok * p.hidden_size * sizeof(float));
+    const int x_in_res    = (p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u;
+    const int rope_in_res = (p.flags & Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT) != 0u;
+    if (!x_in_res && p.x_va && p.n_tok) {
+        q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
+                             (size_t)p.n_tok * p.hidden_size * sizeof(float));
+    }
     if (p.in_norm_va && p.hidden_size) {
         q4_dcache_invalidate((const void *)(uintptr_t)p.in_norm_va, (size_t)p.hidden_size * sizeof(float));
     }
@@ -2251,10 +2369,12 @@ int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
     }
     if (p.q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.q_norm_va, 128u * sizeof(float));
     if (p.k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.k_norm_va, 128u * sizeof(float));
-    if (p.cos_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
-                                                  (size_t)p.n_tok * 64u * sizeof(float));
-    if (p.sin_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
-                                                  (size_t)p.n_tok * 64u * sizeof(float));
+    if (!rope_in_res) {
+        if (p.cos_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
+                                                      (size_t)p.n_tok * 64u * sizeof(float));
+        if (p.sin_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
+                                                      (size_t)p.n_tok * 64u * sizeof(float));
+    }
     img_dcache_inv_weight_meta(&p.w_q);
     img_dcache_inv_weight_meta(&p.w_k);
     img_dcache_inv_weight_meta(&p.w_v);
@@ -2267,7 +2387,7 @@ int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
     {
         size_t xb = 0u;
         if (p.x_va && p.n_tok && q4_img_f32_bytes((size_t)p.n_tok, (size_t)p.hidden_size, &xb)) {
-            img_dcache_clean_or_flush_inv(p.x_va, xb, rc);
+            img_dcache_finish_io_buf(p.x_va, xb, p.flags, rc);
         }
         img_dcache_flush_inv_scratch(p.scratch_va, p.scratch_bytes, rc);
     }
@@ -2286,30 +2406,44 @@ int q4_img_dsp_s3_block(remote_handle64 h, const uint8 *params, int paramsLen,
         !status || !pcycles) {
         return AEE_EBADPARM;
     }
+    q4_img_s3_block_params_t p;
+    memcpy(&p, params, sizeof(p));
     int hvx_locked = 0;
     int enter_rc = img_rpc_enter(s, &hvx_locked);
     if (__builtin_expect(enter_rc != Q4_OK, 0)) {
+        if ((p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u) {
+            size_t xb = 0u;
+            if (p.x_va && p.n_tot && p.hidden_size &&
+                q4_img_f32_bytes((size_t)p.n_tot, (size_t)p.hidden_size, &xb)) {
+                img_dcache_finish_io_buf(p.x_va, xb, p.flags, Q4_ERR_INVALID_ARG);
+            }
+        }
         *status  = (int32)enter_rc;
         *pcycles = 0ULL;
         return AEE_SUCCESS;
     }
-    q4_img_s3_block_params_t p;
-    memcpy(&p, params, sizeof(p));
     uint64_t c0 = HAP_perf_get_pcycles();
-    const size_t hb = (size_t)p.hidden_size * sizeof(float);
-    if (p.x_va && p.n_tot && p.hidden_size) {
+    const size_t hb       = (size_t)p.hidden_size * sizeof(float);
+    const int x_in_res    = (p.flags & Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT) != 0u;
+    const int rope_in_res = (p.flags & Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT) != 0u;
+    if (!x_in_res && p.x_va && p.n_tot && p.hidden_size) {
         q4_dcache_invalidate((const void *)(uintptr_t)p.x_va, (size_t)p.n_tot * hb);
     }
     if (p.has_adaln && p.mod_va && p.hidden_size) {
         q4_dcache_invalidate((const void *)(uintptr_t)p.mod_va, 4u * hb);
     }
-    if (p.cos_va && p.n_tot) {
-        q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
-                             (size_t)p.n_tot * 64u * sizeof(float));
-    }
-    if (p.sin_va && p.n_tot) {
-        q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
-                             (size_t)p.n_tot * 64u * sizeof(float));
+    if (!rope_in_res) {
+        if (p.cos_va && p.n_tot) {
+            q4_dcache_invalidate((const void *)(uintptr_t)p.cos_va,
+                                 (size_t)p.n_tot * 64u * sizeof(float));
+        }
+        if (p.sin_va && p.n_tot) {
+            q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
+                                 (size_t)p.n_tot * 64u * sizeof(float));
+        }
+        if (p.kv_mask_va && p.n_tot) {
+            q4_dcache_invalidate((const void *)(uintptr_t)p.kv_mask_va, (size_t)p.n_tot);
+        }
     }
     if (p.attn_norm1_va && hb) q4_dcache_invalidate((const void *)(uintptr_t)p.attn_norm1_va, hb);
     if (p.attn_norm2_va && hb) q4_dcache_invalidate((const void *)(uintptr_t)p.attn_norm2_va, hb);
@@ -2317,9 +2451,6 @@ int q4_img_dsp_s3_block(remote_handle64 h, const uint8 *params, int paramsLen,
     if (p.ffn_norm2_va  && hb) q4_dcache_invalidate((const void *)(uintptr_t)p.ffn_norm2_va,  hb);
     if (p.q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.q_norm_va, 128u * sizeof(float));
     if (p.k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.k_norm_va, 128u * sizeof(float));
-    if (p.kv_mask_va && p.n_tot) {
-        q4_dcache_invalidate((const void *)(uintptr_t)p.kv_mask_va, (size_t)p.n_tot);
-    }
     img_dcache_inv_weight_meta(&p.w_qkv);
     img_dcache_inv_weight_meta(&p.w_o);
     img_dcache_inv_weight_meta(&p.w_w1);
@@ -2332,7 +2463,7 @@ int q4_img_dsp_s3_block(remote_handle64 h, const uint8 *params, int paramsLen,
         size_t xb = 0u;
         if (p.x_va && p.n_tot && p.hidden_size &&
             q4_img_f32_bytes((size_t)p.n_tot, (size_t)p.hidden_size, &xb)) {
-            img_dcache_clean_or_flush_inv(p.x_va, xb, rc);
+            img_dcache_finish_io_buf(p.x_va, xb, p.flags, rc);
         }
         img_dcache_flush_inv_scratch(p.scratch_va, p.scratch_bytes, rc);
     }

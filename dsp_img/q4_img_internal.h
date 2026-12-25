@@ -77,6 +77,36 @@ static inline uint32_t q4_img_vtcm_tier(size_t overlay_bytes) {
 /* v2.1 Shared GEMM epilogue flag (uses free bit 5 in q4_img_gemm_params_t.flags). */
 #define Q4_IMG_OP_FLAG_GELU_APPROX        (1u << 5)  /* L1D-fused tanh-approx GELU epilogue */
 
+/* v3.0.2 Inter-layer DSP L2 residency & DSP-side mask zeroing flags (free bits 12..15
+ * across s3_block, double_block, single_block, and te_layer params.flags; strictly
+ * disjoint from Q4_IMG_OP_FLAG_* [0..5], Q4_IMG_S3_FLAG_MOD_PREACT [8],
+ * Q4_IMG_TE_FLAG_BIDIRECTIONAL [9], and Q4_IMG_TE_VALID_KV_MASK [16..31]). */
+#define Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  (1u << 12) /* Input x/img/txt already coherent in DSP L2 */
+#define Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT (1u << 13) /* Keep output x/img/txt in DSP L2 on Q4_OK */
+#define Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  (1u << 14) /* cos/sin/kv_mask unchanged in DSP L2 */
+#define Q4_IMG_BLK_FLAG_ZERO_MASKED_X      (1u << 15) /* S3-DiT: zero rows where kv_mask[t]==0 on DSP */
+
+#define Q4_IMG_BLK_FLAGS_ALL \
+    (Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  | \
+     Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT | \
+     Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  | \
+     Q4_IMG_BLK_FLAG_ZERO_MASKED_X)
+
+Q4_IMG_STATIC_ASSERT(
+    (Q4_IMG_BLK_FLAGS_ALL &
+     (Q4_IMG_OP_FLAG_REF_C | Q4_IMG_OP_FLAG_ACCUM_Y | Q4_IMG_OP_FLAG_SWIGLU |
+      Q4_IMG_OP_FLAG_NORM_P1 | Q4_IMG_OP_FLAG_SAGE_INT8_QK | Q4_IMG_OP_FLAG_GELU_APPROX |
+      Q4_IMG_S3_FLAG_MOD_PREACT | Q4_IMG_TE_FLAG_BIDIRECTIONAL |
+      Q4_IMG_TE_VALID_KV_MASK)) == 0u,
+    "Q4_IMG_BLK_FLAG_* must not collide with any q4_img_format.h or DSP op flag");
+Q4_IMG_STATIC_ASSERT(
+    Q4_IMG_BLK_FLAGS_ALL ==
+    (Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  +
+     Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT +
+     Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  +
+     Q4_IMG_BLK_FLAG_ZERO_MASKED_X),
+    "Q4_IMG_BLK_FLAG_* bits must be mutually distinct");
+
 typedef struct q4_img_session_s q4_img_session_t;
 
 /* Session runtime hooks (implemented in q4_img_dsp_main.c on cDSP, shimmed in tests_sim) */
@@ -359,9 +389,25 @@ typedef struct q4_img_attn_sm_arg_s {
     uint32_t        qv;            /* +44: valid Q rows in this B_q=64 tile (1..64) */
 } q4_img_attn_sm_arg_t;
 
+typedef struct q4_img_rnres_out_arg_s {
+    float       *dst;       /* +0:  output [d_mult32] FP32 (may alias x_in or be disjoint) */
+    const float *x_in;      /* +4:  residual base [d_mult32] FP32 */
+    const float *y_in;      /* +8:  post-proj input [d_mult32] FP32 */
+    const float *eff_w;     /* +12: effective norm2 * tanh(gate) [d_mult32] FP32 */
+    uint32_t     d_mult32;  /* +16: multiple of 32 (>= 32) */
+    float        inv_d;     /* +20: 1.0f / d_mult32 */
+    float        eps;       /* +24: norm epsilon */
+} q4_img_rnres_out_arg_t;
+
 void q4_img_hvx_rmsnorm_res_add_f32_v81(float *x_inout, const float *y_in,
                                         const float *eff_w, uint32_t d_mult32,
                                         float inv_d, float eps);
+void q4_img_hvx_rmsnorm_res_add_out_f32_v81(const q4_img_rnres_out_arg_t *arg);
+void q4_img_hvx_gate_res_add_out_f32_v81(float *dst, const float *x_in,
+                                         const float *gate, const float *y,
+                                         uint32_t d_mult32);
+void q4_img_hvx_copy_f32_v81(float *dst, const float *src, uint32_t n_mult32);
+void q4_img_hvx_zero_f32_v81(float *dst, uint32_t n_mult32);
 void q4_img_hvx_qk_rmsnorm_hd128_f32_v81(float *x_inout, const float *w_128,
                                          uint32_t n_heads, float eps, uint32_t plus_one);
 void q4_img_hvx_kblk_center_quant_s8_v81(const float *k_base, uint32_t k_stride_b,

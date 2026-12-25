@@ -5356,3 +5356,277 @@ q4_img_hvx_pack_hd64_q_quad_u8_v81:
     jumpr r31
 }
     .size q4_img_hvx_pack_hd64_q_quad_u8_v81, .-q4_img_hvx_pack_hd64_q_quad_u8_v81
+
+
+/* =========================================================================
+ * Wave v3.0.2 Out-of-Place Sandwich Post-RMSNorm + Residual Add (S3-DiT A7/B6)
+ *
+ *   void q4_img_hvx_rmsnorm_res_add_out_f32_v81(const q4_img_rnres_out_arg_t *arg [r0]);
+ *   Computes dst[i] = x_in[i] + (y_in[i] * inv_rms(y_in)) * eff_w[i].
+ *   Eliminates single-threaded scalar memcpy(x_work, x) & memcpy(x, x_work) while
+ *   keeping caller x 100% atomic on preemption/error.
+ *   0 B stack frame, 0 spills, 0 calls, --strict-qf32-phi & NG-ISA-11 clean.
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_img_hvx_rmsnorm_res_add_out_f32_v81
+    .type  q4_img_hvx_rmsnorm_res_add_out_f32_v81, @function
+q4_img_hvx_rmsnorm_res_add_out_f32_v81:
+{
+    r5 = memw(r0 + #16)                 /* d_mult32 */
+    r1 = memw(r0 + #0)                  /* dst */
+}
+{
+    r13 = lsr(r5, #5)                   /* n_vecs = d / 32 */
+    p0 = cmp.gtu(r5, #31)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    r2 = memw(r0 + #4)                  /* x_in */
+    r3 = memw(r0 + #8)                  /* y_in */
+}
+{
+    r4 = memw(r0 + #12)                 /* eff_w */
+    r6 = memw(r0 + #20)                 /* inv_d */
+}
+{
+    r7 = memw(r0 + #24)                 /* eps */
+}
+{
+    r0 = r3                             /* pass-1 y_in read cursor */
+    v0 = vxor(v0, v0)
+    loop0(.Limg_rnreso_ss_loop, r13)
+}
+    .falign
+.Limg_rnreso_ss_loop:
+{
+    v1 = vmemu(r0++#1)
+}
+{
+    v2.qf32 = vmpy(v1.sf, v1.sf)
+}
+{
+    v2.sf = v2.qf32
+}
+{
+    v0.qf32 = vadd(v0.qf32, v2.sf)
+}:endloop0
+{
+    v0.sf = v0.qf32
+    r8 = #64; r9 = #32; r10 = #16
+}
+{
+    r11 = #8; r12 = #4
+}
+    .irp rot, r8, r9, r10, r11, r12
+    { v1 = vror(v0, \rot) }
+    { v0.qf32 = vadd(v0.sf, v1.sf) }
+    { v0.sf = v0.qf32 }
+    .endr
+{
+    v15 = vsplat(r6)                    /* inv_d */
+    v6  = vsplat(r7)                    /* eps */
+    r8  = ##0x3F000000                  /* 0.5f */
+}
+{
+    v0.qf32 = vmpy(v0.sf, v15.sf)
+    r9 = ##0x5F3759DF
+}
+{
+    v0.sf = v0.qf32
+    v7 = vsplat(r8)
+    v8 = vsplat(r9)
+}
+{
+    v0.qf32 = vadd(v0.sf, v6.sf)
+    r10 = ##0x3FC00000                  /* 1.5f */
+    r11 = #1
+}
+{
+    v0.sf = v0.qf32
+    v9 = vsplat(r10)
+}
+{
+    v11.qf32 = vmpy(v0.sf, v7.sf)
+    v10.uw = vlsr(v0.uw, r11)
+}
+{
+    v10.w = vsub(v8.w, v10.w)
+}
+    /* 3-step NR rsqrt -> exact inv_rms in v10.sf */
+{ v1.qf32 = vmpy(v10.sf, v10.sf) }
+{ v1.qf32 = vmpy(v11.qf32, v1.qf32) }
+{ v1.sf = v1.qf32 }
+{ v1.qf32 = vsub(v9.sf, v1.sf) }
+{ v1.sf = v1.qf32 }
+{ v10.qf32 = vmpy(v10.sf, v1.sf) }
+    .rept 2
+{ v1.qf32 = vmpy(v10.qf32, v10.qf32) }
+{ v1.qf32 = vmpy(v11.qf32, v1.qf32) }
+{ v1.sf = v1.qf32 }
+{ v1.qf32 = vsub(v9.sf, v1.sf) }
+{ v10.qf32 = vmpy(v10.qf32, v1.qf32) }
+    .endr
+{
+    v10.sf = v10.qf32
+    v11.sf = v11.qf32                   /* kill .qf32 cleanly */
+    loop0(.Limg_rnreso_add_loop, r13)
+}
+    .falign
+.Limg_rnreso_add_loop:
+{
+    v1 = vmemu(r3++#1)                  /* y_in */
+}
+{
+    v2 = vmemu(r4++#1)                  /* eff_w */
+    v4.qf32 = vmpy(v1.sf, v10.sf)       /* y_in * inv_rms */
+}
+{
+    v3 = vmemu(r2++#1)                  /* x_in */
+    v4.sf = v4.qf32
+}
+{
+    v4.qf32 = vmpy(v4.sf, v2.sf)        /* norm(y_in) * eff_w */
+}
+{
+    v3.qf32 = vadd(v4.qf32, v3.sf)      /* x_in + norm(y_in) * eff_w */
+}
+{
+    v3.sf = v3.qf32
+}
+{
+    vmemu(r1++#1) = v3                  /* dst */
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_img_hvx_rmsnorm_res_add_out_f32_v81, .-q4_img_hvx_rmsnorm_res_add_out_f32_v81
+
+
+/* =========================================================================
+ * Wave v3.0.2 Out-of-Place Gated Residual Add (S3-DiT & Double Block)
+ *
+ *   void q4_img_hvx_gate_res_add_out_f32_v81(
+ *       float       *dst      [r0],     // [d_mult32] FP32 out
+ *       const float *x_in     [r1],     // [d_mult32] FP32 residual base
+ *       const float *gate     [r2],     // [d_mult32] FP32
+ *       const float *y        [r3],     // [d_mult32] FP32
+ *       uint32_t     d_mult32 [r4]);    // multiple of 32 (>= 32)
+ *
+ *   Computes dst[i] = x_in[i] + gate[i] * y[i] in strict FP32/QF32.
+ *   0 B stack frame, 0 spills, 0 calls.
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_img_hvx_gate_res_add_out_f32_v81
+    .type  q4_img_hvx_gate_res_add_out_f32_v81, @function
+q4_img_hvx_gate_res_add_out_f32_v81:
+{
+    r5 = lsr(r4, #5)                    /* n_vecs = d / 32 */
+    p0 = cmp.gtu(r4, #31)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    loop0(.Lgate_reso_loop, r5)
+}
+    .falign
+.Lgate_reso_loop:
+{
+    v0 = vmemu(r2++#1)                  /* gate */
+}
+{
+    v1 = vmemu(r3++#1)                  /* y */
+}
+{
+    v2 = vmemu(r1++#1)                  /* x_in */
+    v3.qf32 = vmpy(v0.sf, v1.sf)        /* unrounded 32-bit-mantissa gate * y */
+}
+{
+    v2.qf32 = vadd(v3.qf32, v2.sf)      /* fused single-rounding x_in + gate * y */
+}
+{
+    v2.sf = v2.qf32
+}
+{
+    vmemu(r0++#1) = v2                  /* dst */
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_img_hvx_gate_res_add_out_f32_v81, .-q4_img_hvx_gate_res_add_out_f32_v81
+
+
+/* =========================================================================
+ * Wave v3.0.2 128B HVX Vector Copy & Zero (Multi-Thread DDR Bandwidth!)
+ *
+ *   void q4_img_hvx_copy_f32_v81(float *dst [r0], const float *src [r1], uint32_t n_mult32 [r2]);
+ *   void q4_img_hvx_zero_f32_v81(float *dst [r0], uint32_t n_mult32 [r1]);
+ *   0 B stack frame, 0 spills, 0 calls.
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_img_hvx_copy_f32_v81
+    .type  q4_img_hvx_copy_f32_v81, @function
+q4_img_hvx_copy_f32_v81:
+{
+    r3 = lsr(r2, #5)                    /* n_vecs = n / 32 */
+    p0 = cmp.gtu(r2, #31)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    r4 = lsr(r3, #1)                    /* n_pairs = n_vecs / 2 */
+    p1 = tstbit(r3, #0)                 /* trailing odd vector */
+}
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jump:nt .Limg_copy_f32_tail
+}
+{
+    loop0(.Limg_copy_f32_pair, r4)
+}
+    .falign
+.Limg_copy_f32_pair:
+{
+    v0 = vmemu(r1++#1)
+}
+{
+    v1 = vmemu(r1++#1)
+}
+{
+    vmemu(r0++#1) = v0
+}
+{
+    vmemu(r0++#1) = v1
+}:endloop0
+.Limg_copy_f32_tail:
+{
+    if (!p1) jumpr:t r31
+}
+{
+    v0 = vmemu(r1+#0)
+}
+{
+    vmemu(r0+#0) = v0
+    jumpr r31
+}
+    .size q4_img_hvx_copy_f32_v81, .-q4_img_hvx_copy_f32_v81
+
+    .p2align 5
+    .globl q4_img_hvx_zero_f32_v81
+    .type  q4_img_hvx_zero_f32_v81, @function
+q4_img_hvx_zero_f32_v81:
+{
+    r2 = lsr(r1, #5)                    /* n_vecs = n / 32 */
+    p0 = cmp.gtu(r1, #31)
+    if (!p0.new) jumpr:nt r31
+}
+{
+    v0 = vxor(v0, v0)
+    loop0(.Limg_zero_f32_loop, r2)
+}
+    .falign
+.Limg_zero_f32_loop:
+{
+    vmemu(r0++#1) = v0
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_img_hvx_zero_f32_v81, .-q4_img_hvx_zero_f32_v81

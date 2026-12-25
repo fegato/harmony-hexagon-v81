@@ -10,6 +10,7 @@
 #include "q4_img_runtime.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -367,6 +368,123 @@ int q4_img_vae_decode_tiled(const float *latents_chw,
             out_rgb_f32[0u * out_sp + i] *= inv;
             out_rgb_f32[1u * out_sp + i] *= inv;
             out_rgb_f32[2u * out_sp + i] *= inv;
+        }
+    }
+
+    free(tile_in);
+    free(tile_out);
+    free(w_acc);
+    return rc;
+}
+
+int q4_img_vae_decode_tiled_rgba(const float *latents_chw,
+                                 uint32_t c,
+                                 uint32_t h_lat,
+                                 uint32_t w_lat,
+                                 const q4_img_vae_tile_params_t *tp,
+                                 q4_img_vae_tile_rgba_fn tile_fn,
+                                 void *user,
+                                 float *out_rgba_f32) {
+    if (!latents_chw || !tp || !tile_fn || !out_rgba_f32 ||
+        c == 0u || h_lat == 0u || w_lat == 0u || tp->scale_factor == 0u) {
+        return Q4_IMG_ERR_ARG;
+    }
+    const uint32_t sf     = tp->scale_factor;
+    const uint32_t out_h  = h_lat * sf;
+    const uint32_t out_w  = w_lat * sf;
+    uint32_t tile_lat     = (tp->tile_px >= sf) ? (tp->tile_px / sf) : h_lat;
+    uint32_t ov_lat       = tp->overlap_px / sf;
+    if (tile_lat == 0u) tile_lat = 1u;
+    if (ov_lat >= tile_lat) ov_lat = (tile_lat > 1u) ? (tile_lat / 2u) : 0u;
+    const uint32_t stride_lat = (tile_lat > ov_lat) ? (tile_lat - ov_lat) : 1u;
+
+    const size_t out_sp = (size_t)out_h * (size_t)out_w;
+    memset(out_rgba_f32, 0, 4u * out_sp * sizeof(float));
+    float *w_acc = (float *)calloc(out_sp, sizeof(float));
+    if (!w_acc) return Q4_IMG_ERR_OOM;
+
+    const size_t max_t_lat  = (size_t)c * tile_lat * tile_lat;
+    const size_t max_t_rgba = (size_t)4u * (tile_lat * sf) * (tile_lat * sf);
+    float *tile_in  = (float *)malloc(max_t_lat * sizeof(float));
+    float *tile_out = (float *)malloc(max_t_rgba * sizeof(float));
+    if (!tile_in || !tile_out) {
+        free(tile_in);
+        free(tile_out);
+        free(w_acc);
+        return Q4_IMG_ERR_OOM;
+    }
+
+    int rc = Q4_IMG_OK;
+    const size_t lat_sp = (size_t)h_lat * (size_t)w_lat;
+
+    for (uint32_t ly0 = 0u; ly0 < h_lat && rc == Q4_IMG_OK; ) {
+        uint32_t ly1 = ly0 + tile_lat;
+        if (ly1 > h_lat) {
+            ly1 = h_lat;
+            ly0 = (h_lat > tile_lat) ? (h_lat - tile_lat) : 0u;
+        }
+        const uint32_t lh = ly1 - ly0;
+        const bool y_first = (ly0 == 0u);
+        const bool y_last  = (ly1 == h_lat);
+
+        for (uint32_t lx0 = 0u; lx0 < w_lat && rc == Q4_IMG_OK; ) {
+            uint32_t lx1 = lx0 + tile_lat;
+            if (lx1 > w_lat) {
+                lx1 = w_lat;
+                lx0 = (w_lat > tile_lat) ? (w_lat - tile_lat) : 0u;
+            }
+            const uint32_t lw = lx1 - lx0;
+            const bool x_first = (lx0 == 0u);
+            const bool x_last  = (lx1 == w_lat);
+
+            for (uint32_t ch = 0u; ch < c; ch++) {
+                const float *src_ch = latents_chw + (size_t)ch * lat_sp;
+                float       *dst_ch = tile_in + (size_t)ch * lh * lw;
+                for (uint32_t r = 0u; r < lh; r++) {
+                    memcpy(dst_ch + (size_t)r * lw, src_ch + (size_t)(ly0 + r) * w_lat + lx0,
+                           (size_t)lw * sizeof(float));
+                }
+            }
+
+            const uint32_t th = lh * sf;
+            const uint32_t tw = lw * sf;
+            const uint32_t ov_px = ov_lat * sf;
+            rc = tile_fn(tile_in, c, lh, lw, tile_out, user);
+            if (rc != Q4_IMG_OK) break;
+
+            const uint32_t oy0 = ly0 * sf;
+            const uint32_t ox0 = lx0 * sf;
+            const size_t tsp   = (size_t)th * (size_t)tw;
+            for (uint32_t ty = 0u; ty < th; ty++) {
+                const float wy = feather_1d(ty, th, ov_px, y_first, y_last);
+                const size_t dst_row = (size_t)(oy0 + ty) * out_w + ox0;
+                const size_t src_row = (size_t)ty * tw;
+                for (uint32_t tx = 0u; tx < tw; tx++) {
+                    const float wt = wy * feather_1d(tx, tw, ov_px, x_first, x_last);
+                    const size_t di = dst_row + tx;
+                    const size_t si = src_row + tx;
+                    out_rgba_f32[0u * out_sp + di] += tile_out[0u * tsp + si] * wt;
+                    out_rgba_f32[1u * out_sp + di] += tile_out[1u * tsp + si] * wt;
+                    out_rgba_f32[2u * out_sp + di] += tile_out[2u * tsp + si] * wt;
+                    out_rgba_f32[3u * out_sp + di] += tile_out[3u * tsp + si] * wt;
+                    w_acc[di] += wt;
+                }
+            }
+
+            if (x_last) break;
+            lx0 += stride_lat;
+        }
+        if (y_last) break;
+        ly0 += stride_lat;
+    }
+
+    if (rc == Q4_IMG_OK) {
+        for (size_t i = 0u; i < out_sp; i++) {
+            float inv = (w_acc[i] > 1e-12f) ? (1.0f / w_acc[i]) : 1.0f;
+            out_rgba_f32[0u * out_sp + i] *= inv;
+            out_rgba_f32[1u * out_sp + i] *= inv;
+            out_rgba_f32[2u * out_sp + i] *= inv;
+            out_rgba_f32[3u * out_sp + i] *= inv;
         }
     }
 
@@ -897,12 +1015,11 @@ static int wan_resnet_run(q4_img_fastrpc_t *rpc, const wan_resnet_w_t *r,
     const uint32_t co = r->conv1.c_out;
     const size_t   sp = (size_t)H * (size_t)W;
 
+    /* Phased scratch allocation: peak is max(ci+co, 2*co) instead of ci+3*co (-33%..-50% RAM!). */
     float *tmp_in  = (float *)malloc((size_t)ci * sp * sizeof(float));
     float *tmp_mid = (float *)malloc((size_t)co * sp * sizeof(float));
-    float *tmp_n2  = (float *)malloc((size_t)co * sp * sizeof(float));
-    float *sc_buf  = r->has_shortcut ? (float *)malloc((size_t)co * sp * sizeof(float)) : NULL;
-    if (!tmp_in || !tmp_mid || !tmp_n2 || (r->has_shortcut && !sc_buf)) {
-        free(tmp_in); free(tmp_mid); free(tmp_n2); free(sc_buf);
+    if (!tmp_in || !tmp_mid) {
+        free(tmp_in); free(tmp_mid);
         return Q4_IMG_ERR_OOM;
     }
 
@@ -913,7 +1030,10 @@ static int wan_resnet_run(q4_img_fastrpc_t *rpc, const wan_resnet_w_t *r,
 
     int rc = wan_conv2d_run(rpc, &r->conv1, tmp_in, NULL, tmp_mid, H, W, tm);
     free(tmp_in);
-    if (rc != Q4_IMG_OK) { free(tmp_mid); free(tmp_n2); free(sc_buf); return rc; }
+    if (rc != Q4_IMG_OK) { free(tmp_mid); return rc; }
+
+    float *tmp_n2 = (float *)malloc((size_t)co * sp * sizeof(float));
+    if (!tmp_n2) { free(tmp_mid); return Q4_IMG_ERR_OOM; }
 
     t0 = tm ? q4_img_now_ns() : 0ULL;
     wan_rmsnorm_chw(tmp_mid, r->norm2_g, tmp_n2, co, H, W);
@@ -921,8 +1041,11 @@ static int wan_resnet_run(q4_img_fastrpc_t *rpc, const wan_resnet_w_t *r,
     q4_img_silu_inplace(tmp_n2, (size_t)co * sp);
     if (tm) tm->other_ms += (double)(q4_img_now_ns() - t0) * 1e-6;
 
+    float *sc_buf = NULL;
     const float *res_ptr = x_in;
     if (r->has_shortcut) {
+        sc_buf = (float *)malloc((size_t)co * sp * sizeof(float));
+        if (!sc_buf) { free(tmp_n2); return Q4_IMG_ERR_OOM; }
         rc = wan_conv2d_run(rpc, &r->shortcut, x_in, NULL, sc_buf, H, W, tm);
         if (rc != Q4_IMG_OK) { free(tmp_n2); free(sc_buf); return rc; }
         res_ptr = sc_buf;
@@ -1221,6 +1344,28 @@ static int wan_decoder_run_tile_rgba(const wan_decoder_t *d,
     return Q4_IMG_OK;
 }
 
+typedef struct wan_cpu_tile_ctx {
+    const wan_decoder_t *dec;
+    q4_img_fastrpc_t    *rpc;
+    bool                 divide_by_scaling_factor;
+    bool                 clamp_neg1_pos1;
+    q4_img_vae_timing_t *tm;
+} wan_cpu_tile_ctx_t;
+
+static int wan_cpu_tile_cb(const float *tile_lat,
+                           uint32_t c_ch,
+                           uint32_t th,
+                           uint32_t tw,
+                           float *tile_rgba_chw,
+                           void *user) {
+    (void)c_ch;
+    wan_cpu_tile_ctx_t *ctx = (wan_cpu_tile_ctx_t *)user;
+    return wan_decoder_run_tile_rgba(ctx->dec, ctx->rpc, tile_lat, th, tw,
+                                     ctx->divide_by_scaling_factor,
+                                     ctx->clamp_neg1_pos1,
+                                     tile_rgba_chw, ctx->tm);
+}
+
 int q4_img_wan_vae_decode_rgba_f32_ex(const q4_img_file_t *vae_file,
                                       q4_img_fastrpc_t *rpc,
                                       const float *latents_chw,
@@ -1237,9 +1382,28 @@ int q4_img_wan_vae_decode_rgba_f32_ex(const q4_img_file_t *vae_file,
     wan_decoder_t *dec = NULL;
     int rc = wan_decoder_load(vae_file, &dec);
     if (rc != Q4_IMG_OK) return rc;
-    rc = wan_decoder_run_tile_rgba(dec, rpc, latents_chw, h_lat, w_lat,
-                                   divide_by_scaling_factor, clamp_neg1_pos1,
-                                   out_rgba_f32, out_timing);
+
+    const size_t   sp0          = (size_t)h_lat * (size_t)w_lat;
+    const uint64_t est_peak_b   = 4ULL * 6144ULL * (uint64_t)sp0 * sizeof(float);
+    const uint64_t avail_b      = q4_img_mem_available_bytes();
+    const bool     prefer_tiled = ((h_lat > 64u || w_lat > 64u) &&
+                                   avail_b > 0ULL &&
+                                   avail_b < est_peak_b + (512ULL * 1024ULL * 1024ULL));
+    if (!prefer_tiled) {
+        rc = wan_decoder_run_tile_rgba(dec, rpc, latents_chw, h_lat, w_lat,
+                                       divide_by_scaling_factor, clamp_neg1_pos1,
+                                       out_rgba_f32, out_timing);
+    } else {
+        rc = Q4_IMG_ERR_OOM;
+    }
+    if ((prefer_tiled || rc == Q4_IMG_ERR_OOM) && (h_lat > 32u || w_lat > 32u)) {
+        const uint32_t tile_px = (h_lat > 64u || w_lat > 64u) ? 512u : 256u;
+        const uint32_t ov_px   = (tile_px >= 512u) ? 64u : 32u;
+        q4_img_vae_tile_params_t tp = { tile_px, ov_px, 8u };
+        wan_cpu_tile_ctx_t tctx = { dec, rpc, divide_by_scaling_factor, clamp_neg1_pos1, out_timing };
+        rc = q4_img_vae_decode_tiled_rgba(latents_chw, 16u, h_lat, w_lat, &tp,
+                                          wan_cpu_tile_cb, &tctx, out_rgba_f32);
+    }
     q4_img_fastrpc_release_scratch(rpc);
     wan_decoder_free(dec);
     return rc;
@@ -2211,12 +2375,11 @@ static int flux2_resnet_run(q4_img_fastrpc_t *rpc, const flux2_resnet_w_t *r,
     const uint32_t co = r->conv1.c_out;
     const size_t   sp = (size_t)H * (size_t)W;
 
+    /* Phased scratch allocation: peak is max(ci+co, 2*co) instead of ci+3*co (-33%..-50% RAM!). */
     float *tmp_in  = (float *)malloc((size_t)ci * sp * sizeof(float));
     float *tmp_mid = (float *)malloc((size_t)co * sp * sizeof(float));
-    float *tmp_n2  = (float *)malloc((size_t)co * sp * sizeof(float));
-    float *sc_buf  = r->has_shortcut ? (float *)malloc((size_t)co * sp * sizeof(float)) : NULL;
-    if (!tmp_in || !tmp_mid || !tmp_n2 || (r->has_shortcut && !sc_buf)) {
-        free(tmp_in); free(tmp_mid); free(tmp_n2); free(sc_buf);
+    if (!tmp_in || !tmp_mid) {
+        free(tmp_in); free(tmp_mid);
         return Q4_IMG_ERR_OOM;
     }
 
@@ -2226,15 +2389,21 @@ static int flux2_resnet_run(q4_img_fastrpc_t *rpc, const flux2_resnet_w_t *r,
 
     int rc = wan_conv2d_run(rpc, &r->conv1, tmp_in, NULL, tmp_mid, H, W, tm);
     free(tmp_in);
-    if (rc != Q4_IMG_OK) { free(tmp_mid); free(tmp_n2); free(sc_buf); return rc; }
+    if (rc != Q4_IMG_OK) { free(tmp_mid); return rc; }
+
+    float *tmp_n2 = (float *)malloc((size_t)co * sp * sizeof(float));
+    if (!tmp_n2) { free(tmp_mid); return Q4_IMG_ERR_OOM; }
 
     t0 = tm ? q4_img_now_ns() : 0ULL;
     flux2_groupnorm32_chw(tmp_mid, r->norm2_g, r->norm2_b, tmp_n2, co, H, W, true);
     free(tmp_mid);
     if (tm) tm->other_ms += (double)(q4_img_now_ns() - t0) * 1e-6;
 
+    float *sc_buf = NULL;
     const float *res_ptr = x_in;
     if (r->has_shortcut) {
+        sc_buf = (float *)malloc((size_t)co * sp * sizeof(float));
+        if (!sc_buf) { free(tmp_n2); return Q4_IMG_ERR_OOM; }
         rc = wan_conv2d_run(rpc, &r->shortcut, x_in, NULL, sc_buf, H, W, tm);
         if (rc != Q4_IMG_OK) { free(tmp_n2); free(sc_buf); return rc; }
         res_ptr = sc_buf;
@@ -2995,37 +3164,38 @@ static bool png_deflate_fixed_lz77(const uint8_t *src, size_t len,
     return true;
 }
 
-static int write_png_common(const char *path,
-                            const uint8_t *px_u8,
-                            uint32_t width,
-                            uint32_t height,
-                            uint32_t channels,
-                            const char *model_label_opt) {
-    if (!path || !path[0] || !px_u8 || width == 0u || height == 0u ||
-        width > 16384u || height > 16384u || (channels != 3u && channels != 4u)) {
-        return Q4_IMG_ERR_ARG;
-    }
+typedef struct png_filter_job {
+    const uint8_t *px_u8;
+    uint8_t       *raw;
+    uint32_t       height;
+    size_t         bpp;
+    size_t         stride;
+    size_t         row_bytes;
+    _Atomic int    err;
+} png_filter_job_t;
 
-    const size_t bpp       = (size_t)channels;
-    const size_t stride    = (size_t)width * bpp;
-    const size_t row_bytes = 1u + stride;
-    const size_t raw_bytes = row_bytes * (size_t)height;
-    uint8_t *raw  = (uint8_t *)malloc(raw_bytes);
-    uint8_t *cand = (uint8_t *)malloc(stride * 3u); /* Sub / Up / Paeth scratch */
-    if (!raw || !cand) {
-        free(raw);
-        free(cand);
-        return Q4_IMG_ERR_OOM;
+static void png_filter_worker(void *arg, uint32_t tid, uint32_t nt) {
+    png_filter_job_t *j = (png_filter_job_t *)arg;
+    if (!j || !j->px_u8 || !j->raw || j->stride == 0u) return;
+    const uint32_t y0 = (uint32_t)(((uint64_t)j->height * tid) / nt);
+    const uint32_t y1 = (uint32_t)(((uint64_t)j->height * (tid + 1u)) / nt);
+    if (y0 >= y1) return;
+    const size_t bpp       = j->bpp;
+    const size_t stride    = j->stride;
+    const size_t row_bytes = j->row_bytes;
+    uint8_t *cand = (uint8_t *)malloc(stride * 3u);
+    if (!cand) {
+        atomic_store_explicit(&j->err, Q4_IMG_ERR_OOM, memory_order_relaxed);
+        return;
     }
+    uint8_t *c_sub   = cand;
+    uint8_t *c_up    = cand + stride;
+    uint8_t *c_paeth = cand + 2u * stride;
 
-    /* Adaptive per-scanline PNG filtering (None / Sub / Up / Paeth, min signed-abs sum) */
-    for (uint32_t y = 0u; y < height; y++) {
-        const uint8_t *cur  = px_u8 + (size_t)y * stride;
-        const uint8_t *prev = (y > 0u) ? (px_u8 + (size_t)(y - 1u) * stride) : NULL;
-        uint8_t *dst        = raw + (size_t)y * row_bytes;
-        uint8_t *c_sub      = cand;
-        uint8_t *c_up       = cand + stride;
-        uint8_t *c_paeth    = cand + 2u * stride;
+    for (uint32_t y = y0; y < y1; y++) {
+        const uint8_t *cur  = j->px_u8 + (size_t)y * stride;
+        const uint8_t *prev = (y > 0u) ? (j->px_u8 + (size_t)(y - 1u) * stride) : NULL;
+        uint8_t *dst        = j->raw + (size_t)y * row_bytes;
 
         uint64_t score_none = 0ULL, score_sub = 0ULL, score_up = UINT64_MAX, score_paeth = 0ULL;
         for (size_t i = 0u; i < stride; i++) {
@@ -3067,6 +3237,37 @@ static int write_png_common(const char *path,
         memcpy(dst + 1u, best_src, stride);
     }
     free(cand);
+}
+
+static int write_png_common(const char *path,
+                            const uint8_t *px_u8,
+                            uint32_t width,
+                            uint32_t height,
+                            uint32_t channels,
+                            const char *model_label_opt) {
+    if (!path || !path[0] || !px_u8 || width == 0u || height == 0u ||
+        width > 16384u || height > 16384u || (channels != 3u && channels != 4u)) {
+        return Q4_IMG_ERR_ARG;
+    }
+
+    const size_t bpp       = (size_t)channels;
+    const size_t stride    = (size_t)width * bpp;
+    const size_t row_bytes = 1u + stride;
+    const size_t raw_bytes = row_bytes * (size_t)height;
+    uint8_t *raw = (uint8_t *)malloc(raw_bytes);
+    if (!raw) {
+        return Q4_IMG_ERR_OOM;
+    }
+
+    /* Row-parallel bit-exact adaptive PNG filtering (None / Sub / Up / Paeth) */
+    png_filter_job_t fjob = { px_u8, raw, height, bpp, stride, row_bytes, 0 };
+    atomic_init(&fjob.err, Q4_IMG_OK);
+    q4_img_parallel_run((height >= 64u) ? 8u : 1u, png_filter_worker, &fjob);
+    const int ferr = atomic_load_explicit(&fjob.err, memory_order_relaxed);
+    if (ferr != Q4_IMG_OK) {
+        free(raw);
+        return ferr;
+    }
 
     /* Pack RFC 1950 zlib stream with pure-C11 fixed-Huffman LZ77 DEFLATE
      * and automatic fallback to stored blocks if incompressible. */

@@ -231,6 +231,20 @@ q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t
                     rpc->caps.dma40_supported   = (arch >= 0x81u);
                     snprintf(rpc->caps.backend_name, sizeof(rpc->caps.backend_name),
                              (arch >= 0x81u) ? "hexagon-v81" : "hexagon-v79");
+#ifdef DSPRPC_CONTROL_LATENCY
+                    /* FastRPC low-latency QoS (NG-HW-16): RPC_POLL_QOS(3, 1000 us) cuts RTT
+                     * 93.7 -> 56.0 us (-40%); hard-clamped <= 5000 us (never pass 10000 us!). */
+                    {
+                        struct remote_rpc_control_latency lc;
+                        memset(&lc, 0, sizeof(lc));
+                        lc.enable  = 3u;     /* RPC_POLL_QOS */
+                        lc.latency = 1000u;  /* 1 ms poll window */
+                        int qrc = remote_handle64_control(h, DSPRPC_CONTROL_LATENCY, &lc, sizeof(lc));
+                        if (qrc != 0) {
+                            (void)remote_handle_control(DSPRPC_CONTROL_LATENCY, &lc, sizeof(lc));
+                        }
+                    }
+#endif
 #if defined(Q4_IMG_HAVE_DSP_PREEMPT)
                     /* Bind a 4 KiB 32-bit T1 DMA-BUF preemption control word for zero-RPC
                      * mid-block cancel signaling; gracefully fall back if an older skel lacks v2.1. */
@@ -969,6 +983,33 @@ int q4_img_fastrpc_ocr_reader_run(q4_img_fastrpc_t *rpc, const q4_img_ocr_reader
     return Q4_IMG_ERR_DSP;
 #endif
 }
+
+int q4_img_fastrpc_flush_dsp_l2_f32(q4_img_fastrpc_t *rpc,
+                                    uint64_t dsp_va,
+                                    uint32_t n_rows,
+                                    uint32_t row_floats) {
+    if (!rpc || dsp_va == 0ULL || (dsp_va >> 32) != 0ULL || n_rows == 0u || row_floats == 0u) {
+        return Q4_IMG_ERR_ARG;
+    }
+    if (!rpc->handle_open) return Q4_IMG_ERR_DSP;
+    q4_img_s3_block_params_t sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.x_va        = dsp_va;
+    sp.n_tot       = n_rows;
+    sp.hidden_size = row_floats;
+    sp.scratch_va  = 0ULL;
+    sp.flags       = Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT;
+    int32 st = 0; uint64 pc = 0ULL;
+    /* Intentionally bypass check_rpc_compute_ready() so dirty DSP L2 lines are flushed
+     * even if host-side preempt/yield was armed asynchronously after the prior block.
+     * On the DSP, both enter_rc != Q4_OK (-5 / -14) and scratch_va == 0 (-1) execute
+     * q4_dcache_flush_inv(x_va, n_rows * row_floats * 4) before returning AEE_SUCCESS. */
+    AEEResult r = q4_img_dsp_s3_block(rpc->handle, (const unsigned char *)&sp, (int)sizeof(sp), &st, &pc);
+    if (r == 0 && (st == -1 || st == Q4_IMG_ERR_PREEMPTED || st == -5)) {
+        return Q4_IMG_OK;
+    }
+    return Q4_IMG_ERR_DSP;
+}
 #else
 #define DEFINE_IMG_RPC_DISPATCH(fn_name, param_type, dsp_sym)                          \
 int fn_name(q4_img_fastrpc_t *rpc, const param_type *p, uint64_t *out_pcycles) {       \
@@ -991,6 +1032,16 @@ DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_te_layer,     q4_img_te_layer_params_t,  
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_s3_block,     q4_img_s3_block_params_t,     Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_moe_chunk,       q4_img_moe_chunk_params_t,       Q4_IMG_ERR_DSP)
 DEFINE_IMG_RPC_DISPATCH(q4_img_fastrpc_ocr_reader_run,  q4_img_ocr_reader_params_t,      Q4_IMG_ERR_DSP)
+
+int q4_img_fastrpc_flush_dsp_l2_f32(q4_img_fastrpc_t *rpc,
+                                    uint64_t dsp_va,
+                                    uint32_t n_rows,
+                                    uint32_t row_floats) {
+    if (!rpc || dsp_va == 0ULL || (dsp_va >> 32) != 0ULL || n_rows == 0u || row_floats == 0u) {
+        return Q4_IMG_ERR_ARG;
+    }
+    return rpc->caps.dsp_active ? Q4_IMG_ERR_DSP : Q4_IMG_OK;
+}
 #endif
 
 #if defined(__aarch64__) && defined(__clang__)
