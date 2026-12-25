@@ -12304,6 +12304,80 @@ done_col: ;
         fails += w2b_fail;
     }
 
+    /* ---- K5 (llama.cpp#34453 / #33166): Fused GDN Norm+SigMul 32-head A/B + Arch-Invariant exp_neg ---- */
+    {
+        int k5_fail = 0;
+        static float k5_o[32 * 128]   __attribute__((aligned(128)));
+        static float k5_z[32 * 128]   __attribute__((aligned(128)));
+        static float k5_nw[128]       __attribute__((aligned(128)));
+        static float k5_ref[32 * 128] __attribute__((aligned(128)));
+        static float k5_old[32 * 128] __attribute__((aligned(128)));
+        static float k5_new[32 * 128] __attribute__((aligned(128)));
+        const float eps = 1e-6f;
+        for (int i = 0; i < 128; i++) k5_nw[i] = 0.75f + 0.004f * (float)(i - 64);
+        for (int i = 0; i < 32 * 128; i++) {
+            k5_o[i] = ((float)(((i * 29 + 11) % 61) - 30)) * 0.125f;
+            k5_z[i] = ((float)(((i * 17 + 7)  % 53) - 26)) * 0.25f;
+        }
+        for (int h = 0; h < 32; h++) {
+            const float *oh = k5_o + h * 128, *zh = k5_z + h * 128;
+            float *rh = k5_ref + h * 128;
+            float ss = 0.0f;
+            for (int d = 0; d < 128; d++) ss += oh[d] * oh[d];
+            float inv = 1.0f / sqrtf(ss * (1.0f / 128.0f) + eps);
+            for (int d = 0; d < 128; d++) rh[d] = (oh[d] * inv * k5_nw[d]) * (1.0f / (1.0f + expf(-zh[d])));
+        }
+        unsigned long long t0 = hexagon_sim_read_pcycles();
+        for (int h = 0; h < 32; h++) {
+            const float *oh = k5_o + h * 128, *zh = k5_z + h * 128;
+            float *dh = k5_old + h * 128;
+            q4_hvx_rmsnorm_f32_v81(dh, oh, k5_nw, 128u, 1.0f / 128.0f, eps);
+            q4_hvx_sigmoid_mul_f32_v81(dh, dh, zh, 128u);
+        }
+        unsigned long long c_unfused = hexagon_sim_read_pcycles() - t0;
+
+        t0 = hexagon_sim_read_pcycles();
+        for (int h = 0; h < 32; h++) {
+            q4_hvx_gdn_norm_sigmul_f32_128_v81(k5_new + h * 128, k5_o + h * 128, k5_z + h * 128, k5_nw, eps);
+        }
+        unsigned long long c_fused = hexagon_sim_read_pcycles() - t0;
+
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        float max_e = 0.0f;
+        for (int i = 0; i < 32 * 128; i++) {
+            float e = fabsf(k5_new[i] - k5_ref[i]);
+            if (e > max_e) max_e = e;
+            dot += (double)k5_new[i] * (double)k5_ref[i];
+            na  += (double)k5_new[i] * (double)k5_new[i];
+            nb  += (double)k5_ref[i] * (double)k5_ref[i];
+        }
+        double cos_s = dot / (sqrt(na) * sqrt(nb));
+        if (!(cos_s >= 0.999999) || max_e > 1e-5f) k5_fail++;
+        printf("[%s] K5-GDN-GNORM32: cos=%.7f max_e=%.2e unfused=%llu fused=%llu speedup=%.2fx\n",
+               (cos_s >= 0.999999 && max_e <= 1e-5f) ? "PASS" : "FAIL",
+               cos_s, (double)max_e, c_unfused, c_fused,
+               (double)c_unfused / (double)(c_fused ? c_fused : 1ULL));
+
+        /* Arch-invariant Q6_Vw_equals_Vsf(z - 0.5f) rounding parity across exact multiples of 4 & [0..-126] */
+        static float r_in[128] __attribute__((aligned(128)));
+        static int32_t r_out[128] __attribute__((aligned(128)));
+        for (int i = 0; i < 128; i++) r_in[i] = -(float)i;
+        HVX_Vector vhalf = Q6_V_vsplat_R(0x3F000000);
+        int rnd_errs = 0;
+        for (int i = 0; i < 128; i += 32) {
+            HVX_Vector vz = *(const HVX_Vector *)(r_in + i);
+            HVX_Vector vs = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(vz, vhalf));
+            *(HVX_Vector *)(r_out + i) = Q6_Vw_equals_Vsf(vs);
+        }
+        for (int i = 0; i < 128; i++) {
+            if (r_out[i] != -i) rnd_errs++;
+        }
+        if (rnd_errs != 0) k5_fail++;
+        printf("[%s] K5-EXP-ROUND-NO4B4: errs=%d (exact 0..-127 incl. multiples of 4)\n",
+               rnd_errs == 0 ? "PASS" : "FAIL", rnd_errs);
+        fails += k5_fail;
+    }
+
     printf("SIM SUMMARY: fails=%d dot_i8=%ld dot_u8=%ld dot_f16=%.4f dot_bf16=%.4f dot_f32=%.4f w1=%ld ssq=%.4f stream_cs=0x%08lx\n",
            fails, (long)g_i8, (long)g_u8, got_f16, got_bf, g_f32, (long)g_w1, got_ssq, (unsigned long)cs);
     return fails ? 1 : 0;

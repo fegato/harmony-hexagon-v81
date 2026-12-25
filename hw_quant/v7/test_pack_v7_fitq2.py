@@ -1046,6 +1046,97 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             with self.assertRaises(f2r.Fitq2FormatError):
                 f2r.Fitq2CheckpointReader(d_multi_bad)
 
+    def test_10_fitq53_up_rot_out_and_eflags_guards(self) -> None:
+        """Morrowmake/fitq#53 regression: `.up` rot_out/out_signs + Q4_EFLAG_FWHT_SIGNS + fail-closed mismatch."""
+        rng = np.random.default_rng(2026053)
+        sp = f2r.FQ2_CODES["fq3"]
+
+        def _mk_packed(name: str, lid: int, n_r: int, k_c: int, r_in: int, r_out: int, sin_k: str | None):
+            st = rng.integers(0, 1 << 32, size=(k_c // 16, n_r // 16, sp.W), dtype=np.uint64).astype("<u4")
+            sr = np.linspace(0.02, 0.12, n_r, dtype="<f4")
+            pb = {
+                "streams": (f"{name}.streams", "U32", st.shape, st.tobytes()),
+                "s_row": (f"{name}.s_row", "F32", sr.shape, sr.tobytes()),
+            }
+            if r_out > 1:
+                osig = rng.integers(0, 1 << 32, size=(n_r // 32,), dtype=np.uint64).astype("<u4")
+                pb["out_signs"] = (f"{name}.out_signs", "U32", osig.shape, osig.tobytes())
+            return {
+                "name": name,
+                "record": {
+                    "kind": "packed", "layer": lid, "role": "experts", "shape": [n_r, k_c],
+                    "code": "fq3", "effort": "1x", "rot_in": r_in, "rot_out": r_out,
+                    "sign_in": sin_k, "tile_order": "input_major", "unit": sp.default_unit_f32,
+                },
+                "part_blobs": pb,
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+
+            # 1. Fused gate_up (I=64, 2*I=128) with rot_out=64 + out_signs AND down with NO signs:
+            #    verifies out_signs splits bit-exact across gate/up halves AND Q4_EFLAG_FWHT_SIGNS is set!
+            ckpt_fused = tdp / "ckpt_fused_ro64"
+            out_fused = tdp / "fused_ro64.q4rm"
+            recs_fused = [
+                _mk_packed("model.language_model.layers.0.mlp.experts.0.gate_up_proj.weight", 0, 128, 64, 1, 64, None),
+                _mk_packed("model.language_model.layers.0.mlp.experts.0.down_proj.weight", 0, 64, 64, 1, 1, None),
+            ]
+            f2r.write_fitq2_checkpoint(ckpt_fused, recs_fused, max_shard_bytes=0)
+            rep_f = p2q.pack_fitq2_to_q4rm(
+                ckpt_fused, out_fused, allow_experts_only=True, verify_bitexact=True
+            )
+            self.assertTrue(rep_f["passed"])
+            with out_fused.open("rb") as f:
+                hdr = f.read(p2q.Q4_HEADER_BYTES)
+                edir_off = struct.unpack_from("<16Q", hdr, 192)[2]
+                f.seek(edir_off)
+                et = struct.unpack_from(p2q._EDESC_FMT, f.read(128), 0)
+                eflags = et[31]
+                self.assertNotEqual(eflags & p2q.Q4_EFLAG_FWHT_SIGNS, 0)
+
+            # 2. Separate gate/up with rot_out=32 + out_signs and down without any signs:
+            #    previously dropped Q4_EFLAG_FWHT_SIGNS because mg['has_out_signs']/mu were unchecked!
+            ckpt_sep = tdp / "ckpt_sep_ro32"
+            out_sep = tdp / "sep_ro32.q4rm"
+            recs_sep = [
+                _mk_packed("model.language_model.layers.0.mlp.experts.0.gate_proj.weight", 0, 64, 64, 1, 32, None),
+                _mk_packed("model.language_model.layers.0.mlp.experts.0.up_proj.weight", 0, 64, 64, 1, 32, None),
+                _mk_packed("model.language_model.layers.0.mlp.experts.0.down_proj.weight", 0, 64, 64, 1, 1, None),
+            ]
+            f2r.write_fitq2_checkpoint(ckpt_sep, recs_sep, max_shard_bytes=0)
+            rep_s = p2q.pack_fitq2_to_q4rm(
+                ckpt_sep, out_sep, allow_experts_only=True, verify_bitexact=True
+            )
+            self.assertTrue(rep_s["passed"])
+            with out_sep.open("rb") as f:
+                hdr = f.read(p2q.Q4_HEADER_BYTES)
+                edir_off = struct.unpack_from("<16Q", hdr, 192)[2]
+                f.seek(edir_off)
+                et = struct.unpack_from(p2q._EDESC_FMT, f.read(128), 0)
+                self.assertNotEqual(et[31] & p2q.Q4_EFLAG_FWHT_SIGNS, 0)
+
+            # 3. Planted fitq#53 fault: separate gate (rot_out=32) vs up (rot_out=64) -> MUST fail closed!
+            ckpt_mism = tdp / "ckpt_fitq53_mismatch"
+            recs_mism = [
+                _mk_packed("model.language_model.layers.0.mlp.experts.0.gate_proj.weight", 0, 64, 64, 1, 32, None),
+                _mk_packed("model.language_model.layers.0.mlp.experts.0.up_proj.weight", 0, 64, 64, 1, 64, None),
+                _mk_packed("model.language_model.layers.0.mlp.experts.0.down_proj.weight", 0, 64, 64, 1, 1, None),
+            ]
+            f2r.write_fitq2_checkpoint(ckpt_mism, recs_mism, max_shard_bytes=0)
+            with self.assertRaisesRegex(f2r.Fitq2FormatError, "fitq#53"):
+                p2q.pack_fitq2_to_q4rm(ckpt_mism, tdp / "mism.q4rm", allow_experts_only=True)
+
+            # 4. Planted fitq#53 fault: fused gate_up (I=32, 2*I=64) with rot_out=64 -> half N/2=32 not divisible!
+            ckpt_badhalf = tdp / "ckpt_fitq53_badhalf"
+            recs_badhalf = [
+                _mk_packed("model.language_model.layers.0.mlp.experts.0.gate_up_proj.weight", 0, 64, 64, 1, 64, None),
+                _mk_packed("model.language_model.layers.0.mlp.experts.0.down_proj.weight", 0, 64, 32, 1, 1, None),
+            ]
+            f2r.write_fitq2_checkpoint(ckpt_badhalf, recs_badhalf, max_shard_bytes=0)
+            with self.assertRaisesRegex(f2r.Fitq2FormatError, "incompatible with rot_out=64"):
+                p2q.pack_fitq2_to_q4rm(ckpt_badhalf, tdp / "badhalf.q4rm", allow_experts_only=True)
+
 
 if __name__ == "__main__":
     unittest.main()

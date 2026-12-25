@@ -1645,6 +1645,7 @@ typedef struct {
     const float *z;
     uint32_t     z_stride;
     const float *ssm_nw;
+    const float *nw_eff;
     uint32_t     batch_k;
     float        eps;
     int          np1;
@@ -1664,16 +1665,24 @@ static void dn_gnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t h0  = wid * hpw;
     if (h0 >= 32u) return;
     const uint32_t h1  = (h0 + hpw < 32u) ? (h0 + hpw) : 32u;
+    const int can_fuse_ns = (!j->use_ref && j->nw_eff != NULL &&
+                             ((uintptr_t)j->nw_eff & 127u) == 0u) ? 1 : 0;
     for (uint32_t t = 0u; t < j->batch_k; t++) {
         for (uint32_t vh = h0; vh < h1; vh++) {
             const float *oh = j->o_buf + (size_t)t * 4096u + (size_t)vh * 128u;
             float       *od = j->o_dst + (size_t)t * 4096u + (size_t)vh * 128u;
             const float *zh = j->z     + (size_t)t * j->z_stride + (size_t)vh * 128u;
-            q4_rms_norm_f32(od, oh, j->ssm_nw, 128u, j->eps, j->np1, j->use_ref);
-            if (!j->use_ref && ((uintptr_t)od & 127u) == 0u && ((uintptr_t)zh & 127u) == 0u) {
-                q4_hvx_sigmoid_mul_f32_v81(od, od, zh, 128u);
+            if (can_fuse_ns && ((uintptr_t)oh & 127u) == 0u) {
+                /* K5 (llama.cpp#34453): single-pass register-resident RMSNorm + paired sigmoid(z)*o
+                 * eliminates 960 separate calls + 960 L1D roundtrips per decode token! */
+                q4_hvx_gdn_norm_sigmul_f32_128_v81(od, oh, zh, j->nw_eff, j->eps);
             } else {
-                for (uint32_t d = 0u; d < 128u; d++) od[d] *= dn_sigmoid(zh[d]);
+                q4_rms_norm_f32(od, oh, j->ssm_nw, 128u, j->eps, j->np1, j->use_ref);
+                if (!j->use_ref && ((uintptr_t)od & 127u) == 0u && ((uintptr_t)zh & 127u) == 0u) {
+                    q4_hvx_sigmoid_mul_f32_v81(od, od, zh, 128u);
+                } else {
+                    for (uint32_t d = 0u; d < 128u; d++) od[d] *= dn_sigmoid(zh[d]);
+                }
             }
             if (j->do_quant_wout) {
                 if (j->wout_fwht_blk == 64u) {
@@ -2303,21 +2312,22 @@ static inline HVX_Vector dn_vmul3_hf_wqf32_f32(HVX_Vector a_hf, HVX_Vector b_hf,
     return Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(od, ev));
 }
 
-/* Exact HVX FP32 exp(x) for x <= 0 (immune to G < -120, returns exact 0.0f for x <= -87.3f). */
+/* Exact HVX FP32 exp(x) for x <= 0 (immune to G < -120, returns exact 0.0f for x <= -87.3f).
+ * K5 (llama.cpp#33166): uses Q6_Vw_equals_Vsf(z - 0.5f) instead of +1.5*2^23 (0x4B400000)
+ * after Q6_Vsf_equals_Vqf32 so rounding is 100% arch-invariant across Hexagon v73..v85! */
 static inline HVX_Vector dn_exp_neg_f32(HVX_Vector x) {
     const HVX_Vector v_lo    = dn_vsplat_f32(-87.3f);
     const HVX_Vector v_zero  = Q6_V_vzero();
+    const HVX_Vector v_half  = dn_vsplat_f32(0.5f);
     const HVX_VectorPred qok = Q6_Q_vcmp_gt_VsfVsf(x, v_lo);
     const HVX_Vector xc      = dn_vclamp_f32(x, v_lo, v_zero);
     const HVX_Vector z       = dn_vmul_f32(xc, dn_vsplat_f32(1.4426950408889634f));
-    const HVX_Vector v_mag   = Q6_V_vsplat_R(0x4B400000); /* 12582912.0f */
-    const HVX_Vector r       = dn_vadd_f32(z, v_mag);
-    const HVX_Vector ki      = Q6_Vw_vsub_VwVw(r, v_mag);
-    const HVX_Vector kf      = dn_vsub_f32(r, v_mag);
+    const HVX_Vector ki      = Q6_Vw_equals_Vsf(dn_vsub_f32(z, v_half));
+    const HVX_Vector kf      = Q6_Vsf_equals_Vw(ki);
     const HVX_Vector f       = dn_vmul_f32(dn_vsub_f32(z, kf), dn_vsplat_f32(0.6931471805599453f));
     HVX_Vector p             = dn_vadd_f32(dn_vmul_f32(f, dn_vsplat_f32(0.0083333338f)), dn_vsplat_f32(0.041666668f));
     p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(0.16666667f));
-    p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(0.5f));
+    p                        = dn_vadd_f32(dn_vmul_f32(p, f), v_half);
     p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(1.0f));
     p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(1.0f));
     const HVX_Vector ki_c    = Q6_Vw_vmax_VwVw(ki, Q6_V_vsplat_R(-126));
@@ -2325,22 +2335,23 @@ static inline HVX_Vector dn_exp_neg_f32(HVX_Vector x) {
     return Q6_V_vmux_QVV(qok, dn_vmul_f32(p, ebits), v_zero);
 }
 
-/* Degree-6 HVX FP32 exp(x) for x <= 0 (max abs err < 3e-7 on [-87.3, 0], exact 0 for x <= -87.3f). */
+/* Degree-6 HVX FP32 exp(x) for x <= 0 (max abs err < 3e-7 on [-87.3, 0], exact 0 for x <= -87.3f).
+ * K5 (llama.cpp#33166): uses Q6_Vw_equals_Vsf(z - 0.5f) instead of +1.5*2^23 (0x4B400000)
+ * after Q6_Vsf_equals_Vqf32 so rounding is 100% arch-invariant across Hexagon v73..v85! */
 static inline HVX_Vector dn_exp_neg_f32_deg6(HVX_Vector x) {
     const HVX_Vector v_lo    = dn_vsplat_f32(-87.3f);
     const HVX_Vector v_zero  = Q6_V_vzero();
+    const HVX_Vector v_half  = dn_vsplat_f32(0.5f);
     const HVX_VectorPred qok = Q6_Q_vcmp_gt_VsfVsf(x, v_lo);
     const HVX_Vector xc      = dn_vclamp_f32(x, v_lo, v_zero);
     const HVX_Vector z       = dn_vmul_f32(xc, dn_vsplat_f32(1.4426950408889634f));
-    const HVX_Vector v_mag   = Q6_V_vsplat_R(0x4B400000); /* 12582912.0f */
-    const HVX_Vector r       = dn_vadd_f32(z, v_mag);
-    const HVX_Vector ki      = Q6_Vw_vsub_VwVw(r, v_mag);
-    const HVX_Vector kf      = dn_vsub_f32(r, v_mag);
+    const HVX_Vector ki      = Q6_Vw_equals_Vsf(dn_vsub_f32(z, v_half));
+    const HVX_Vector kf      = Q6_Vsf_equals_Vw(ki);
     const HVX_Vector f       = dn_vmul_f32(dn_vsub_f32(z, kf), dn_vsplat_f32(0.6931471805599453f));
     HVX_Vector p             = dn_vadd_f32(dn_vmul_f32(f, dn_vsplat_f32(0.0013888889f)), dn_vsplat_f32(0.0083333338f));
     p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(0.041666668f));
     p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(0.16666667f));
-    p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(0.5f));
+    p                        = dn_vadd_f32(dn_vmul_f32(p, f), v_half);
     p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(1.0f));
     p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(1.0f));
     const HVX_Vector ki_c    = Q6_Vw_vmax_VwVw(ki, Q6_V_vsplat_R(-126));
@@ -3329,7 +3340,9 @@ static void dn_pp_hvx_phase4_5(dn_pp_head_t *h, float *o_out,
             const uint16_t *oi = h->o_inter_tiles + (size_t)(r0 * 4u + c) * 1024u + ri * 32u;
             const uint16_t *oa = h->o_intra_tiles + (size_t)(r0 * 4u + c) * 1024u + ri * 32u;
             for (uint32_t j = 0u; j < 32u; j++) {
-                float s = q4_f16_to_f32_bits(q4_f32_to_f16_bits(q4_f16_to_f32_bits(oi[j]) + q4_f16_to_f32_bits(oa[j])));
+                /* K5 (llama.cpp#34902): widen o_inter + o_intra directly in FP32 before scaling
+                 * to match Hexagon Wqf32 dn_vadd_hf_wqf32_scale_sf (zero FP16 >65504 overflow!). */
+                float s = q4_f16_to_f32_bits(oi[j]) + q4_f16_to_f32_bits(oa[j]);
                 wr[c * 32u + j] = s * scale;
             }
         }
@@ -5592,6 +5605,12 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     q4_tensor_load_f32(w_norm, ssm_nw, 128u);
     int np1 = ((w_norm->flags & Q4_TFLAG_NORM_PLUS_ONE) ||
                (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_NORM_PLUS_ONE))) ? 1 : 0;
+#ifdef __hexagon__
+    float nw_eff[128] __attribute__((aligned(128)));
+    if (!use_ref) {
+        for (uint32_t d = 0u; d < 128u; d++) nw_eff[d] = np1 ? (1.0f + ssm_nw[d]) : ssm_nw[d];
+    }
+#endif
     const uintptr_t og_lo = (uintptr_t)o_gated_out;
     const uintptr_t og_hi = og_lo + (size_t)batch_k * 4096u * sizeof(float);
     const uintptr_t zr_lo = (uintptr_t)z_rd;
@@ -5613,6 +5632,7 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         gj.z              = z_rd;
         gj.z_stride       = z_str;
         gj.ssm_nw         = ssm_nw;
+        gj.nw_eff         = nw_eff;
         gj.batch_k        = batch_k;
         gj.eps            = eps;
         gj.np1            = np1;
@@ -5634,6 +5654,12 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 const float *oh = o_buf + (size_t)t * 4096u + (size_t)vh * 128u;
                 float       *od = o_dst + (size_t)t * 4096u + (size_t)vh * 128u;
                 const float *zh = z_rd  + (size_t)t * z_str + (size_t)vh * 128u;
+#ifdef __hexagon__
+                if (!use_ref && (((uintptr_t)oh | (uintptr_t)nw_eff) & 127u) == 0u) {
+                    q4_hvx_gdn_norm_sigmul_f32_128_v81(od, oh, zh, nw_eff, eps);
+                    continue;
+                }
+#endif
                 q4_rms_norm_f32(od, oh, ssm_nw, 128u, eps, np1, use_ref);
 #ifdef __hexagon__
                 if (!use_ref && ((uintptr_t)od & 127u) == 0u && ((uintptr_t)zh & 127u) == 0u) {

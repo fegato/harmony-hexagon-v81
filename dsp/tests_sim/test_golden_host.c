@@ -19,6 +19,7 @@
 #include "q4_fitq_v81.h"
 #include "q4_act_l1d.h"
 #include "q4_dma_pace.h"
+#include "q4_dcvs.h"
 #include "q4_smmu_quarantine.h"
 #include "q4_vtcm_layout.h"
 #include "../../hw_quant/v4/fitq_ref.h"
@@ -21834,6 +21835,291 @@ static int run_v7_dsp_multimodal_opt_unit(void) {
     return fails;
 }
 
+/* =========================================================================
+ * v3.0.2 Unit Suite: D1 CDSP Auto 2.0s Idle Deep-Sleep State Machine (q4_dcvs)
+ *                    & K5 GDN Wqf32 Host-Ref Precision Parity
+ * ========================================================================= */
+typedef struct {
+    int      fail_quiesce;
+    uint32_t log_n;
+    uint32_t log[64]; /* 1=DCVS_ON, 2=CENG_ON, 3=HVX_ON, 4=HMX_ON, 5=RESUME,
+                       * 11=QUIESCE, 12=HMX_OFF, 13=HVX_OFF, 14=CENG_OFF, 15=DCVS_OFF, 16=LAT_RST */
+    int      hvx_votes;
+    int      hmx_votes;
+    int      ceng_votes;
+    int      dcvs_votes;
+    int      lat_votes;
+    uint32_t last_lat_reset_us;
+} u_dcvs_mock_t;
+
+static void u_dcvs_rec(u_dcvs_mock_t *k, uint32_t ev) {
+    if (k->log_n < 64u) k->log[k->log_n++] = ev;
+}
+static int32_t u_dcvs_quiesce(void *ctx) {
+    u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
+    u_dcvs_rec(k, 11u);
+    return k->fail_quiesce ? -1 : 0;
+}
+static void u_dcvs_resume(void *ctx) {
+    u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
+    u_dcvs_rec(k, 5u);
+}
+static int32_t u_dcvs_act(void *ctx, uint32_t sf, int want_lat) {
+    u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
+    (void)sf;
+    u_dcvs_rec(k, 1u);
+    k->dcvs_votes = 1;
+    if (want_lat) k->lat_votes = 1;
+    return 0;
+}
+static int32_t u_dcvs_rel(void *ctx) {
+    u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
+    u_dcvs_rec(k, 15u);
+    k->dcvs_votes = 0;
+    return 0;
+}
+static int32_t u_dcvs_lat_rst(void *ctx, uint32_t lat_us) {
+    u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
+    u_dcvs_rec(k, 16u);
+    k->lat_votes = 0;
+    k->last_lat_reset_us = lat_us;
+    return 0;
+}
+static int32_t u_dcvs_ceng_on(void *ctx) {
+    u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
+    u_dcvs_rec(k, 2u);
+    k->ceng_votes++;
+    return 0;
+}
+static int32_t u_dcvs_ceng_off(void *ctx) {
+    u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
+    u_dcvs_rec(k, 14u);
+    k->ceng_votes--;
+    return 0;
+}
+static int32_t u_dcvs_hvx(void *ctx, int up) {
+    u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
+    u_dcvs_rec(k, up ? 3u : 13u);
+    k->hvx_votes += up ? 1 : -1;
+    return 0;
+}
+static int32_t u_dcvs_hmx(void *ctx, int up) {
+    u_dcvs_mock_t *k = (u_dcvs_mock_t *)ctx;
+    u_dcvs_rec(k, up ? 4u : 12u);
+    k->hmx_votes += up ? 1 : -1;
+    return 0;
+}
+
+static int run_v302_cdsp_sleep_gdn_unit(void) {
+    printf("\n=== [UNIT-V302] D1 CDSP Auto 2.0s Idle Deep-Sleep (q4_dcvs) + K5 GDN Precision ===\n");
+    int fails = 0;
+
+    /* 1. Exact acquire/release ordering, 2.0s auto-idle timer, idempotency, race & vote balance */
+    {
+        u_dcvs_mock_t mk;
+        memset(&mk, 0, sizeof(mk));
+        q4_dcvs_ops_t ops = {
+            .quiesce_workers     = u_dcvs_quiesce,
+            .resume_workers      = u_dcvs_resume,
+            .set_dcvs_active     = u_dcvs_act,
+            .set_dcvs_release    = u_dcvs_rel,
+            .reset_sleep_latency = u_dcvs_lat_rst,
+            .set_ceng_active     = u_dcvs_ceng_on,
+            .set_ceng_release    = u_dcvs_ceng_off,
+            .set_hvx_power       = u_dcvs_hvx,
+            .set_hmx_power       = u_dcvs_hmx,
+        };
+        q4_dcvs_mgr_t mgr;
+        int ok = 1;
+
+        /* Init at t=1000us with default 2000 ms timeout -> exact order [1,2,3,4,5], balance==5 */
+        if (q4_dcvs_init(&mgr, &ops, &mk, 0u, Q4_DCVS_DEFAULT_IDLE_TIMEOUT_MS, 1000ULL) != 0) ok = 0;
+        if (mgr.state != Q4_DCVS_STATE_ACTIVE || q4_dcvs_vote_balance(&mgr) != 5u ||
+            mgr.dcvs_corner != Q4_DCVS_CORNER_MAX || mk.log_n != 5u ||
+            mk.log[0] != 1u || mk.log[1] != 2u || mk.log[2] != 3u ||
+            mk.log[3] != 4u || mk.log[4] != 5u) ok = 0;
+
+        /* Poll before 2.0s elapsed -> SLEEP_US clamped <= 250ms; at >= 2.0s -> ENTER_SLEEP */
+        uint64_t slp = 0ULL;
+        if (q4_dcvs_poll_check(&mgr, 1001000ULL, &slp) != Q4_DCVS_POLL_SLEEP_US ||
+            slp != Q4_DCVS_WATCH_MAX_CHUNK_US) ok = 0;
+        if (q4_dcvs_poll_check(&mgr, 1951000ULL, &slp) != Q4_DCVS_POLL_SLEEP_US ||
+            slp != 50000ULL) ok = 0;
+        if (q4_dcvs_poll_check(&mgr, 2001000ULL, &slp) != Q4_DCVS_POLL_ENTER_SLEEP) ok = 0;
+
+        /* Active inference blocks sleep safely */
+        if (q4_dcvs_begin_active(&mgr, 2001000ULL) != 0 || mgr.active_cmds != 1u) ok = 0;
+        if (q4_dcvs_poll_check(&mgr, 5000000ULL, &slp) != Q4_DCVS_POLL_PARK) ok = 0;
+        if (q4_dcvs_enter_deep_sleep(&mgr, 5000000ULL, 0) != 1 ||
+            mgr.state != Q4_DCVS_STATE_ACTIVE || mgr.aborted_sleeps != 1u) ok = 0;
+        if (q4_dcvs_end_active(&mgr, 5000000ULL) != 1 || mgr.active_cmds != 0u) ok = 0;
+
+        /* Quiesce failure aborts sleep safely & resumes workers without releasing power */
+        mk.fail_quiesce = 1;
+        if (q4_dcvs_enter_deep_sleep(&mgr, 7000000ULL, 0) != 1 ||
+            mgr.state != Q4_DCVS_STATE_ACTIVE || q4_dcvs_vote_balance(&mgr) != 5u ||
+            mgr.aborted_sleeps != 2u) ok = 0;
+        mk.fail_quiesce = 0;
+
+        /* Full deep-sleep release: exact order [11(QUIESCE),12(HMX_OFF),13(HVX_OFF),14(CENG_OFF),15(DCVS_OFF),16(LAT_RST)] */
+        mk.log_n = 0u;
+        if (q4_dcvs_enter_deep_sleep(&mgr, 7000000ULL, 0) != 0 ||
+            mgr.state != Q4_DCVS_STATE_DEEP_SLEEP || q4_dcvs_vote_balance(&mgr) != 0u ||
+            mgr.dcvs_corner != Q4_DCVS_CORNER_DISABLE ||
+            mk.hvx_votes != 0 || mk.hmx_votes != 0 || mk.ceng_votes != 0 ||
+            mk.dcvs_votes != 0 || mk.lat_votes != 0 ||
+            mk.last_lat_reset_us != Q4_DCVS_SLEEP_LATENCY_DEFAULT_US ||
+            mk.log_n != 6u || mk.log[0] != 11u || mk.log[1] != 12u || mk.log[2] != 13u ||
+            mk.log[3] != 14u || mk.log[4] != 15u || mk.log[5] != 16u) ok = 0;
+
+        /* Watcher parks indefinitely while in DEEP_SLEEP (0 timer wakeups!) */
+        if (q4_dcvs_poll_check(&mgr, 99000000ULL, &slp) != Q4_DCVS_POLL_PARK) ok = 0;
+
+        /* Idempotent explicit release_idle while already asleep: 0 duplicate HAP calls */
+        mk.log_n = 0u;
+        if (q4_dcvs_enter_deep_sleep(&mgr, 99000000ULL, 1) != 0 || mk.log_n != 0u ||
+            mgr.explicit_releases != 1u || mgr.deep_sleep_entries != 1u) ok = 0;
+
+        /* Automatic lock-safe re-acquire on next inference command */
+        mk.log_n = 0u;
+        if (q4_dcvs_begin_active(&mgr, 100000000ULL) != 0 ||
+            mgr.state != Q4_DCVS_STATE_ACTIVE || q4_dcvs_vote_balance(&mgr) != 5u ||
+            mgr.deep_sleep_wakeups != 1u || mk.log_n != 5u ||
+            mk.log[0] != 1u || mk.log[1] != 2u || mk.log[2] != 3u ||
+            mk.log[3] != 4u || mk.log[4] != 5u) ok = 0;
+        (void)q4_dcvs_end_active(&mgr, 100001000ULL);
+
+        /* NO_DCVS_LATENCY flag opt-out releases sticky latency vote immediately */
+        if (q4_dcvs_set_session_flags(&mgr, Q4_DSP_SFLAG_NO_DCVS_LATENCY, 100002000ULL) != 0 ||
+            mgr.dcvs_latency_voted != 0u || mk.lat_votes != 0 ||
+            q4_dcvs_vote_balance(&mgr) != 4u) ok = 0;
+
+        /* 1,000 enter/wake stress cycles -> strictly 0 leaked votes */
+        for (uint32_t it = 0u; it < 1000u; it++) {
+            uint64_t ts = 200000000ULL + (uint64_t)it * 3000000ULL;
+            if (q4_dcvs_enter_deep_sleep(&mgr, ts, (it & 1u) ? 1 : 0) != 0) { ok = 0; break; }
+            if (q4_dcvs_vote_balance(&mgr) != 0u ||
+                mk.hvx_votes != 0 || mk.hmx_votes != 0 || mk.ceng_votes != 0 || mk.dcvs_votes != 0) {
+                ok = 0; break;
+            }
+            if (q4_dcvs_begin_active(&mgr, ts + 50000ULL) != 0) { ok = 0; break; }
+            if (q4_dcvs_vote_balance(&mgr) != 4u ||
+                mk.hvx_votes != 1 || mk.hmx_votes != 1 || mk.ceng_votes != 1 || mk.dcvs_votes != 1) {
+                ok = 0; break;
+            }
+            (void)q4_dcvs_end_active(&mgr, ts + 60000ULL);
+        }
+
+        /* Dynamic idle timeout = 0 disables auto watcher; >MAX clamps cleanly */
+        q4_dcvs_set_idle_timeout_ms(&mgr, 0u, 9000000000ULL);
+        if (q4_dcvs_poll_check(&mgr, 9999999999ULL, &slp) != Q4_DCVS_POLL_PARK) ok = 0;
+        q4_dcvs_set_idle_timeout_ms(&mgr, 99999999u, 9000000000ULL);
+        if (mgr.idle_timeout_ms != Q4_DCVS_MAX_IDLE_TIMEOUT_MS) ok = 0;
+
+        /* Shutdown while ACTIVE releases ALL votes cleanly (0 leaks) */
+        q4_dcvs_shutdown(&mgr);
+        if (mgr.state != Q4_DCVS_STATE_UNINIT || q4_dcvs_vote_balance(&mgr) != 0u ||
+            mk.hvx_votes != 0 || mk.hmx_votes != 0 || mk.ceng_votes != 0 ||
+            mk.dcvs_votes != 0 || mk.lat_votes != 0) ok = 0;
+
+        printf("  [%s] D1 q4_dcvs auto-2s idle deep-sleep + 1000x stress (entries=%u wakes=%u leaks=%u)\n",
+               ok ? "PASS" : "FAIL", mgr.deep_sleep_entries, mgr.deep_sleep_wakeups,
+               q4_dcvs_vote_balance(&mgr));
+        if (!ok) fails++;
+    }
+
+    /* 2. K5 host-ref GDN Wqf32 parity: |o_inter + o_intra| > 65504 stays finite via FP32 widening */
+    {
+        const uint32_t K = 64u;
+        q4_rm_header_t hdr; memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = Q4_MAGIC_RM; hdr.version = 1u; hdr.n_layers = 1u;
+        hdr.hidden_size = 2048u; hdr.rms_norm_eps = 1e-6f;
+        hdr.gdn_heads_k = 16u; hdr.gdn_heads_v = 32u; hdr.gdn_head_dim = 128u;
+        hdr.gdn_conv_kernel = 4u; hdr.qsa_layer_mask = 0ULL;
+        hdr.flags = Q4_MODEL_FLAG_GDN_PAIR_GROUPED | Q4_MODEL_FLAG_HAS_SPLIT_QKVZ;
+
+        float *gdn_s_r = (float *)calloc(32u * 128u * 128u, sizeof(float));
+        float *gdn_s_f = (float *)calloc(32u * 128u * 128u, sizeof(float));
+        float *gdn_c_r = (float *)calloc(3u * 8192u, sizeof(float));
+        float *gdn_c_f = (float *)calloc(3u * 8192u, sizeof(float));
+        float *w_qkv   = (float *)calloc(8192u * 2048u, sizeof(float));
+        float *w_gate  = (float *)calloc(4096u * 2048u, sizeof(float));
+        float *w_ba    = (float *)calloc(64u * 2048u, sizeof(float));
+        float *w_out   = (float *)calloc(2048u * 4096u, sizeof(float));
+        float *w_a     = (float *)calloc(32u, sizeof(float));
+        float *w_dt    = (float *)calloc(32u, sizeof(float));
+        float *w_conv  = (float *)calloc(4u * 8192u, sizeof(float));
+        float *w_norm  = (float *)calloc(128u, sizeof(float));
+        float *x_in    = (float *)calloc(K * 2048u, sizeof(float));
+        float *y_ref   = (float *)calloc(K * 2048u, sizeof(float));
+        float *y_pp    = (float *)calloc(K * 2048u, sizeof(float));
+        int ok = (gdn_s_r && gdn_s_f && gdn_c_r && gdn_c_f && w_qkv && w_gate && w_ba &&
+                  w_out && w_a && w_dt && w_conv && w_norm && x_in && y_ref && y_pp);
+        if (ok) {
+            uint32_t rng = 0x302C5100u;
+            for (uint32_t i = 0u; i < 8192u * 2048u; i++) { rng = rng * 1664525u + 1013904223u; w_qkv[i]  = ((float)(int16_t)(rng >> 16)) * (1.0f / 65536.0f); }
+            for (uint32_t i = 0u; i < 4096u * 2048u; i++) { rng = rng * 1664525u + 1013904223u; w_gate[i] = ((float)(int16_t)(rng >> 16)) * (1.0f / 65536.0f); }
+            for (uint32_t i = 0u; i < 64u * 2048u; i++)   { rng = rng * 1664525u + 1013904223u; w_ba[i]   = ((float)(int16_t)(rng >> 16)) * (1.0f / 65536.0f); }
+            for (uint32_t i = 0u; i < 2048u * 4096u; i++) { rng = rng * 1664525u + 1013904223u; w_out[i]  = ((float)(int16_t)(rng >> 16)) * (1.0f / 65536.0f); }
+            for (uint32_t i = 0u; i < 4u * 8192u; i++)    { rng = rng * 1664525u + 1013904223u; w_conv[i] = ((float)(int16_t)(rng >> 16)) * (1.0f / 32768.0f); }
+            for (uint32_t i = 0u; i < 128u; i++) w_norm[i] = 0.85f;
+            for (uint32_t i = 0u; i < 32u; i++) { w_a[i] = -0.25f; w_dt[i] = -1.0f; }
+            for (uint32_t i = 0u; i < K * 2048u; i++) { rng = rng * 1664525u + 1013904223u; x_in[i] = ((float)(int16_t)(rng >> 16)) * (1.0f / 32768.0f); }
+            /* Seed large initial state so o_inter is high-magnitude (exercises Wqf32 widening!) */
+            for (uint32_t i = 0u; i < 32u * 128u * 128u; i++) gdn_s_r[i] = gdn_s_f[i] = 2.0f;
+
+            q4_state_desc_t st_r, st_f; memset(&st_r, 0, sizeof(st_r)); memset(&st_f, 0, sizeof(st_f));
+            st_r.rm_header_vaddr = st_f.rm_header_vaddr = (uint64_t)(uintptr_t)&hdr;
+            st_r.gdn_s_vaddr = (uint64_t)(uintptr_t)gdn_s_r; st_r.gdn_conv_vaddr = (uint64_t)(uintptr_t)gdn_c_r;
+            st_f.gdn_s_vaddr = (uint64_t)(uintptr_t)gdn_s_f; st_f.gdn_conv_vaddr = (uint64_t)(uintptr_t)gdn_c_f;
+
+            q4_engine_ctx_t cr, cf; memset(&cr, 0, sizeof(cr)); memset(&cf, 0, sizeof(cf));
+            q4_engine_init(&cr, NULL, NULL, &st_r, NULL, K);
+            q4_engine_init(&cf, NULL, NULL, &st_f, NULL, K);
+            q4_tensor_desc_t gtd[8]; memset(gtd, 0, sizeof(gtd));
+            gtd[3].n_dims = 1u; gtd[3].dims[0] = 32u;
+            gtd[4].n_dims = 1u; gtd[4].dims[0] = 32u;
+            gtd[5].n_dims = 2u; gtd[5].dims[0] = 4u; gtd[5].dims[1] = 8192u;
+            gtd[6].n_dims = 1u; gtd[6].dims[0] = 128u;
+            q4_tensor_view_t tv_qkv  = { (const uint8_t *)w_qkv,  &gtd[0], {0}, 2048u, 8192u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_tensor_view_t tv_gate = { (const uint8_t *)w_gate, &gtd[1], {0}, 2048u, 4096u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_tensor_view_t tv_ba   = { (const uint8_t *)w_ba,   &gtd[2], {0}, 2048u, 64u,   0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_tensor_view_t tv_a    = { (const uint8_t *)w_a,    &gtd[3], {0}, 1u,    32u,   0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_tensor_view_t tv_dt   = { (const uint8_t *)w_dt,   &gtd[4], {0}, 1u,    32u,   0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_tensor_view_t tv_conv = { (const uint8_t *)w_conv, &gtd[5], {0}, 4u,    8192u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_tensor_view_t tv_norm = { (const uint8_t *)w_norm, &gtd[6], {0}, 1u,    128u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_tensor_view_t tv_out  = { (const uint8_t *)w_out,  &gtd[7], {0}, 4096u, 2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_engine_ctx_t *cs2[2] = { &cr, &cf };
+            for (int ci = 0; ci < 2; ci++) {
+                cs2[ci]->layer_t[0][Q4_TID_GDN_QKV]        = tv_qkv;
+                cs2[ci]->layer_t[0][Q4_TID_GDN_GATE]       = tv_gate;
+                cs2[ci]->layer_t[0][Q4_TID_SSM_BETA_ALPHA] = tv_ba;
+                cs2[ci]->layer_t[0][Q4_TID_SSM_A]          = tv_a;
+                cs2[ci]->layer_t[0][Q4_TID_SSM_DT_BIAS]    = tv_dt;
+                cs2[ci]->layer_t[0][Q4_TID_SSM_CONV1D]     = tv_conv;
+                cs2[ci]->layer_t[0][Q4_TID_SSM_NORM]       = tv_norm;
+                cs2[ci]->layer_t[0][Q4_TID_SSM_OUT]        = tv_out;
+            }
+            int rr = q4_deltanet_layer_forward(&cr, 0u, x_in, K, Q4_STEP_FLAG_REF_C_KERNELS, y_ref, NULL);
+            int rf = q4_deltanet_layer_forward(&cf, 0u, x_in, K, Q4_STEP_FLAG_USE_HMX | Q4_STEP_FLAG_GDN_HMX_PP, y_pp, NULL);
+            cmp_stat_t st_cmp = cmp_f32(y_pp, y_ref, K * 2048u);
+            int all_fin = 1;
+            for (uint32_t i = 0u; i < K * 2048u; i++) if (!isfinite(y_pp[i])) { all_fin = 0; break; }
+            if (rr != Q4_OK || rf != Q4_OK || !all_fin || !(st_cmp.cos_sim >= 0.999)) ok = 0;
+            printf("  [%s] K5 GDN HMX-PP Wqf32 host-ref parity (K=64, seeded S=2.0): cos=%.6f fin=%d\n",
+                   ok ? "PASS" : "FAIL", st_cmp.cos_sim, all_fin);
+            q4_engine_destroy(&cr); q4_engine_destroy(&cf);
+        }
+        if (!ok) fails++;
+        free(gdn_s_r); free(gdn_s_f); free(gdn_c_r); free(gdn_c_f);
+        free(w_qkv); free(w_gate); free(w_ba); free(w_out);
+        free(w_a); free(w_dt); free(w_conv); free(w_norm);
+        free(x_in); free(y_ref); free(y_pp);
+    }
+
+    return fails;
+}
+
 int main(int argc, char **argv) {
     const char *models_dir = "/work/models";
     int use_df_q4 = 0;
@@ -21874,7 +22160,8 @@ int main(int argc, char **argv) {
                     + run_wave_2a_unit()
                     + run_wave_2b_unit()
                     + run_eg_b5_dfly2_unit()
-                    + run_v7_dsp_multimodal_opt_unit();
+                    + run_v7_dsp_multimodal_opt_unit()
+                    + run_v302_cdsp_sleep_gdn_unit();
     if (unit_only) {
         printf("UNIT SUMMARY: total_fails=%d\n", total_fails);
         return (total_fails == 0) ? 0 : 1;

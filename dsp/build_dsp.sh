@@ -78,6 +78,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
     HOST_CC="${HOST_CC:-clang}"
     echo "[host-ref] Building portable C11 libq4_host_ref.so & test_golden_host (${HOST_CC})..."
     HOST_SRCS=(
+        "${SCRIPT_DIR}/q4_dcvs.c"
         "${SCRIPT_DIR}/q4_iq_tables.c"
         "${SCRIPT_DIR}/q4_dequant_ref.c"
         "${SCRIPT_DIR}/q4_fitq_ops.c"
@@ -173,6 +174,7 @@ C_SRCS=(
     "${SCRIPT_DIR}/q4_engine.c"
     "${SCRIPT_DIR}/vtcm_mgr.c"
     "${SCRIPT_DIR}/dma_engine.c"
+    "${SCRIPT_DIR}/q4_dcvs.c"
     "${SCRIPT_DIR}/q4_dsp_main.c"
     "${SCRIPT_DIR}/moe_fused.c"
     "${SCRIPT_DIR}/deltanet_hmx.c"
@@ -461,6 +463,7 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_decode_regression_s
     echo "[sim-reg] Building & running Hexagon ${SIM_MFLAG} engine decode+W2+DFlash2 regression suite..."
     REG_ELF="${BUILD_DIR}/test_decode_regression_sim_${HEXAGON_ARCH}.elf"
     REG_OBJS=(
+        "${OBJ_DIR}/q4_dcvs.o"
         "${OBJ_DIR}/q4_iq_tables.o"
         "${OBJ_DIR}/q4_dequant_ref.o"
         "${OBJ_DIR}/q4_fitq_ops.o"

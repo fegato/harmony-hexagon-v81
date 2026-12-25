@@ -21,6 +21,7 @@
 #include "q4_vtcm_layout.h"
 #include "q4_act_l1d.h"
 #include "q4_lmhead_w2.h"
+#include "q4_dcvs.h"
 
 extern void *memalign(size_t alignment, size_t size);
 
@@ -1385,6 +1386,119 @@ int main(void) {
         printf("  [%s] T7 Wave 1K/150 Phase 1 Integration (BUG-1 W4_G64 hc_up + BUG-2 Tree QSA Union-8 + D2b W2 Greedy): fails=%d\n",
                t7_fails == 0 ? "PASS" : "FAIL", t7_fails);
         fails += t7_fails;
+    }
+
+    /* =========================================================================
+     * Test 8: v3.0.2 K5 Fused GDN Decode Norm+SigMul (K=1/nw=1, K=4/nw=4, np1=0/1)
+     *         via q4_deltanet_layer_causal_batched_ex + D1 q4_dcvs on Hexagon
+     * ========================================================================= */
+    {
+        int t8_fails = 0;
+        const uint32_t K8 = 4u;
+        q4_rm_header_t ghdr; memset(&ghdr, 0, sizeof(ghdr));
+        ghdr.magic = Q4_MAGIC_RM; ghdr.version = 1u; ghdr.n_layers = 1u;
+        ghdr.hidden_size = 2048u; ghdr.rms_norm_eps = 1e-6f;
+        ghdr.gdn_heads_k = 16u; ghdr.gdn_heads_v = 32u; ghdr.gdn_head_dim = 128u;
+        ghdr.gdn_conv_kernel = 4u; ghdr.qsa_layer_mask = 0ULL;
+        ghdr.flags = Q4_MODEL_FLAG_GDN_PAIR_GROUPED | Q4_MODEL_FLAG_HAS_SPLIT_QKVZ;
+
+        float *w_a     = (float *)xmemalign(128u, 32u * sizeof(float));
+        float *w_dt    = (float *)xmemalign(128u, 32u * sizeof(float));
+        float *w_conv  = (float *)xmemalign(128u, 4u * 8192u * sizeof(float));
+        float *w_norm  = (float *)xmemalign(128u, 128u * sizeof(float));
+        float *gs_r    = (float *)xmemalign(128u, 32u * 128u * 128u * sizeof(float));
+        float *gs_f    = (float *)xmemalign(128u, 32u * 128u * 128u * sizeof(float));
+        float *gc_r    = (float *)xmemalign(128u, 3u * 8192u * sizeof(float));
+        float *gc_f    = (float *)xmemalign(128u, 3u * 8192u * sizeof(float));
+        float *pre_qkv = (float *)xmemalign(128u, K8 * 8192u * sizeof(float));
+        float *pre_aux = (float *)xmemalign(128u, K8 * 4160u * sizeof(float));
+        float *yr      = (float *)xmemalign(128u, K8 * 4096u * sizeof(float));
+        float *yf      = (float *)xmemalign(128u, K8 * 4096u * sizeof(float));
+
+        for (uint32_t i = 0u; i < 32u; ++i) { w_a[i] = -0.3f; w_dt[i] = -1.1f; }
+        for (uint32_t i = 0u; i < 4u * 8192u; ++i) w_conv[i] = rand_f(0.15f);
+        for (uint32_t i = 0u; i < 128u; ++i) w_norm[i] = 0.85f + 0.002f * (float)i;
+        for (uint32_t i = 0u; i < K8 * 8192u; ++i) pre_qkv[i] = rand_f(0.25f);
+        for (uint32_t i = 0u; i < K8 * 4160u; ++i) pre_aux[i] = rand_f(0.50f);
+
+        q4_state_desc_t sr, sf; memset(&sr, 0, sizeof(sr)); memset(&sf, 0, sizeof(sf));
+        sr.rm_header_vaddr = sf.rm_header_vaddr = (uint64_t)(uintptr_t)&ghdr;
+        sr.gdn_s_vaddr = (uint64_t)(uintptr_t)gs_r; sr.gdn_conv_vaddr = (uint64_t)(uintptr_t)gc_r;
+        sf.gdn_s_vaddr = (uint64_t)(uintptr_t)gs_f; sf.gdn_conv_vaddr = (uint64_t)(uintptr_t)gc_f;
+
+        q4_engine_ctx_t cr, cf; memset(&cr, 0, sizeof(cr)); memset(&cf, 0, sizeof(cf));
+        q4_tensor_desc_t gtd[4]; memset(gtd, 0, sizeof(gtd));
+        gtd[0].n_dims = 1u; gtd[0].dims[0] = 32u;
+        gtd[1].n_dims = 1u; gtd[1].dims[0] = 32u;
+        gtd[2].n_dims = 2u; gtd[2].dims[0] = 4u; gtd[2].dims[1] = 8192u;
+        gtd[3].n_dims = 1u; gtd[3].dims[0] = 128u;
+        q4_tensor_view_t tv_a    = { (const uint8_t *)w_a,    &gtd[0], {0}, 1u, 32u,   0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+        q4_tensor_view_t tv_dt   = { (const uint8_t *)w_dt,   &gtd[1], {0}, 1u, 32u,   0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+        q4_tensor_view_t tv_conv = { (const uint8_t *)w_conv, &gtd[2], {0}, 4u, 8192u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+        q4_tensor_view_t tv_norm = { (const uint8_t *)w_norm, &gtd[3], {0}, 1u, 128u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+
+        double worst_cos = 1.0;
+        int total_nan = 0;
+        const uint32_t ks[2]  = { 1u, 4u };
+        const uint32_t nws[2] = { 1u, 4u };
+        for (uint32_t ci = 0u; ci < 2u; ++ci) {
+            sess.n_workers = nws[ci];
+            /* Single-threaded sim q4_pool_dispatch executes workers sequentially, so
+             * dn_rec_wave_pipe_worker (inter-worker barrier) requires nw=1 when udma=1;
+             * ci=1 uses udma=0 to exercise multi-worker dn_gnorm_worker (nw=4, np1=1). */
+            sess.dma.udma_enabled = (ci == 0u) ? 1 : 0;
+            tv_norm.flags = (ci == 1u) ? Q4_TFLAG_NORM_PLUS_ONE : 0u;
+            if (q4_engine_init(&cr, &sess, NULL, &sr, NULL, K8) != Q4_OK ||
+                q4_engine_init(&cf, &sess, NULL, &sf, NULL, K8) != Q4_OK) {
+                t8_fails++;
+                break;
+            }
+            q4_engine_ctx_t *cs2[2] = { &cr, &cf };
+            for (int j = 0; j < 2; j++) {
+                cs2[j]->layer_t[0][Q4_TID_SSM_A]       = tv_a;
+                cs2[j]->layer_t[0][Q4_TID_SSM_DT_BIAS] = tv_dt;
+                cs2[j]->layer_t[0][Q4_TID_SSM_CONV1D]  = tv_conv;
+                cs2[j]->layer_t[0][Q4_TID_SSM_NORM]    = tv_norm;
+            }
+            memset(gs_r, 0, 32u * 128u * 128u * sizeof(float));
+            memset(gs_f, 0, 32u * 128u * 128u * sizeof(float));
+            memset(gc_r, 0, 3u * 8192u * sizeof(float));
+            memset(gc_f, 0, 3u * 8192u * sizeof(float));
+            int rr = q4_deltanet_layer_causal_batched_ex(&cr, 0u, pre_qkv, pre_aux, ks[ci], 0u, ks[ci],
+                                                         Q4_STEP_FLAG_REF_C_KERNELS, yr, NULL);
+            int rf = q4_deltanet_layer_causal_batched_ex(&cf, 0u, pre_qkv, pre_aux, ks[ci], 0u, ks[ci],
+                                                         0u, yf, NULL);
+            int nn = 0;
+            double c = vec_cosine(yf, yr, ks[ci] * 4096u, &nn);
+            if (c < worst_cos) worst_cos = c;
+            total_nan += nn;
+            if (rr != Q4_OK || rf != Q4_OK || nn != 0 || !(c >= 0.99999)) t8_fails++;
+            q4_engine_destroy(&cr);
+            q4_engine_destroy(&cf);
+        }
+        free(w_a); free(w_dt); free(w_conv); free(w_norm);
+        free(gs_r); free(gs_f); free(gc_r); free(gc_f);
+        free(pre_qkv); free(pre_aux); free(yr); free(yf);
+
+        /* Native Hexagon check of q4_dcvs state transitions & 0 leaked votes */
+        q4_dcvs_mgr_t dm;
+        uint64_t dslp = 0ULL;
+        int d_ok = (q4_dcvs_init(&dm, NULL, NULL, 0u, 2000u, 0ULL) == 0 &&
+                    q4_dcvs_vote_balance(&dm) == 5u &&
+                    q4_dcvs_poll_check(&dm, 1999999ULL, &dslp) == Q4_DCVS_POLL_SLEEP_US &&
+                    q4_dcvs_poll_check(&dm, 2000000ULL, &dslp) == Q4_DCVS_POLL_ENTER_SLEEP &&
+                    q4_dcvs_enter_deep_sleep(&dm, 2000000ULL, 0) == 0 &&
+                    q4_dcvs_vote_balance(&dm) == 0u &&
+                    q4_dcvs_poll_check(&dm, 9000000ULL, &dslp) == Q4_DCVS_POLL_PARK &&
+                    q4_dcvs_begin_active(&dm, 9000000ULL) == 0 &&
+                    q4_dcvs_vote_balance(&dm) == 5u &&
+                    q4_dcvs_end_active(&dm, 9005000ULL) == 1 &&
+                    dm.deep_sleep_entries == 1u && dm.deep_sleep_wakeups == 1u);
+        q4_dcvs_shutdown(&dm);
+        if (!d_ok || q4_dcvs_vote_balance(&dm) != 0u) t8_fails++;
+        printf("  [%s] T8 v3.0.2 K5 Fused GDN Decode (K=1/nw=1, K=4/nw=4/np1=1) cos=%.6f nan=%d + D1 q4_dcvs=%d\n",
+               t8_fails == 0 ? "PASS" : "FAIL", worst_cos, total_nan, d_ok);
+        fails += t8_fails;
     }
 
     if (g_udma_align_errs > 0u) {
