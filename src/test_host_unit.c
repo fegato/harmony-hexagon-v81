@@ -34792,6 +34792,381 @@ static void test_v7_yoroxi_mokv(void) {
     q4_mokv_router_destroy(rt);
 }
 
+/* ---- v3.0.2 Live SM8850 Silicon Fixes (PR #169 Multimodal Two-Pass & PR #154 8 GB Adaptive-K) ---- */
+typedef struct {
+    const q4_two_pass_arena_t *arena;
+    uint32_t prep_super_calls;
+    uint32_t prep_tok_offs[4];
+    uint32_t prep_s_toks[4];
+    uint32_t prep_sub_qsa_calls;
+    uint32_t qsa_full_cmds;
+    uint32_t qsa_sub_cmds;
+    uint32_t qsa_pos_starts[8];
+    uint32_t qsa_batch_ks[8];
+    uint32_t epilogue_logits_cmds;
+    uint32_t epilogue_greedy_cmds;
+    bool     args_ok;
+} v302_mm_tp_mock_t;
+
+static int v302_mm_tp_embed(void *vctx, uint32_t tok_off, uint32_t k_len, float *r_all_dst) {
+    (void)vctx; (void)tok_off;
+    memset(r_all_dst, 0, (size_t)k_len * 8192u * sizeof(float));
+    return 0;
+}
+
+static int v302_mm_tp_prep_pos3d(void *vctx, uint32_t tok_off, uint32_t s_tok,
+                                 int32_t *pos_3d_dst, bool *out_has_pos3d) {
+    v302_mm_tp_mock_t *m = (v302_mm_tp_mock_t *)vctx;
+    if (m->prep_super_calls < 4u) {
+        m->prep_tok_offs[m->prep_super_calls] = tok_off;
+        m->prep_s_toks[m->prep_super_calls]   = s_tok;
+    }
+    m->prep_super_calls++;
+    for (uint32_t i = 0u; i < s_tok; i++) {
+        uint32_t abs_p = tok_off + i;
+        pos_3d_dst[3u * i + 0u] = (int32_t)(abs_p / 8u);
+        pos_3d_dst[3u * i + 1u] = (int32_t)((abs_p / 2u) & 3u);
+        pos_3d_dst[3u * i + 2u] = (int32_t)(abs_p & 1u);
+    }
+    if (out_has_pos3d) *out_has_pos3d = true;
+    return 0;
+}
+
+static int v302_mm_tp_prep_sub(void *vctx, uint32_t layer_id, uint32_t tok_off,
+                               uint32_t sub_off, uint32_t sub_k,
+                               uint64_t *out_tokens_va, uint64_t *out_ple_va,
+                               uint64_t *out_pos3d_va, uint64_t *out_taps_va,
+                               uint32_t *io_flags) {
+    v302_mm_tp_mock_t *m = (v302_mm_tp_mock_t *)vctx;
+    (void)tok_off; (void)sub_off; (void)sub_k;
+    (void)out_tokens_va; (void)out_ple_va; (void)out_taps_va; (void)io_flags;
+    if (q4_layer_is_qsa(Q4_QSA_LAYER_MASK_DEF, layer_id)) {
+        m->prep_sub_qsa_calls++;
+        *out_pos3d_va = m->arena->dsp_vaddr + (uint64_t)m->arena->layout.pos_3d_off;
+    }
+    return 0;
+}
+
+static int v302_mm_tp_submit(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    v302_mm_tp_mock_t *m = (v302_mm_tp_mock_t *)vctx;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->status = Q4_OK;
+    if (cmd->opcode == Q4_OP_TWO_PASS_PASS_A && (cmd->flags & Q4_STEP_FLAG_DENSE_BATCHED)) {
+        if (q4_layer_is_qsa(Q4_QSA_LAYER_MASK_DEF, cmd->layer_id)) {
+            const uint32_t s_tot = (uint32_t)(cmd->arg[6] >> 32);
+            const uint32_t s_off = (uint32_t)(cmd->arg[6] & 0xFFFFFFFFULL);
+            const uint64_t pbase = m->arena->dsp_vaddr + (uint64_t)m->arena->layout.pos_3d_off;
+            if (cmd->mrope_mode != 1u || (cmd->flags & Q4_STEP_FLAG_MROPE_3D) == 0u ||
+                cmd->pos_3d_vaddr != pbase) {
+                m->args_ok = false;
+            }
+            if (cmd->batch_k == s_tot && s_off == 0u) {
+                if (m->qsa_full_cmds < 8u) {
+                    m->qsa_pos_starts[m->qsa_full_cmds] = cmd->pos_start;
+                    m->qsa_batch_ks[m->qsa_full_cmds]   = cmd->batch_k;
+                }
+                m->qsa_full_cmds++;
+            } else {
+                m->qsa_sub_cmds++;
+            }
+        }
+    } else if (cmd->opcode == Q4_OP_TWO_PASS_EPILOGUE &&
+               (cmd->flags & Q4_STEP_FLAG_COMPUTE_LOGITS) != 0u) {
+        if ((cmd->flags & Q4_STEP_FLAG_GREEDY_ARGMAX) != 0u) {
+            m->epilogue_greedy_cmds++;
+            out_cpl->flags          = Q4_CPL_FLAG_GREEDY_INLINE;
+            out_cpl->n_out          = 1u;
+            out_cpl->greedy_toks[0] = 42u;
+        } else {
+            m->epilogue_logits_cmds++;
+        }
+    }
+    return Q4_OK;
+}
+
+static void test_v302_silicon_multimodal_twopass_and_adaptive_k(void) {
+    printf("[test] v3.0.2 Live SM8850 Fixes (PR #169 Multimodal Two-Pass & PR #154 8GB Adaptive-K Code Hold)\n");
+
+    /* ---- 1A. E2E q4_generate() routes multimodal prompts through TWO_PASS with exact parity ---- */
+    {
+        char pdir[160];
+        snprintf(pdir, sizeof(pdir), "/tmp/q4_v302_mm_tp_pc_%d", (int)getpid());
+
+        q4_engine_config_t ec_tp, ec_ck;
+        q4_engine_config_default(&ec_tp);
+        ec_tp.cpu_ref_mode     = true;
+        ec_tp.prefill_mode     = Q4_PREFILL_TWO_PASS;
+        ec_tp.k_super          = Q4_TWO_PASS_KSUPER_512;
+        ec_tp.prefix_cache_dir = pdir;
+        q4_engine_config_default(&ec_ck);
+        ec_ck.cpu_ref_mode = true;
+        ec_ck.prefill_mode = Q4_PREFILL_CHUNKED;
+
+        q4_engine_t *eng_tp = q4_engine_open(&ec_tp);
+        q4_engine_t *eng_ck = q4_engine_open(&ec_ck);
+        CHECK(eng_tp != NULL && eng_ck != NULL && q4_engine_supports_two_pass(eng_tp),
+              "v302-mm-tp: opened TWO_PASS (k_super=512) & CHUNKED CPU-ref engines");
+        if (eng_tp && eng_ck) {
+            /* Single-super multimodal prompt (n_prompt = 64, 4x4 image -> 16 pads), greedy & sampled */
+            const uint32_t np1 = 64u;
+            int32_t p1[64];
+            for (uint32_t i = 0u; i < np1; i++) p1[i] = 100 + (int32_t)i;
+            p1[4] = Q4_VIS_TOK_VISION_START;
+            for (uint32_t i = 0u; i < 16u; i++) p1[5u + i] = Q4_VIS_TOK_IMAGE_PAD;
+            p1[21] = Q4_VIS_TOK_VISION_END;
+            float *vemb1 = (float *)calloc(16u * Q4_HIDDEN_SIZE, sizeof(float));
+            CHECK(vemb1 != NULL, "v302-mm-tp: alloc single-super vision embeddings");
+            if (vemb1) {
+                for (size_t i = 0u; i < 16u * Q4_HIDDEN_SIZE; i++) vemb1[i] = 0.05f * (float)((i % 17u) + 1u);
+                q4_vis_span_t sp1;
+                memset(&sp1, 0, sizeof(sp1));
+                sp1.emb = vemb1; sp1.grid_t = 1u; sp1.grid_y = 4u; sp1.grid_x = 4u;
+
+                q4_gen_params_t gp;
+                q4_gen_params_default(&gp);
+                gp.spec_mode          = Q4_SPEC_OFF;
+                gp.think_effort       = Q4_THINK_OFF;
+                gp.max_tokens         = 8;
+                gp.ignore_eos         = true;
+                gp.sample.temperature = 0.0f;
+                gp.sample.top_k       = 1;
+                gp.vis_spans          = &sp1;
+                gp.n_vis_spans        = 1u;
+
+                int32_t out_tp[8] = {0}, out_ck[8] = {0};
+                uint32_t n_tp = 0u, n_ck = 0u;
+                q4_turn_timings_t tm_tp, tm_ck;
+                q4_finish_reason_t fr_tp = q4_generate(eng_tp, p1, np1, &gp, NULL, NULL, out_tp, &n_tp, &tm_tp);
+                q4_finish_reason_t fr_ck = q4_generate(eng_ck, p1, np1, &gp, NULL, NULL, out_ck, &n_ck, &tm_ck);
+                q4_two_pass_stats_t tps1;
+                q4_engine_get_two_pass_stats(eng_tp, &tps1);
+                q4_prefix_cache_stats_t pcs_vis;
+                q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng_tp), &pcs_vis);
+                CHECK(fr_tp != Q4_FINISH_ERROR && fr_ck != Q4_FINISH_ERROR &&
+                      n_tp == 8u && n_ck == 8u && memcmp(out_tp, out_ck, sizeof(out_tp)) == 0 &&
+                      tm_tp.two_pass_super_chunks == 1ULL && tps1.two_pass_tokens == (uint64_t)np1 &&
+                      pcs_vis.saves == 0ULL && pcs_vis.lookups == 0ULL &&
+                      q4_engine_vision_mrope_delta(eng_tp) == 0,
+                      "v302-mm-tp: greedy multimodal prompt routes via TWO_PASS (1 super, exact parity, prefix_cache bypassed)");
+
+                /* Non-greedy logits handoff path (q4_engine_prefill_two_pass_ex) */
+                gp.sample.temperature = 0.7f;
+                gp.sample.top_k       = 40;
+                gp.sample.seed        = 1234567ULL;
+                n_tp = 0u; n_ck = 0u;
+                memset(out_tp, 0, sizeof(out_tp));
+                memset(out_ck, 0, sizeof(out_ck));
+                fr_tp = q4_generate(eng_tp, p1, np1, &gp, NULL, NULL, out_tp, &n_tp, &tm_tp);
+                fr_ck = q4_generate(eng_ck, p1, np1, &gp, NULL, NULL, out_ck, &n_ck, &tm_ck);
+                q4_engine_get_two_pass_stats(eng_tp, &tps1);
+                CHECK(fr_tp != Q4_FINISH_ERROR && fr_ck != Q4_FINISH_ERROR &&
+                      n_tp == 8u && n_ck == 8u && memcmp(out_tp, out_ck, sizeof(out_tp)) == 0 &&
+                      tm_tp.two_pass_super_chunks == 1ULL && tps1.two_pass_tokens == (uint64_t)np1,
+                      "v302-mm-tp: sampled (T>0) multimodal prompt routes via TWO_PASS with exact logits handoff");
+                free(vemb1);
+            }
+
+            /* Multi-super multimodal prompt (n_prompt = 600 > k_super = 512) with dual image+video queues */
+            const uint32_t np2 = 600u;
+            int32_t *p2 = (int32_t *)malloc((size_t)np2 * sizeof(int32_t));
+            float *v_img = (float *)calloc(4u * Q4_HIDDEN_SIZE, sizeof(float));
+            float *v_vid = (float *)calloc(4u * Q4_HIDDEN_SIZE, sizeof(float));
+            if (p2 && v_img && v_vid) {
+                for (uint32_t i = 0u; i < np2; i++) p2[i] = 200 + (int32_t)(i % 97u);
+                p2[2] = Q4_VIS_TOK_VISION_START;
+                for (uint32_t i = 0u; i < 4u; i++) p2[3u + i] = Q4_VIS_TOK_IMAGE_PAD;
+                p2[7] = Q4_VIS_TOK_VISION_END;
+                p2[520] = Q4_VIS_TOK_VISION_START;
+                for (uint32_t i = 0u; i < 4u; i++) p2[521u + i] = Q4_VIS_TOK_VIDEO_PAD;
+                p2[525] = Q4_VIS_TOK_VISION_END;
+
+                q4_vis_span_t img_q[1], vid_q[1];
+                memset(img_q, 0, sizeof(img_q));
+                memset(vid_q, 0, sizeof(vid_q));
+                img_q[0].emb = v_img; img_q[0].grid_t = 1u; img_q[0].grid_y = 2u; img_q[0].grid_x = 2u;
+                vid_q[0].emb = v_vid; vid_q[0].grid_t = 1u; vid_q[0].grid_y = 2u; vid_q[0].grid_x = 2u;
+
+                q4_gen_params_t gp2;
+                q4_gen_params_default(&gp2);
+                gp2.spec_mode          = Q4_SPEC_OFF;
+                gp2.think_effort       = Q4_THINK_OFF;
+                gp2.max_tokens         = 6;
+                gp2.ignore_eos         = true;
+                gp2.sample.temperature = 0.0f;
+                gp2.sample.top_k       = 1;
+                gp2.vis_image_spans    = img_q; gp2.n_vis_image_spans = 1u;
+                gp2.vis_video_spans    = vid_q; gp2.n_vis_video_spans = 1u;
+
+                int32_t out_tp2[6] = {0}, out_ck2[6] = {0};
+                uint32_t n_tp2 = 0u, n_ck2 = 0u;
+                q4_turn_timings_t tm_tp2, tm_ck2;
+                q4_finish_reason_t fr_tp2 = q4_generate(eng_tp, p2, np2, &gp2, NULL, NULL, out_tp2, &n_tp2, &tm_tp2);
+                q4_finish_reason_t fr_ck2 = q4_generate(eng_ck, p2, np2, &gp2, NULL, NULL, out_ck2, &n_ck2, &tm_ck2);
+                q4_two_pass_stats_t tps2;
+                q4_engine_get_two_pass_stats(eng_tp, &tps2);
+                CHECK(fr_tp2 != Q4_FINISH_ERROR && fr_ck2 != Q4_FINISH_ERROR &&
+                      n_tp2 == 6u && n_ck2 == 6u && memcmp(out_tp2, out_ck2, sizeof(out_tp2)) == 0 &&
+                      tm_tp2.two_pass_super_chunks == 2ULL && tps2.two_pass_tokens == (uint64_t)np2,
+                      "v302-mm-tp: multi-super (600 > k_super=512) dual image+video prompt routes via 2 TWO_PASS supers w/ exact parity");
+            }
+            free(p2);
+            free(v_img);
+            free(v_vid);
+            q4_engine_close(eng_tp);
+            q4_engine_close(eng_ck);
+        }
+    }
+
+    /* ---- 1B. Multi-super + >2051 sparse QSA pos_3d advance & missing-arena fail-closed transport ---- */
+    {
+        q4_two_pass_arena_t a512;
+        CHECK(q4_two_pass_arena_init_host(&a512, Q4_TWO_PASS_KSUPER_512, Q4_TOP_K_EXPERTS) == 0,
+              "v302-mm-tp: init 512-tok two_pass arena for multi-super pos_3d transport test");
+        if (a512.base_ptr) {
+            /* Multi-super: 640 tok = 512 + 128 -> pos_3d prepared twice with advancing tok_off & pos_start */
+            v302_mm_tp_mock_t mc;
+            memset(&mc, 0, sizeof(mc));
+            mc.arena   = &a512;
+            mc.args_ok = true;
+            q4_two_pass_dsp_transport_t tr;
+            memset(&tr, 0, sizeof(tr));
+            int32_t greedy_tok = -1;
+            bool    used_inline = false;
+            tr.ctx                       = &mc;
+            tr.embed_init                = v302_mm_tp_embed;
+            tr.prepare_super_pos3d       = v302_mm_tp_prep_pos3d;
+            tr.prepare_pass_a_sub        = v302_mm_tp_prep_sub;
+            tr.submit_cmd                = v302_mm_tp_submit;
+            tr.use_dense_batched         = true;
+            tr.use_gdn_full_stok         = true;
+            tr.use_qsa_full_stok         = true;
+            tr.use_qsa_full_stok_mrope3d = true;
+            tr.disable_l39_skip          = true;
+            tr.vocab_size                = 1024u;
+            tr.out_greedy_tok            = &greedy_tok;
+            tr.out_used_greedy_inline    = &used_inline;
+            q4_two_pass_stats_t st;
+            memset(&st, 0, sizeof(st));
+            bool fb = false;
+            int rc = q4_two_pass_execute_via_cmds(&a512, &tr, 640u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.prep_super_calls == 2u &&
+                  mc.prep_tok_offs[0] == 0u && mc.prep_s_toks[0] == 512u &&
+                  mc.prep_tok_offs[1] == 512u && mc.prep_s_toks[1] == 128u &&
+                  mc.qsa_full_cmds == 2u && mc.qsa_sub_cmds == 0u &&
+                  mc.qsa_pos_starts[0] == 0u && mc.qsa_batch_ks[0] == 512u &&
+                  mc.qsa_pos_starts[1] == 512u && mc.qsa_batch_ks[1] == 128u &&
+                  mc.epilogue_greedy_cmds == 1u && greedy_tok == 42 && used_inline &&
+                  st.two_pass_super_chunks == 2ULL && st.two_pass_qsa_full_stok_cmds == 2ULL,
+                  "v302-mm-tp: multi-super 640 tok advances pos_3d tok_off (0->512), pos_start & greedy epilogue cleanly");
+
+            /* Cross sparse-QSA boundary (>2051): start_pos=1900, total_tok=300 -> pos_start=1900..2200 */
+            memset(&mc, 0, sizeof(mc));
+            mc.arena   = &a512;
+            mc.args_ok = true;
+            tr.start_pos = 1900u;
+            tr.out_greedy_tok = NULL;
+            tr.out_used_greedy_inline = NULL;
+            tr.logits_out_va = a512.dsp_vaddr;
+            float dummy_logits[4] = {0};
+            memset(&st, 0, sizeof(st));
+            rc = q4_two_pass_execute_via_cmds(&a512, &tr, 300u, 4u, 128u, dummy_logits, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.qsa_full_cmds == 1u && mc.qsa_pos_starts[0] == 1900u &&
+                  mc.qsa_batch_ks[0] == 300u && mc.epilogue_logits_cmds == 1u,
+                  "v302-mm-tp: >2051 sparse-QSA boundary multimodal full-s_tok dispatches MROPE_3D & logits cleanly");
+
+            /* Fail-closed guard: prepare_super_pos3d set but arena->pos_3d == NULL MUST drop to 4x128 sub-chunks */
+            q4_two_pass_arena_t a_nopos = a512;
+            a_nopos.pos_3d = NULL;
+            memset(&mc, 0, sizeof(mc));
+            mc.arena   = &a512;
+            mc.args_ok = true;
+            tr.start_pos = 0u;
+            memset(&st, 0, sizeof(st));
+            rc = q4_two_pass_execute_via_cmds(&a_nopos, &tr, 512u, 4u, 128u, NULL, &st, &fb);
+            CHECK(rc == 0 && !fb && mc.args_ok &&
+                  mc.prep_super_calls == 0u && mc.qsa_full_cmds == 0u &&
+                  mc.qsa_sub_cmds == 4u && mc.prep_sub_qsa_calls == 4u &&
+                  st.two_pass_qsa_full_stok_cmds == 0ULL,
+                  "v302-mm-tp: missing arena->pos_3d fails closed to 4x128 sub-chunk MROPE_3D (never silent 1D RoPE)");
+
+            q4_two_pass_arena_free_host(&a512);
+        }
+    }
+
+    /* ---- 2. PR #154 8 GB Adaptive-K: Hold K=4 on High-AL Code, Keep Low-AL Arabic Step-Down ---- */
+    {
+        q4_8gb_adapt_k_cfg_t cfg2800;
+        q4_8gb_adapt_k_cfg_default(&cfg2800);
+        cfg2800.ram_budget_mb    = 2800u;
+        cfg2800.mem_total_mb     = 7600.0;
+        cfg2800.has_expert_spill = true;
+        cfg2800.hyst_streak      = 2u;
+        cfg2800.reprobe_period   = 16u;
+
+        /* 2A: High-AL Python Code (p_hat ~ 0.88, AL ~ 3.37, 91% UFS miss -> cache_hit = 9.0%) MUST hold K=4! */
+        q4_8gb_adapt_k_t c_code;
+        q4_8gb_adapt_k_init(&c_code, &cfg2800);
+        /* Deterministic 88% accept stream at K=4 (dn=3) with realistic occasional 1-accept / 2-accept dips */
+        const uint32_t code_acc[16] = { 3u, 3u, 2u, 3u, 1u, 2u, 3u, 3u, 3u, 2u, 3u, 3u, 1u, 3u, 3u, 3u };
+        bool code_held_k4 = true;
+        for (int i = 0; i < 32; i++) {
+            uint32_t k = q4_8gb_adapt_k_observe_step(&c_code, 3u, code_acc[i & 15], 9.0);
+            if (k < 4u) code_held_k4 = false;
+        }
+        CHECK(code_held_k4 && q4_8gb_adapt_k_choose_k(&c_code) >= 4u &&
+              q4_8gb_adapt_k_cap_draft_n(&c_code, 9.0, 3u) == 3u,
+              "v302-adapt-k: high-AL Python Code (p_hat=0.88) under 91% UFS miss holds K>=4 (never drops to K=2)");
+
+        /* 2B: Even with worst-case temp_corr=0.0 (amp(4, 2.85, 0.0)=1.28 > 1.15), AL >= 2.80 holds K=4! */
+        q4_8gb_adapt_k_cfg_t cfg_tc0 = cfg2800;
+        cfg_tc0.temp_corr = 0.0;
+        q4_8gb_adapt_k_t c_tc0;
+        q4_8gb_adapt_k_init(&c_tc0, &cfg_tc0);
+        uint32_t k_tc0 = 8u;
+        for (int i = 0; i < 12; i++) {
+            k_tc0 = q4_8gb_adapt_k_observe_al(&c_tc0, 2.90, 9.0);
+        }
+        CHECK(k_tc0 == 4u && c_tc0.last_ufs_amp_ratio > Q4_8GB_UFS_AMP_CLIFF_RATIO &&
+              q4_8gb_adapt_k_cap_draft_n(&c_tc0, 9.0, 3u) == 3u,
+              "v302-adapt-k: AL=2.90 >= 2.80 holds K=4 under 91% UFS miss even when amp > 1.15");
+
+        /* 2C: Cold-start dip to K=2 followed by p_hat=0.88 Code recovers cleanly K=2 -> K=4 without K=1 lockout */
+        q4_8gb_adapt_k_t c_rec;
+        q4_8gb_adapt_k_init(&c_rec, &cfg2800);
+        for (int i = 0; i < 4; i++) (void)q4_8gb_adapt_k_observe_step(&c_rec, 3u, 0u, 9.0);
+        const uint32_t k_after_cold = q4_8gb_adapt_k_choose_k(&c_rec);
+        bool hit_k1_during_rec = false;
+        uint32_t k_rec = k_after_cold;
+        for (int i = 0; i < 8; i++) {
+            uint32_t dn = (k_rec > 1u) ? (k_rec - 1u) : 1u;
+            if (dn > 3u) dn = 3u;
+            k_rec = q4_8gb_adapt_k_observe_step(&c_rec, dn, dn, 9.0);
+            if (k_rec == 1u) hit_k1_during_rec = true;
+        }
+        CHECK(k_after_cold == 2u && !hit_k1_during_rec && k_rec >= 4u,
+              "v302-adapt-k: high-AL Code recovers K=2 -> K>=4 cleanly under 91% UFS miss without K=1 lockout");
+
+        /* 2D: Low-AL Arabic Prose (2800 MiB 30.3% hit & 3200 MiB 39.8% hit, AL=1.45..2.23) MUST still step down! */
+        q4_8gb_adapt_k_t c_ar_step, c_ar_al;
+        q4_8gb_adapt_k_init(&c_ar_step, &cfg2800);
+        q4_8gb_adapt_k_init(&c_ar_al, &cfg2800);
+        const uint32_t ar_acc[8] = { 0u, 1u, 0u, 0u, 1u, 0u, 1u, 0u }; /* p ~ 0.31, AL ~ 1.45 */
+        uint32_t k_ar_step = 8u;
+        for (int i = 0; i < 16; i++) {
+            uint32_t dn = (k_ar_step > 1u) ? (k_ar_step - 1u) : 1u;
+            if (dn > 3u) dn = 3u;
+            uint32_t acc = (ar_acc[i & 7] <= dn) ? ar_acc[i & 7] : dn;
+            k_ar_step = q4_8gb_adapt_k_observe_step(&c_ar_step, dn, acc, 30.3);
+        }
+        uint32_t k_ar_mid = 8u;
+        for (int i = 0; i < 12; i++) k_ar_mid = q4_8gb_adapt_k_observe_al(&c_ar_al, 2.23, 39.8);
+        CHECK(k_ar_step == 1u && k_ar_mid == 2u,
+              "v302-adapt-k: low-AL Arabic Prose still steps down cleanly (AL=1.45->K=1, AL=2.23->K=2; preserves +53% win)");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -34895,6 +35270,7 @@ int main(void) {
     test_v7_8gb_cold_miss_ace_skip();
     test_v7_allotrope_mixed_kv();
     test_v7_stridekv_qsa_paging();
+    test_v302_silicon_multimodal_twopass_and_adaptive_k();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

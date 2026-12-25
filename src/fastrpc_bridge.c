@@ -5407,7 +5407,7 @@ static int tp_exec_pass_a_slice(q4_two_pass_arena_t *arena,
                                 uint32_t h_off, uint32_t h_tok, uint32_t sub_cap,
                                 bool super_use_dense, bool *io_dense_unsupported,
                                 uint64_t super_df_va, uint32_t df2_local_flag,
-                                uint64_t super_pos3d_va,
+                                uint64_t super_pos3d_va, bool super_pos3d_missing,
                                 bool layer_gpu_pb, q4_two_pass_stats_t *io_stats,
                                 bool *out_ran_dense, bool *out_bad_opcode) {
     if (out_ran_dense) *out_ran_dense = false;
@@ -5443,7 +5443,8 @@ static int tp_exec_pass_a_slice(q4_two_pass_arena_t *arena,
             if (tr->out_dense_pre_cmds) (*tr->out_dense_pre_cmds)++;
             const bool want_mr_qsa = is_qsa_l &&
                                      (((tr->base_flags & Q4_STEP_FLAG_MROPE_3D) != 0u) ||
-                                      (super_pos3d_va != 0ULL));
+                                      (super_pos3d_va != 0ULL) ||
+                                      super_pos3d_missing);
             const bool use_full_half = is_qsa_l
                 ? (tr->use_qsa_full_stok &&
                    (!want_mr_qsa || (tr->use_qsa_full_stok_mrope3d && super_pos3d_va != 0ULL)))
@@ -5658,16 +5659,21 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
             break;
         }
         bool super_has_pos3d = false;
+        bool super_pos3d_missing = false;
         uint64_t super_pos3d_va = 0ULL;
-        if (tr->prepare_super_pos3d && arena->pos_3d && arena->dsp_vaddr != 0ULL &&
-            arena->layout.pos_3d_bytes >= (size_t)s_tok * 3u * sizeof(int32_t)) {
-            if (tr->prepare_super_pos3d(tr->ctx, tok_off, s_tok, arena->pos_3d,
-                                        &super_has_pos3d) != 0) {
-                rc = -1;
-                break;
-            }
-            if (super_has_pos3d) {
-                super_pos3d_va = arena->dsp_vaddr + (uint64_t)arena->layout.pos_3d_off;
+        if (tr->prepare_super_pos3d) {
+            if (arena->pos_3d && arena->dsp_vaddr != 0ULL &&
+                arena->layout.pos_3d_bytes >= (size_t)s_tok * 3u * sizeof(int32_t)) {
+                if (tr->prepare_super_pos3d(tr->ctx, tok_off, s_tok, arena->pos_3d,
+                                            &super_has_pos3d) != 0) {
+                    rc = -1;
+                    break;
+                }
+                if (super_has_pos3d) {
+                    super_pos3d_va = arena->dsp_vaddr + (uint64_t)arena->layout.pos_3d_off;
+                }
+            } else {
+                super_pos3d_missing = true;
             }
         }
         if (tr->sync_arena) {
@@ -5740,7 +5746,8 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                     rc = tp_exec_pass_a_slice(arena, tr, tok_off, l, is_qsa_l,
                                               st_plan.stripe_off[0], st_plan.stripe_len[0],
                                               sub_cap, super_use_dense, &dense_unsupported,
-                                              super_df_va, df2_local_flag, super_pos3d_va,
+                                              super_df_va, df2_local_flag,
+                                              super_pos3d_va, super_pos3d_missing,
                                               layer_gpu_pb, io_stats,
                                               &any_dense_st, &bad_opcode_two_pass);
                     if (rc != 0) break;
@@ -5874,7 +5881,7 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                                                         st_plan.stripe_len[si + 1u],
                                                         sub_cap, super_use_dense,
                                                         &dense_unsupported, super_df_va, df2_local_flag,
-                                                        super_pos3d_va,
+                                                        super_pos3d_va, super_pos3d_missing,
                                                         layer_gpu_pb, io_stats, &nxt_dense,
                                                         &bad_opcode_two_pass);
                         if (nxt_dense) any_dense_st = true;
@@ -5910,7 +5917,7 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                                                             st_plan.stripe_len[0],
                                                             sub_cap, super_use_dense,
                                                             &dense_unsupported, super_df_va, df2_local_flag,
-                                                            super_pos3d_va,
+                                                            super_pos3d_va, super_pos3d_missing,
                                                             true, io_stats, &st_s0_ran_dense,
                                                             &bad_opcode_two_pass);
                             if (need_ts) {
@@ -6042,7 +6049,8 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                 if (!pp_h0_prefetched) {
                     rc = tp_exec_pass_a_slice(arena, tr, tok_off, l, is_qsa_l,
                                               0u, pp_h0, sub_cap, super_use_dense, &dense_unsupported,
-                                              super_df_va, df2_local_flag, super_pos3d_va,
+                                              super_df_va, df2_local_flag,
+                                              super_pos3d_va, super_pos3d_missing,
                                               layer_gpu_pb, io_stats,
                                               &h0_dense, &bad_opcode_two_pass);
                     if (rc != 0) break;
@@ -6154,7 +6162,7 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                     int parc = tp_exec_pass_a_slice(arena, tr, tok_off, l, is_qsa_l,
                                                     pp_h0, pp_h1, sub_cap, super_use_dense,
                                                     &dense_unsupported, super_df_va, df2_local_flag,
-                                                    super_pos3d_va,
+                                                    super_pos3d_va, super_pos3d_missing,
                                                     layer_gpu_pb, io_stats, &h1_dense, &bad_opcode_two_pass);
                     if (need_t0) {
                         const uint64_t t_ov1 = q4_now_ns();
@@ -6327,7 +6335,7 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                         int parc = tp_exec_pass_a_slice(arena, tr, tok_off, nl, next_qsa,
                                                         0u, pp_h0, sub_cap, super_use_dense,
                                                         &dense_unsupported, super_df_va, df2_local_flag,
-                                                        super_pos3d_va,
+                                                        super_pos3d_va, super_pos3d_missing,
                                                         true, io_stats, &pp_h0_ran_dense,
                                                         &bad_opcode_two_pass);
                         if (need_t1) {
@@ -6467,7 +6475,8 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
                     /* Phase A2: Causal sequence mixer (G2/Q1 + V7 Wave-13C full-s_tok incl. 3D M-RoPE) */
                     const bool want_mr_qsa = is_qsa_l &&
                                              (((tr->base_flags & Q4_STEP_FLAG_MROPE_3D) != 0u) ||
-                                              (super_pos3d_va != 0ULL));
+                                              (super_pos3d_va != 0ULL) ||
+                                              super_pos3d_missing);
                     const bool use_full_layer = is_qsa_l
                         ? (tr->use_qsa_full_stok &&
                            (!want_mr_qsa || (tr->use_qsa_full_stok_mrope3d && super_pos3d_va != 0ULL)))

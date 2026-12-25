@@ -64,6 +64,8 @@ struct q4_tokenizer;
 #define Q4_8GB_AL_UP_K1_TO_K2            2.35   /* Step up   K=1 -> K=2 at/above this EMA AL */
 
 #define Q4_8GB_UFS_AMP_CLIFF_RATIO       1.15   /* UFS I/O amp > 1.15x K=1 forces step-down */
+#define Q4_8GB_K4_HOLD_P_HAT_MIN         0.70   /* Hold K=4 under UFS miss when p_hat >= 0.70 (high-AL Code) */
+#define Q4_8GB_K4_HOLD_AL_MIN            2.80   /* Hold K=4 under UFS miss when EMA AL >= 2.80 */
 #define Q4_8GB_ADAPT_EMA_ALPHA           0.35
 #define Q4_8GB_ADAPT_HYST_STREAK         2u     /* Consecutive steps required before rung change */
 #define Q4_8GB_ADAPT_REPROBE_PERIOD     16u     /* K=1 AR steps between gentle K=2 re-probes */

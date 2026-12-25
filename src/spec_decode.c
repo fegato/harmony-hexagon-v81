@@ -2970,6 +2970,17 @@ static void spec_sync_df2_grammar_mask(q4_engine_t *eng,
     }
 }
 
+static uint32_t spec_adapt_8gb_eff_dn(bool used_tree_verify,
+                                      const q4_spec_tree_t *tree,
+                                      uint32_t actual_dn) {
+    if (!used_tree_verify || !tree || tree->k_nodes <= 1u) return actual_dn;
+    uint32_t max_d = 0u;
+    for (uint32_t ti = 1u; ti < tree->k_nodes && ti < Q4_TREE_MAX_NODES; ti++) {
+        if ((uint32_t)tree->depth[ti] > max_d) max_d = (uint32_t)tree->depth[ti];
+    }
+    return (max_d > 0u && max_d < actual_dn) ? max_d : actual_dn;
+}
+
 q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                const int32_t *prompt_ids,
                                uint32_t n_prompt,
@@ -3380,9 +3391,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     {
         bool lm_df  = need_df2_prefill;
         bool lm_mtp = need_mtp_prefill;
-        /* v2.0 BS-S1: Unblock Wave-13C Two-Pass (212-500 tok/s!) WITH prefix_cache enabled
-         * by segmenting cleanly across pc_anchors[] & saving each anchor on completion! */
-        if (!has_visual_prompt && n_prompt > pos && q4_engine_supports_two_pass(eng)) {
+        /* v2.0 BS-S1 + V7 Wave-13C: Unblock Two-Pass (212-500 tok/s!) for BOTH text (with
+         * prefix_cache anchor segmentation) AND multimodal vision+text prompts (pc == NULL,
+         * pos == 0, q4_engine_set_vision_ctx() already set; full-s_tok 3D M-RoPE QSA on
+         * Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D skels with automatic <=128-tok sub-chunk
+         * fallback on legacy skels!). */
+        if (n_prompt > pos && q4_engine_supports_two_pass(eng)) {
             while (pos < n_prompt) {
                 const uint32_t seg_end = (pc && pc_next_a < pc_n_anchors) ? pc_anchors[pc_next_a] : n_prompt;
                 const uint32_t seg_len = (seg_end > pos) ? (seg_end - pos) : 0u;
@@ -5166,7 +5180,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                 q4_8gb_adapt_k_t tmp_adapt_8gb = adapt_8gb;
                                 if (!used_ngram && !used_tier0 &&
                                     (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
-                                    (void)q4_8gb_adapt_k_observe_step(&tmp_adapt_8gb, actual_dn, accepted, adapt_8gb_hit_pct);
+                                    const uint32_t adapt_dn = spec_adapt_8gb_eff_dn(
+                                        used_tree_verify, &step_tree, actual_dn);
+                                    (void)q4_8gb_adapt_k_observe_step(&tmp_adapt_8gb, adapt_dn, accepted, adapt_8gb_hit_pct);
                                 }
                                 nd = q4_8gb_adapt_k_cap_draft_n(&tmp_adapt_8gb, next_adapt_hit_pct, nd);
                             }
@@ -5327,7 +5343,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 }
                 if (adapt_8gb.ufs_spill_active &&
                     (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
-                    (void)q4_8gb_adapt_k_observe_step(&adapt_8gb, actual_dn, accepted, adapt_8gb_hit_pct);
+                    const uint32_t adapt_dn = spec_adapt_8gb_eff_dn(
+                        used_tree_verify, &step_tree, actual_dn);
+                    (void)q4_8gb_adapt_k_observe_step(&adapt_8gb, adapt_dn, accepted, adapt_8gb_hit_pct);
                 }
                 if (gp.spec_mode == Q4_SPEC_AUTO) {
                     q4_spec_cost_record(&scost, cur_mode, step_draft_ms, step_ver_ms, actual_dn, accepted);

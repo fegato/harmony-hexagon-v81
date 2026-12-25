@@ -142,10 +142,16 @@ static void adapt_k_update_miss(q4_8gb_adapt_k_t *c, double cache_hit_pct) {
     }
 }
 
-static void adapt_k_eval_transitions(q4_8gb_adapt_k_t *c, double eff_al) {
+static void adapt_k_eval_transitions(q4_8gb_adapt_k_t *c,
+                                     double eff_al,
+                                     double p_hat,
+                                     bool step_saturated) {
     const double miss = c->ema_miss_rate;
     const double amp  = q4_8gb_ufs_amp_ratio(c->current_k, eff_al, c->temp_corr);
     c->last_ufs_amp_ratio = amp;
+
+    if (!isfinite(p_hat) || p_hat < 0.0) p_hat = 0.0;
+    if (p_hat > 0.999) p_hat = 0.999;
 
     /* High cache hit rate (>= 95% -> miss <= 0.05) acts like RAM-resident: keep K=8! */
     const bool heavy_spill = (miss >= 0.15);
@@ -161,18 +167,28 @@ static void adapt_k_eval_transitions(q4_8gb_adapt_k_t *c, double eff_al) {
             want_down = true;
         }
     } else if (c->current_k == 4u) {
-        if (eff_al < Q4_8GB_AL_DOWN_K4_TO_K2 ||
-            (severe_ufs && amp > Q4_8GB_UFS_AMP_CLIFF_RATIO)) {
+        /* Preserve K=4 on high-AL Code (p_hat >= 0.70, EMA AL >= 2.80, or saturated step) even
+         * under severe UFS miss (91% miss on 2800 MiB), keeping low-AL Arabic step-down intact. */
+        const bool high_al_hold_k4 = step_saturated ||
+                                     (p_hat >= Q4_8GB_K4_HOLD_P_HAT_MIN) ||
+                                     (eff_al >= Q4_8GB_K4_HOLD_AL_MIN);
+        if (!high_al_hold_k4 &&
+            (eff_al < Q4_8GB_AL_DOWN_K4_TO_K2 ||
+             (severe_ufs && amp > Q4_8GB_UFS_AMP_CLIFF_RATIO))) {
             want_down = true;
         } else if (eff_al >= Q4_8GB_AL_UP_K4_TO_K8 &&
                    q4_8gb_ufs_amp_ratio(8u, eff_al, c->temp_corr) <= Q4_8GB_UFS_AMP_CLIFF_RATIO) {
             want_up = true;
         }
     } else if (c->current_k == 2u) {
-        if (eff_al <= Q4_8GB_AL_DOWN_K2_TO_K1 ||
-            (severe_ufs && eff_al < 2.30)) {
+        const bool high_p_hat  = (p_hat >= Q4_8GB_K4_HOLD_P_HAT_MIN);
+        const bool high_acc_k2 = step_saturated || high_p_hat;
+        if (!high_acc_k2 &&
+            (eff_al <= Q4_8GB_AL_DOWN_K2_TO_K1 ||
+             (severe_ufs && eff_al < 2.30))) {
             want_down = true;
-        } else if (eff_al >= Q4_8GB_AL_UP_K2_TO_K4) {
+        } else if (eff_al >= Q4_8GB_AL_UP_K2_TO_K4 ||
+                   (high_p_hat && eff_al >= Q4_8GB_AL_DOWN_K4_TO_K2)) {
             want_up = true;
         }
     } else {
@@ -248,7 +264,8 @@ uint32_t q4_8gb_adapt_k_observe_al(q4_8gb_adapt_k_t *c,
     }
     c->pending_reprobe = false;
     c->total_updates++;
-    adapt_k_eval_transitions(c, c->ema_al);
+    const double implied_p_hat = (c->ema_al > 1.0) ? ((c->ema_al - 1.0) / c->ema_al) : 0.0;
+    adapt_k_eval_transitions(c, c->ema_al, implied_p_hat, false);
     adapt_k_count_cycle(c, c->current_k);
     return c->current_k;
 }
@@ -300,7 +317,7 @@ uint32_t q4_8gb_adapt_k_observe_step(q4_8gb_adapt_k_t *c,
 
     c->pending_reprobe = false;
     c->total_updates++;
-    adapt_k_eval_transitions(c, c->ema_al);
+    adapt_k_eval_transitions(c, c->ema_al, p_hat, accepted == actual_dn);
     adapt_k_count_cycle(c, c->current_k);
     return c->current_k;
 }
