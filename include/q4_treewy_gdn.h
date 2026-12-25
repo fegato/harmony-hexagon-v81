@@ -145,6 +145,8 @@ int q4_treewy_extract_path(const q4_treewy_topo_t *topo,
  *   - Input strides (`q_stride`, `k_stride`, `v_stride`, `g_stride`, `b_stride`, `o_stride`) are
  *     in float elements between consecutive tree nodes t and t+1 (0 defaults to 128 for vectors,
  *     1 for scalars).
+ *   - `scratch` MUST be 128-byte aligned (fails closed with Q4_TREEWY_ERR_INVALID_ARG
+ *     otherwise so Hexagon HVX aligned vmem accesses can never mask/corrupt memory).
  *   - `g_exp[t * g_stride]` is the multiplicative decay gamma_t in [0, 1] (matches dn_head_step_f32).
  *   - `out_scale` <= 0.0f defaults to Q4_TREEWY_SCALE_DEFAULT (1 / sqrt(128)). */
 int q4_treewy_verify_head_f32(const float *S0,

@@ -129,20 +129,21 @@ static __attribute__((noinline)) void tw_s0_row_vo_hvx(
         const float *sr,
         uint32_t r,
         uint32_t K,
-        const float (*w_mat)[Q4_TREEWY_HEAD_DIM],
-        const float (*q_scaled)[Q4_TREEWY_HEAD_DIM],
-        float (*v_tilde)[Q4_TREEWY_HEAD_DIM],
-        float (*o_buf)[Q4_TREEWY_HEAD_DIM]) {
+        const float *w_mat,
+        const float *q_scaled,
+        float *v_tilde,
+        float *o_buf) {
     if (K == 0u) return;
     const HVX_Vector s0 = tw_vload_unaligned(sr + 0u);
     const HVX_Vector s1 = tw_vload_unaligned(sr + 32u);
     const HVX_Vector s2 = tw_vload_unaligned(sr + 64u);
     const HVX_Vector s3 = tw_vload_unaligned(sr + 96u);
     for (uint32_t i = 0u; i < K; ++i) {
-        const HVX_Vector nw = tw_vsplat_f32(-w_mat[i][r]);
-        const HVX_Vector qv = tw_vsplat_f32(q_scaled[i][r]);
-        float *vt = v_tilde[i];
-        float *ob = o_buf[i];
+        const size_t row_off = (size_t)i * Q4_TREEWY_HEAD_DIM;
+        const HVX_Vector nw = tw_vsplat_f32(-w_mat[row_off + r]);
+        const HVX_Vector qv = tw_vsplat_f32(q_scaled[row_off + r]);
+        float *vt = v_tilde + row_off;
+        float *ob = o_buf + row_off;
         tw_vstore_aligned(vt + 0u,  tw_vfma_sf(tw_vload_aligned(vt + 0u),  s0, nw));
         tw_vstore_aligned(vt + 32u, tw_vfma_sf(tw_vload_aligned(vt + 32u), s1, nw));
         tw_vstore_aligned(vt + 64u, tw_vfma_sf(tw_vload_aligned(vt + 64u), s2, nw));
@@ -159,16 +160,17 @@ static __attribute__((noinline)) void tw_s0_row_vonly_hvx(
         const float *sr,
         uint32_t r,
         uint32_t K,
-        const float (*w_mat)[Q4_TREEWY_HEAD_DIM],
-        float (*v_tilde)[Q4_TREEWY_HEAD_DIM]) {
+        const float *w_mat,
+        float *v_tilde) {
     if (K == 0u) return;
     const HVX_Vector s0 = tw_vload_unaligned(sr + 0u);
     const HVX_Vector s1 = tw_vload_unaligned(sr + 32u);
     const HVX_Vector s2 = tw_vload_unaligned(sr + 64u);
     const HVX_Vector s3 = tw_vload_unaligned(sr + 96u);
     for (uint32_t i = 0u; i < K; ++i) {
-        const HVX_Vector nw = tw_vsplat_f32(-w_mat[i][r]);
-        float *vt = v_tilde[i];
+        const size_t row_off = (size_t)i * Q4_TREEWY_HEAD_DIM;
+        const HVX_Vector nw = tw_vsplat_f32(-w_mat[row_off + r]);
+        float *vt = v_tilde + row_off;
         tw_vstore_aligned(vt + 0u,  tw_vfma_sf(tw_vload_aligned(vt + 0u),  s0, nw));
         tw_vstore_aligned(vt + 32u, tw_vfma_sf(tw_vload_aligned(vt + 32u), s1, nw));
         tw_vstore_aligned(vt + 64u, tw_vfma_sf(tw_vload_aligned(vt + 64u), s2, nw));
@@ -383,6 +385,11 @@ int q4_treewy_verify_head_f32(const float *S0,
     if (!S0 || !topo || !k || !v || !g_exp || !beta || !scratch) {
         return Q4_TREEWY_ERR_INVALID_ARG;
     }
+    /* Fail closed on unaligned scratch so Hexagon HVX aligned vmem can never
+     * silently mask (addr & ~127) and overwrite bytes preceding scratch! */
+    if (((uintptr_t)scratch & 127u) != 0u) {
+        return Q4_TREEWY_ERR_INVALID_ARG;
+    }
     if (o_out && (!q || (o_stride > 0u && o_stride < Q4_TREEWY_HEAD_DIM))) {
         return Q4_TREEWY_ERR_INVALID_ARG;
     }
@@ -483,16 +490,16 @@ int q4_treewy_verify_head_f32(const float *S0,
     if (compute_o) {
         for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
             tw_s0_row_vo_hvx(S0 + (size_t)r * Q4_TREEWY_HEAD_DIM, r, K,
-                             (const float (*)[Q4_TREEWY_HEAD_DIM])scratch->w_mat,
-                             (const float (*)[Q4_TREEWY_HEAD_DIM])scratch->q_scaled,
-                             scratch->v_tilde,
-                             scratch->o_buf);
+                             &scratch->w_mat[0][0],
+                             &scratch->q_scaled[0][0],
+                             &scratch->v_tilde[0][0],
+                             &scratch->o_buf[0][0]);
         }
     } else {
         for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
             tw_s0_row_vonly_hvx(S0 + (size_t)r * Q4_TREEWY_HEAD_DIM, r, K,
-                                (const float (*)[Q4_TREEWY_HEAD_DIM])scratch->w_mat,
-                                scratch->v_tilde);
+                                &scratch->w_mat[0][0],
+                                &scratch->v_tilde[0][0]);
         }
     }
 #else

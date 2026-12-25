@@ -1243,24 +1243,30 @@ float q4_wave_sm8850_unique_experts_2d(uint32_t m_branches, uint32_t branch_dept
     if (m_branches == 0u || branch_depth == 0u) {
         return q4_wave_sm8850_unique_experts(1u);
     }
-    uint32_t k = 1u + m_branches * branch_depth;
-    if (k > Q4_SPEC_WAVE_MAX_K) k = Q4_SPEC_WAVE_MAX_K;
+    /* Compute in uint64_t & clamp before multiplication so arbitrary uint32_t
+     * inputs saturate monotonically without modulo-2^32 wrap! */
+    const uint64_t k64 = 1ULL + (uint64_t)m_branches * (uint64_t)branch_depth;
+    const uint32_t k = (k64 > (uint64_t)Q4_SPEC_WAVE_MAX_K)
+                           ? Q4_SPEC_WAVE_MAX_K
+                           : (uint32_t)k64;
     const float u_1d = q4_wave_sm8850_unique_experts(k);
     if (m_branches <= 1u) {
         return u_1d;
     }
 
-    uint32_t br_k = 1u + branch_depth;
-    if (br_k > Q4_SPEC_WAVE_MAX_K) br_k = Q4_SPEC_WAVE_MAX_K;
+    const uint64_t br_k64 = 1ULL + (uint64_t)branch_depth;
+    const uint32_t br_k = (br_k64 > (uint64_t)Q4_SPEC_WAVE_MAX_K)
+                              ? Q4_SPEC_WAVE_MAX_K
+                              : (uint32_t)br_k64;
+    const uint32_t m_eff = (m_branches > Q4_WAVE_TREE_MAX_BRANCHES)
+                               ? Q4_WAVE_TREE_MAX_BRANCHES
+                               : m_branches;
     const float u_br = fmaxf(q4_wave_sm8850_unique_experts(br_k) - 8.0f, 0.0f);
     double p_miss = 1.0 - ((double)u_br / 248.0);
     if (p_miss < 0.0) p_miss = 0.0;
-    const double u_indep_tree = 256.0 - 248.0 * pow(p_miss, (double)m_branches);
+    const double u_indep_tree = 256.0 - 248.0 * pow(p_miss, (double)m_eff);
 
-    const float m_clamp = (m_branches > Q4_WAVE_TREE_MAX_BRANCHES)
-                              ? (float)Q4_WAVE_TREE_MAX_BRANCHES
-                              : (float)m_branches;
-    const float div_alpha = 0.25f + 0.10f * (m_clamp - 2.0f);
+    const float div_alpha = 0.25f + 0.10f * (float)(m_eff - 2u);
     const float excess = (u_indep_tree > (double)u_1d)
                              ? (float)(u_indep_tree - (double)u_1d)
                              : 0.0f;
@@ -1320,8 +1326,8 @@ static void wave_eval_tree_candidate(const q4_wave_dspark_cfg_t *cfg,
                                      int32_t anchor_tok,
                                      uint32_t n_branches,
                                      const uint32_t kept[Q4_WAVE_TREE_MAX_BRANCHES],
-                                     const int32_t (*branch_tokens)[Q4_SPEC_WAVE_MAX_DRAFT],
-                                     const float surv[Q4_WAVE_TREE_MAX_BRANCHES][Q4_SPEC_WAVE_MAX_DRAFT],
+                                     const int32_t *branch_tokens,
+                                     const float *surv,
                                      uint32_t recent_cold_misses,
                                      wave_tree_eval_t *out) {
     memset(out, 0, sizeof(*out));
@@ -1372,10 +1378,11 @@ static void wave_eval_tree_candidate(const q4_wave_dspark_cfg_t *cfg,
         if (kept[m] > max_d) max_d = kept[m];
         total_draft += kept[m];
         for (uint32_t r = 0u; r < kept[m]; ++r) {
-            eal += surv[m][r];
-            if (l0_lut && l0_hot_bm && branch_tokens != NULL && branch_tokens[m][r] >= 0) {
+            const size_t idx_mr = (size_t)m * Q4_SPEC_WAVE_MAX_DRAFT + r;
+            eal += surv[idx_mr];
+            if (l0_lut && l0_hot_bm && branch_tokens != NULL && branch_tokens[idx_mr] >= 0) {
                 uint8_t top8[Q4_WAVE_L0_LUT_TOP_K];
-                if (q4_wave_l0_lut_lookup(l0_lut, (uint32_t)branch_tokens[m][r], top8)) {
+                if (q4_wave_l0_lut_lookup(l0_lut, (uint32_t)branch_tokens[idx_mr], top8)) {
                     lut_hits++;
                     for (uint32_t e = 0u; e < Q4_WAVE_L0_LUT_TOP_K; ++e) {
                         const uint32_t eid = (uint32_t)top8[e];
@@ -1448,13 +1455,13 @@ static void wave_eval_tree_candidate(const q4_wave_dspark_cfg_t *cfg,
 
 static void wave_build_normalized_tree_surv(uint32_t n_branches,
                                             const uint32_t *branch_lens,
-                                            const float (*branch_confs)[Q4_SPEC_WAVE_MAX_DRAFT],
-                                            float out_surv[Q4_WAVE_TREE_MAX_BRANCHES][Q4_SPEC_WAVE_MAX_DRAFT]) {
+                                            const float *branch_confs,
+                                            float *out_surv) {
     memset(out_surv, 0, sizeof(float) * Q4_WAVE_TREE_MAX_BRANCHES * Q4_SPEC_WAVE_MAX_DRAFT);
     float root_sum = 0.0f;
     for (uint32_t m = 0u; m < n_branches; ++m) {
         if (branch_lens[m] > 0u) {
-            root_sum += wave_clampf(branch_confs[m][0], 0.0f, 1.0f);
+            root_sum += wave_clampf(branch_confs[(size_t)m * Q4_SPEC_WAVE_MAX_DRAFT], 0.0f, 1.0f);
         }
     }
     const float root_norm = (root_sum > 1.0f) ? (1.0f / root_sum) : 1.0f;
@@ -1462,9 +1469,10 @@ static void wave_build_normalized_tree_surv(uint32_t n_branches,
         uint32_t lim = branch_lens[m];
         if (lim > Q4_SPEC_WAVE_MAX_DRAFT) lim = Q4_SPEC_WAVE_MAX_DRAFT;
         float acc = root_norm;
+        const size_t base = (size_t)m * Q4_SPEC_WAVE_MAX_DRAFT;
         for (uint32_t r = 0u; r < lim; ++r) {
-            acc *= wave_clampf(branch_confs[m][r], 0.0f, 1.0f);
-            out_surv[m][r] = acc;
+            acc *= wave_clampf(branch_confs[base + r], 0.0f, 1.0f);
+            out_surv[base + r] = acc;
         }
     }
 }
@@ -1472,7 +1480,7 @@ static void wave_build_normalized_tree_surv(uint32_t n_branches,
 int q4_wave_schedule_tree_2d(const q4_wave_dspark_cfg_t *cfg,
                              uint32_t n_branches,
                              const uint32_t *branch_lens,
-                             const float (*branch_confs)[Q4_SPEC_WAVE_MAX_DRAFT],
+                             const float *branch_confs,
                              uint32_t recent_cold_misses,
                              q4_wave_tree_plan_t *out_plan) {
     if (!cfg || !branch_lens || !branch_confs || !out_plan ||
@@ -1488,8 +1496,17 @@ int q4_wave_schedule_tree_2d(const q4_wave_dspark_cfg_t *cfg,
     if (max_k < min_k) max_k = min_k;
     if (max_k > Q4_SPEC_WAVE_MAX_K) max_k = Q4_SPEC_WAVE_MAX_K;
 
-    float surv[Q4_WAVE_TREE_MAX_BRANCHES][Q4_SPEC_WAVE_MAX_DRAFT];
+    float surv[Q4_WAVE_TREE_MAX_BRANCHES * Q4_SPEC_WAVE_MAX_DRAFT];
     wave_build_normalized_tree_surv(n_branches, branch_lens, branch_confs, surv);
+
+    /* Collect non-empty branches cleanly so empty leading branches (e.g. lens={0,5,5}) work */
+    uint32_t active_idx[Q4_WAVE_TREE_MAX_BRANCHES];
+    uint32_t n_active = 0u;
+    for (uint32_t m = 0u; m < n_branches; ++m) {
+        if (branch_lens[m] > 0u) {
+            active_idx[n_active++] = m;
+        }
+    }
 
     uint32_t best_kept[Q4_WAVE_TREE_MAX_BRANCHES] = { 0u, 0u, 0u, 0u };
     wave_tree_eval_t best_ev;
@@ -1497,17 +1514,18 @@ int q4_wave_schedule_tree_2d(const q4_wave_dspark_cfg_t *cfg,
     bool have_min_k = (best_ev.total_k >= min_k);
 
     /* Score all symmetric 2D (M branches x depth d, K = 1 + M*d <= max_k) topologies */
-    for (uint32_t m_cand = 1u; m_cand <= n_branches; ++m_cand) {
+    for (uint32_t m_cand = 1u; m_cand <= n_active; ++m_cand) {
         uint32_t max_d_avail = Q4_SPEC_WAVE_MAX_DRAFT;
-        for (uint32_t m = 0u; m < m_cand; ++m) {
-            if (branch_lens[m] < max_d_avail) max_d_avail = branch_lens[m];
+        for (uint32_t a = 0u; a < m_cand; ++a) {
+            const uint32_t orig_m = active_idx[a];
+            if (branch_lens[orig_m] < max_d_avail) max_d_avail = branch_lens[orig_m];
         }
         const uint32_t max_d_budget = (max_k > 1u) ? ((max_k - 1u) / m_cand) : 0u;
         const uint32_t max_d = (max_d_avail < max_d_budget) ? max_d_avail : max_d_budget;
 
         for (uint32_t d_cand = 1u; d_cand <= max_d; ++d_cand) {
             uint32_t kept[Q4_WAVE_TREE_MAX_BRANCHES] = { 0u, 0u, 0u, 0u };
-            for (uint32_t m = 0u; m < m_cand; ++m) kept[m] = d_cand;
+            for (uint32_t a = 0u; a < m_cand; ++a) kept[active_idx[a]] = d_cand;
 
             wave_tree_eval_t ev;
             wave_eval_tree_candidate(cfg, NULL, NULL, -1, n_branches, kept, NULL, surv, recent_cold_misses, &ev);
@@ -1561,8 +1579,8 @@ int q4_wave_prune_tree_l0_lut(const q4_wave_dspark_cfg_t *cfg,
                               int32_t anchor_token_id,
                               uint32_t n_branches,
                               const uint32_t *branch_lens,
-                              const int32_t (*branch_tokens)[Q4_SPEC_WAVE_MAX_DRAFT],
-                              const float (*branch_confs)[Q4_SPEC_WAVE_MAX_DRAFT],
+                              const int32_t *branch_tokens,
+                              const float *branch_confs,
                               uint32_t recent_cold_misses,
                               q4_wave_tree_plan_t *out_plan) {
     if (!cfg || !branch_lens || !branch_tokens || !branch_confs || !out_plan ||
@@ -1578,7 +1596,7 @@ int q4_wave_prune_tree_l0_lut(const q4_wave_dspark_cfg_t *cfg,
     if (max_k < min_k) max_k = min_k;
     if (max_k > Q4_SPEC_WAVE_MAX_K) max_k = Q4_SPEC_WAVE_MAX_K;
 
-    float surv[Q4_WAVE_TREE_MAX_BRANCHES][Q4_SPEC_WAVE_MAX_DRAFT];
+    float surv[Q4_WAVE_TREE_MAX_BRANCHES * Q4_SPEC_WAVE_MAX_DRAFT];
     wave_build_normalized_tree_surv(n_branches, branch_lens, branch_confs, surv);
 
     uint32_t kept[Q4_WAVE_TREE_MAX_BRANCHES] = { 0u, 0u, 0u, 0u };
@@ -1601,7 +1619,7 @@ int q4_wave_prune_tree_l0_lut(const q4_wave_dspark_cfg_t *cfg,
         float lowest_surv = 2.0f;
         for (uint32_t m = 0u; m < n_branches; ++m) {
             if (kept[m] == 0u) continue;
-            const float s_tail = surv[m][kept[m] - 1u];
+            const float s_tail = surv[(size_t)m * Q4_SPEC_WAVE_MAX_DRAFT + (kept[m] - 1u)];
             if (best_trim_m < 0 || s_tail < lowest_surv) {
                 lowest_surv = s_tail;
                 best_trim_m = (int)m;
@@ -1693,7 +1711,7 @@ int q4_wave_prune_tree_l0_lut(const q4_wave_dspark_cfg_t *cfg,
     uint32_t idx = 1u;
     for (uint32_t m = 0u; m < n_branches; ++m) {
         for (uint32_t r = 0u; r < kept[m]; ++r) {
-            out_plan->tokens[idx] = branch_tokens[m][r];
+            out_plan->tokens[idx] = branch_tokens[(size_t)m * Q4_SPEC_WAVE_MAX_DRAFT + r];
             out_plan->parent[idx] = (r == 0u) ? 0u : (uint8_t)(idx - 1u);
             out_plan->branch_id[idx] = (uint8_t)m;
             idx++;
@@ -1729,6 +1747,9 @@ int q4_wave_verify_tree_exact(uint32_t sample_mode,
     float stack_p_res[256];
     float *p_res = work_p_res;
     if (sample_mode == (uint32_t)Q4_WAVE_SAMPLE_REJECTION) {
+        if (!rng) {
+            return Q4_WAVE_ERR_INVALID_ARG;
+        }
         if (!p_res) {
             if (vocab <= 256u) {
                 p_res = stack_p_res;
@@ -1815,10 +1836,14 @@ int q4_wave_verify_tree_exact(uint32_t sample_mode,
         for (uint32_t ci = 0u; ci < n_children; ++ci) {
             const uint32_t c_idx = (uint32_t)children[ci];
             const int32_t d_tok = tree_tokens[c_idx];
+            /* Skip out-of-vocab child tokens BEFORE mutating p_res (preserves 0.000% TVD!) */
+            if (d_tok < 0 || (uint32_t)d_tok >= vocab) {
+                continue;
+            }
             const float *q_c = draft_q_probs
                                    ? (draft_q_probs + (size_t)c_idx * (size_t)vocab)
                                    : NULL;
-            if (d_tok >= 0 && (uint32_t)d_tok < vocab) {
+            {
                 const float p_d = (p_res[(uint32_t)d_tok] > 0.0f && isfinite(p_res[(uint32_t)d_tok]))
                                       ? p_res[(uint32_t)d_tok]
                                       : 0.0f;
@@ -1832,7 +1857,7 @@ int q4_wave_verify_tree_exact(uint32_t sample_mode,
                     if (q_d <= 0.0f || p_d >= q_d) {
                         acc_c = true;
                     } else {
-                        const double u = rng ? q4_xoshiro128ss_next_open01_f64(rng) : 0.0;
+                        const double u = q4_xoshiro128ss_next_open01_f64(rng);
                         if (u * (double)q_d < (double)p_d) {
                             acc_c = true;
                         }

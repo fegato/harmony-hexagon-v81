@@ -867,6 +867,15 @@ static void test_2d_footprint_and_mfd_scheduler(void) {
           "E_union strictly monotonic in depth d");
     CHECK(q4_wave_sm8850_unique_experts_2d(3u, 3u) > q4_wave_sm8850_unique_experts_2d(2u, 3u),
           "E_union strictly monotonic in branch count M");
+    /* 2b. uint32_t overflow saturation guard (0 modulo-2^32 wrap!) */
+    const float e_4_15 = q4_wave_sm8850_unique_experts_2d(4u, 15u);
+    const float e_2_15 = q4_wave_sm8850_unique_experts_2d(2u, 15u);
+    CHECK(fabsf(q4_wave_sm8850_unique_experts_2d(65536u, 65536u) - e_4_15) < 1e-5f,
+          "E_union(65536, 65536) saturates cleanly to E_union(4, 15) without u32 wrap");
+    CHECK(fabsf(q4_wave_sm8850_unique_experts_2d(2u, UINT32_MAX) - e_2_15) < 1e-5f,
+          "E_union(2, UINT32_MAX) saturates cleanly to E_union(2, 15) without u32 wrap");
+    CHECK(fabsf(q4_wave_sm8850_unique_experts_2d(UINT32_MAX, UINT32_MAX) - e_4_15) < 1e-5f,
+          "E_union(UINT32_MAX, UINT32_MAX) saturates cleanly without u32 wrap");
 
     /* 3. Regime selection on 16 GB:
      *    (a) Low-entropy Code (dominant Branch 0): chooses M=1 deep chain (K=16)!
@@ -882,7 +891,7 @@ static void test_2d_footprint_and_mfd_scheduler(void) {
         confs_code[2][r] = 0.01f;
     }
     q4_wave_tree_plan_t plan_code;
-    CHECK(q4_wave_schedule_tree_2d(&cfg16, 3u, lens_code, confs_code, 0u, &plan_code) == Q4_WAVE_OK,
+    CHECK(q4_wave_schedule_tree_2d(&cfg16, 3u, lens_code, &confs_code[0][0], 0u, &plan_code) == Q4_WAVE_OK,
           "2D schedule Code OK");
     CHECK(plan_code.chosen_m == 1u && plan_code.chosen_k == 16u,
           "Low-entropy Code picks single deep chain (M=1, d=15, K=16)");
@@ -897,10 +906,17 @@ static void test_2d_footprint_and_mfd_scheduler(void) {
         confs_ar[2][r] = 0.88f;
     }
     q4_wave_tree_plan_t plan_ar;
-    CHECK(q4_wave_schedule_tree_2d(&cfg16, 3u, lens_ar, confs_ar, 0u, &plan_ar) == Q4_WAVE_OK,
+    CHECK(q4_wave_schedule_tree_2d(&cfg16, 3u, lens_ar, &confs_ar[0][0], 0u, &plan_ar) == Q4_WAVE_OK,
           "2D schedule Arabic MFD OK");
     CHECK(plan_ar.chosen_m == 3u && plan_ar.chosen_depth == 5u && plan_ar.chosen_k == 16u,
           "High-entropy Arabic picks M=3 x d=5 (K=16) MFD tree");
+    /* Empty leading branch lens={0, 5, 5} still schedules branches 1 & 2 cleanly */
+    uint32_t lens_sparse[3] = { 0u, 5u, 5u };
+    q4_wave_tree_plan_t plan_sparse;
+    CHECK(q4_wave_schedule_tree_2d(&cfg16, 3u, lens_sparse, &confs_ar[0][0], 0u, &plan_sparse) == Q4_WAVE_OK &&
+              plan_sparse.chosen_m == 2u && plan_sparse.kept_lens[0] == 0u &&
+              plan_sparse.kept_lens[1] == 5u && plan_sparse.kept_lens[2] == 5u,
+          "Empty leading branch skipped cleanly in 2D scheduler");
     printf("  [2D Footprint] Code->(M=%u,d=%u,K=%u,E=%.1f,AL=%.2f) | Arabic->(M=%u,d=%u,K=%u,E=%.1f,AL=%.2f)\n",
            plan_code.chosen_m, plan_code.chosen_depth, plan_code.chosen_k, plan_code.est_e_union, plan_code.expected_al,
            plan_ar.chosen_m, plan_ar.chosen_depth, plan_ar.chosen_k, plan_ar.est_e_union, plan_ar.expected_al);
@@ -967,9 +983,9 @@ static void test_48k_l0_lut_cold_miss_branch_pruning(void) {
     q4_wave_dspark_cfg_default(&cfg16, true);
 
     q4_wave_tree_plan_t pl8, pl16;
-    CHECK(q4_wave_prune_tree_l0_lut(&cfg8, lut, hot_bm, 10, 3u, lens, toks, confs, 2u, &pl8) == Q4_WAVE_OK,
+    CHECK(q4_wave_prune_tree_l0_lut(&cfg8, lut, hot_bm, 10, 3u, lens, &toks[0][0], &confs[0][0], 2u, &pl8) == Q4_WAVE_OK,
           "8 GB L0 LUT branch prune OK");
-    CHECK(q4_wave_prune_tree_l0_lut(&cfg16, lut, hot_bm, 10, 3u, lens, toks, confs, 0u, &pl16) == Q4_WAVE_OK,
+    CHECK(q4_wave_prune_tree_l0_lut(&cfg16, lut, hot_bm, 10, 3u, lens, &toks[0][0], &confs[0][0], 0u, &pl16) == Q4_WAVE_OK,
           "16 GB L0 LUT branch schedule OK");
 
     printf("  [48K L0 LUT] 16GB kept=[%u,%u,%u] K=%u | 8GB kept=[%u,%u,%u] K=%u pruned_nodes=%u cold_l0=%u hits=%u\n",
@@ -1075,13 +1091,39 @@ static void test_exact_tree_verification_zero_tvd(void) {
     CHECK(fabs((double)acc_gmb / (double)TRIALS - 0.62) < 0.006,
           "Multi-branch Tree Coupled Gumbel-Max depth-1 accept rate matches exact sum p[c_j] = 0.62");
 
-    /* Fail-closed invalid sample_mode rejected cleanly */
+    /* Fail-closed invalid sample_mode & NULL rng under REJECTION rejected cleanly */
     q4_wave_tree_verify_out_t bad_out;
     int32_t toks_chk[7] = { 0, 0, 2, 1, 4, 3, 5 };
     CHECK(q4_wave_verify_tree_exact(99u, parent, toks_chk, branch_id, 7u,
                                     target_probs, NULL, V, 0ULL, NULL, NULL, &bad_out)
               == Q4_WAVE_ERR_INVALID_ARG,
           "invalid sample_mode rejected fail-closed");
+    CHECK(q4_wave_verify_tree_exact(Q4_WAVE_SAMPLE_REJECTION, parent, toks_chk, branch_id, 7u,
+                                    target_probs, NULL, V, 0ULL, NULL, p_res_buf, &bad_out)
+              == Q4_WAVE_ERR_INVALID_ARG,
+          "REJECTION with NULL rng rejected fail-closed");
+
+    /* Regression: OOV child token (d_tok = -1) with draft_q_probs != NULL MUST NOT
+     * subtract q_c from p_res (preserves exact 0.000% TVD: 50/50 split on {0, 1}!) */
+    const uint8_t p_oov_tree[2] = { Q4_WAVE_TREE_NO_PARENT, 0u };
+    const int32_t t_oov_tree[2] = { 0, -1 };
+    const float tp_oov[2 * 4] = { 0.50f, 0.50f, 0.0f, 0.0f,  0.50f, 0.50f, 0.0f, 0.0f };
+    const float qp_oov[2 * 4] = { 1.00f, 0.00f, 0.0f, 0.0f,  1.00f, 0.00f, 0.0f, 0.0f };
+    uint32_t oov_cnt0 = 0u, oov_cnt1 = 0u;
+    float p_res_oov[4];
+    for (uint32_t it = 0u; it < 10000u; ++it) {
+        q4_wave_tree_verify_out_t oov_out;
+        int rc_o = q4_wave_verify_tree_exact(Q4_WAVE_SAMPLE_REJECTION, p_oov_tree, t_oov_tree, NULL, 2u,
+                                             tp_oov, qp_oov, 4u, 0ULL, &rng_v, p_res_oov, &oov_out);
+        if (rc_o == Q4_WAVE_OK && oov_out.emitted_len == 1u) {
+            if (oov_out.emitted_tokens[0] == 0) oov_cnt0++;
+            else if (oov_out.emitted_tokens[0] == 1) oov_cnt1++;
+        }
+    }
+    CHECK(oov_cnt0 + oov_cnt1 == 10000u &&
+              fabs((double)oov_cnt0 / 10000.0 - 0.50) < 0.025 &&
+              fabs((double)oov_cnt1 / 10000.0 - 0.50) < 0.025,
+          "OOV child token never mutates p_res (preserves exact 50/50 target distribution)");
 }
 
 int main(void) {

@@ -78,6 +78,7 @@ static float g_o_ref[Q4_TREEWY_MAX_K * Q4_TREEWY_HEAD_DIM] __attribute__((aligne
 static float g_vtilde[Q4_TREEWY_MAX_K * Q4_TREEWY_HEAD_DIM] __attribute__((aligned(128)));
 static float g_ref_work[Q4_TREEWY_MAX_K * Q4_TREEWY_STATE_FLOATS] __attribute__((aligned(128)));
 static q4_treewy_scratch_t g_scratch;
+static uint8_t g_unaligned_guard_buf[sizeof(q4_treewy_scratch_t) + 128u] __attribute__((aligned(128)));
 
 /* Deterministic LCG PRNG for reproducible tests across Host & Hexagon */
 static uint32_t g_rng_state = 0x20261225u;
@@ -305,6 +306,26 @@ static void test_fail_closed_validation(void) {
                                        NULL, 0u, &g_scratch.v_tilde[0][0], &g_scratch, NULL)
                  == Q4_TREEWY_OK,
              "self-aliased v_tilde_out == &scratch->v_tilde[0][0] safe (0 UB)");
+
+    /* Unaligned (16B-aligned, non-128B-aligned) scratch MUST fail closed with
+     * Q4_TREEWY_ERR_INVALID_ARG and 0 bytes corrupted in the preceding 0xA5 guard band! */
+    memset(g_unaligned_guard_buf, 0xA5, sizeof(g_unaligned_guard_buf));
+    q4_treewy_scratch_t *unaligned_sc = (q4_treewy_scratch_t *)(void *)(g_unaligned_guard_buf + 16u);
+    TW_CHECK(q4_treewy_verify_head_f32(g_s_tw, &topo, g_q, 128u, g_k, 128u, g_v, 128u,
+                                       g_gexp, 1u, g_beta, 1u, 0.0f,
+                                       g_o_tw, 128u, NULL, unaligned_sc, NULL)
+                 == Q4_TREEWY_ERR_INVALID_ARG,
+             "unaligned 16B scratch rejected fail-closed");
+    TW_CHECK(q4_treewy_verify_head_log_f32(g_s_tw, &topo, g_q, 128u, g_k, 128u, g_v, 128u,
+                                           g_glog, 1u, g_beta, 1u, 0.0f,
+                                           g_o_tw, 128u, NULL, unaligned_sc, NULL)
+                 == Q4_TREEWY_ERR_INVALID_ARG,
+             "unaligned 16B scratch rejected fail-closed in log wrapper");
+    uint32_t guard_corrupt = 0u;
+    for (uint32_t bi = 0u; bi < 16u; ++bi) {
+        if (g_unaligned_guard_buf[bi] != 0xA5u) guard_corrupt++;
+    }
+    TW_CHECK(guard_corrupt == 0u, "unaligned scratch rejection leaves 0xA5 guard band 100% intact");
 }
 
 static void benchmark_treewy_vs_seq(void) {

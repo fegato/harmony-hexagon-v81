@@ -545,12 +545,12 @@ float q4_wave_sm8850_unique_experts_2d(uint32_t m_branches, uint32_t branch_dept
 
 /* Score candidate (M branches x depth d, K = 1 + M*d <= max_k <= 16) tree topologies using
  * 2D expert-activation footprint E_union(M, d) + BigMoMo DDR/UFS cost model.
- * `branch_confs` has shape [n_branches][Q4_SPEC_WAVE_MAX_DRAFT]; row m gives per-depth
- * acceptance confidences along branch m (depth-0 entries capture branch root probabilities). */
+ * `branch_confs` is a flat row-major array of shape [n_branches * Q4_SPEC_WAVE_MAX_DRAFT]
+ * (stride Q4_SPEC_WAVE_MAX_DRAFT floats per branch; depth-0 entries give branch root probs). */
 int q4_wave_schedule_tree_2d(const q4_wave_dspark_cfg_t *cfg,
                              uint32_t n_branches,
                              const uint32_t *branch_lens,
-                             const float (*branch_confs)[Q4_SPEC_WAVE_MAX_DRAFT],
+                             const float *branch_confs,
                              uint32_t recent_cold_misses,
                              q4_wave_tree_plan_t *out_plan);
 
@@ -559,6 +559,8 @@ int q4_wave_schedule_tree_2d(const q4_wave_dspark_cfg_t *cfg,
  *     experts against `l0_hot_expert_bitmap[4]` (256-bit mask, bit e=1 iff expert e is hot).
  *   - On 8 GB UFS-streaming devices, losslessly prunes low-probability / cold-UFS-heavy branch
  *     tails or entire sibling branches whenever pruning increases modeled E[AL] / T_step.
+ *   - `branch_tokens` and `branch_confs` are flat row-major arrays with stride
+ *     Q4_SPEC_WAVE_MAX_DRAFT per branch ([n_branches * Q4_SPEC_WAVE_MAX_DRAFT]).
  *   - Outputs compact parent-indexed tree (`out_plan->tokens`, `out_plan->parent`, `out_plan->chosen_k`)
  *     ready for TreeWY GDN verification and exact 0.000% TVD tree sampling. */
 int q4_wave_prune_tree_l0_lut(const q4_wave_dspark_cfg_t *cfg,
@@ -567,20 +569,21 @@ int q4_wave_prune_tree_l0_lut(const q4_wave_dspark_cfg_t *cfg,
                               int32_t anchor_token_id,
                               uint32_t n_branches,
                               const uint32_t *branch_lens,
-                              const int32_t (*branch_tokens)[Q4_SPEC_WAVE_MAX_DRAFT],
-                              const float (*branch_confs)[Q4_SPEC_WAVE_MAX_DRAFT],
+                              const int32_t *branch_tokens,
+                              const float *branch_confs,
                               uint32_t recent_cold_misses,
                               q4_wave_tree_plan_t *out_plan);
 
 /* Exact 0.000% TVD multi-branch tree verification for ANY parent-indexed K <= 16 tree:
  *   - `Q4_WAVE_SAMPLE_GREEDY`:         exact argmax tree walk
  *   - `Q4_WAVE_SAMPLE_REJECTION`:      exact sequential residual tree rejection sampling
- *                                      (p_res <- norm(max(0, p_res - q_child)), 0.000% TVD!)
+ *                                      (p_res <- norm(max(0, p_res - q_child)), 0.000% TVD!;
+ *                                      requires non-NULL `rng`, fails closed otherwise!)
  *   - `Q4_WAVE_SAMPLE_COUPLED_GUMBEL`: exact per-depth Coupled Gumbel-Max / Exponential-Race
  *                                      walk (0.000% TVD, 0 draft-q RAM required!)
  * `target_probs` has shape [k, vocab] (row stride `vocab`); `draft_q_probs` is optional [k, vocab]
  * (row i is draft distribution that proposed `tree_tokens[i]`; may be NULL).
- * `work_p_res` is caller-owned [vocab] scratch (required when sample_mode == REJECTION, else NULL). */
+ * `work_p_res` is caller-owned [vocab] scratch (required when sample_mode == REJECTION & vocab > 256). */
 int q4_wave_verify_tree_exact(uint32_t sample_mode,
                               const uint8_t *parent,
                               const int32_t *tree_tokens,
