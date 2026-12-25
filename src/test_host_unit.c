@@ -35,6 +35,7 @@
 #include "q4_kv_streamer.h"
 #include "q4_allotrope_kv.h"
 #include "q4_mokv.h"
+#include "q4_stridekv.h"
 #include "thermal_guard.h"
 #include "q4_prewake.h"
 #include "q4_8gb_ace_skip.h"
@@ -34129,6 +34130,115 @@ static void test_v302_e3_fuzz_regressions(void) {
     }
 }
 
+static void test_v7_stridekv_qsa_paging(void) {
+    printf("--- [v7] StrideKV QSA periodic reuse, DFlash2 tree & 1M UFS mailbox cache ---\n");
+    q4_stridekv_config_t cfg;
+    q4_stridekv_config_for_ram_tier(&cfg, 16384u, 2u);
+    cfg.n_layers       = 2u;
+    cfg.max_reqs       = 2u;
+    cfg.ring_cap_toks  = 256u;
+    cfg.gather_cap_blocks = 64u;
+    cfg.ws_cache_blocks_per_layer = 32u;
+    cfg.drift_cos_thresh = 0.80f;
+
+    q4_stridekv_t *skv = q4_stridekv_create(&cfg);
+    CHECK(skv != NULL, "v7_stridekv create");
+    if (!skv) return;
+
+    /* 1. Dense bypass <= 2051 vs sparse > 2051 + periodic reuse + drift guard */
+    float q_a[Q4_STRIDEKV_IDX_Q_FLOATS], q_b[Q4_STRIDEKV_IDX_Q_FLOATS];
+    for (uint32_t i = 0u; i < Q4_STRIDEKV_IDX_Q_FLOATS; i++) {
+        q_a[i] = (i < 256u) ? 1.0f : 0.0f;
+        q_b[i] = (i < 256u) ? 0.0f : 1.0f;
+    }
+    bool gr = false;
+    q4_stridekv_decision_t dec;
+    uint32_t hist[3] = { 4u, 32u, 256u };
+
+    CHECK(q4_stridekv_begin_decode_step(skv, false, &gr) == 0 && !gr, "stridekv step 0 retrieve");
+    CHECK(q4_stridekv_decide_layer(skv, 0u, 0u, 2050u, 1u, q_a, &dec) == 0 &&
+          dec.action == Q4_STRIDEKV_ACT_DENSE_BYPASS, "stridekv dense bypass <= 2051");
+    CHECK(q4_stridekv_decide_layer(skv, 0u, 0u, 4096u, 1u, q_a, &dec) == 0 &&
+          dec.action == Q4_STRIDEKV_ACT_RETRIEVE, "stridekv cold start retrieve");
+    CHECK(q4_stridekv_record_retrieve(skv, 0u, 0u, 4097u, hist, 3u, q_a) == 0, "stridekv record");
+    CHECK(q4_stridekv_end_decode_step(skv, 1u) == 0, "stridekv end step 0");
+
+    CHECK(q4_stridekv_begin_decode_step(skv, false, &gr) == 0 && gr, "stridekv step 1 reuse");
+    CHECK(q4_stridekv_decide_layer(skv, 0u, 0u, 4097u, 1u, q_a, &dec) == 0 &&
+          dec.action == Q4_STRIDEKV_ACT_REUSE, "stridekv high-cos reuse");
+    CHECK(q4_stridekv_decide_layer(skv, 0u, 0u, 4097u, 1u, q_b, &dec) == 0 &&
+          dec.action == Q4_STRIDEKV_ACT_RETRIEVE &&
+          dec.reason == Q4_STRIDEKV_REASON_QUERY_DRIFT, "stridekv drift guard retrieve");
+    CHECK(q4_stridekv_end_decode_step(skv, 1u) == 0, "stridekv end step 1");
+
+    /* 2. DFlash2 K=4 Astra-Tree verify + rollback preserves committed state */
+    CHECK(q4_stridekv_verify_begin(skv, 0u, 4098u, 4u, &gr) == 0, "stridekv df2 verify begin");
+    const uint8_t tmask[4] = { 0x01u, 0x03u, 0x05u, 0x0Du };
+    uint32_t vcells[128];
+    uint32_t nvc = 0u;
+    CHECK(q4_stridekv_materialize_verify_cells(skv, 0u, 0u, 4098u, 4u, tmask, 2u,
+                                               vcells, 128u, &nvc) == 0 &&
+          nvc > 0u && vcells[nvc - 1u] == 4100u && vcells[nvc - 2u] == 4098u,
+          "stridekv Astra-Tree verify mask skips sibling 4099");
+    CHECK(q4_stridekv_verify_commit(skv, 0u, 0u, 4u, NULL) == 0, "stridekv df2 rollback ok");
+
+    /* 3. Live q4_kv_serve_mailbox UFS fetch hit-caching & eviction coherence */
+    char spath[128];
+    snprintf(spath, sizeof(spath), "/tmp/test_host_stridekv_%d.q4kv", (int)getpid());
+    q4_kv_cache_t *kv = q4_kv_create(2u, 4096u, 256u, Q4_KV_FMT_K8V4_G64, spath);
+    CHECK(kv != NULL, "stridekv kv_spill create");
+    if (kv) {
+        q4_kv_paging_host_ctx_t pctx;
+        size_t sb = q4_layout_kv_slab_paged(NULL, 0ULL, 4096u, 256u, 64u,
+                                            Q4_KV_FMT_K8V4_G64, false, 0u, NULL, NULL);
+        uint8_t *slab = (uint8_t *)calloc(1u, sb);
+        q4_miss_mailbox_t *mb = NULL;
+        CHECK(slab != NULL && posix_memalign((void **)&mb, 128u, sizeof(*mb)) == 0 && mb != NULL,
+              "stridekv mailbox slab alloc");
+        if (slab && mb) {
+            memset(mb, 0, sizeof(*mb));
+            (void)q4_layout_kv_slab_paged(NULL, (uint64_t)(uintptr_t)slab, 4096u, 256u, 64u,
+                                          Q4_KV_FMT_K8V4_G64, false, 0u, NULL, &pctx);
+            pctx.kv             = kv;
+            pctx.kv_slab_host   = slab;
+            pctx.kv_slab_fd     = -1;
+            pctx.no_dmabuf_sync = true;
+            pctx.stridekv       = skv;
+
+            memset(slab + pctx.qsa_k_off, 0x42, 64u * 512u);
+            memset(slab + pctx.qsa_v_off, 0x24, 64u * 256u);
+            memset(slab + pctx.qsa_s_off, 0x11, 64u * 32u);
+            mb->layer_id = 0u; mb->n_misses = 1u; mb->n_hits = 0u;
+            mb->batch_k = (64u << 16u) | 0u; mb->req_flags = Q4_MB_FLAG_KV_EVICT;
+            mb->dsp_req_seq++;
+            CHECK(q4_kv_serve_mailbox(&pctx, mb) == 0, "stridekv mailbox evict");
+
+            uint32_t blks[4] = { 0u, 1u, 2u, 3u };
+            mb->layer_id = 0u; mb->n_misses = 4u; mb->n_hits = 0u;
+            mb->req_flags = Q4_MB_FLAG_KV_FETCH;
+            memcpy(mb->entries, blks, sizeof(blks));
+            mb->host_io_bytes = 0ULL;
+            mb->dsp_req_seq++;
+            CHECK(q4_kv_serve_mailbox(&pctx, mb) == 0 && mb->host_io_bytes == 4ULL * 4096ULL,
+                  "stridekv mailbox retrieve reads 16 KiB UFS");
+
+            memset(slab + pctx.gather_k_off, 0, 16u * 512u);
+            mb->host_io_bytes = 0ULL;
+            mb->dsp_req_seq++;
+            CHECK(q4_kv_serve_mailbox(&pctx, mb) == 0 && mb->host_io_bytes == 0ULL &&
+                  (slab + pctx.gather_k_off)[0] == 0x42,
+                  "stridekv mailbox reuse serves 0 B UFS byte-exact");
+            CHECK(q4_stridekv_elastic_trim(skv, true) > 0ULL, "stridekv elastic trim");
+        }
+        free(mb);
+        free(slab);
+        q4_kv_destroy(kv);
+        (void)unlink(spath);
+    }
+
+    q4_stridekv_destroy(skv);
+}
+
 static void test_v7_allotrope_mixed_kv(void) {
     /* 1. Exact 10L QSA format strides, precision DAG, and 8/12/16 GB single-budget tiers */
     {
@@ -34535,6 +34645,7 @@ int main(void) {
     test_v7_yoroxi_mokv();
     test_v7_8gb_cold_miss_ace_skip();
     test_v7_allotrope_mixed_kv();
+    test_v7_stridekv_qsa_paging();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

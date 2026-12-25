@@ -24,6 +24,7 @@
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include "q4_runtime.h"
+#include "q4_stridekv.h"
 #include "thermal_guard.h"
 
 #include <errno.h>
@@ -1079,6 +1080,9 @@ int q4_kv_serve_mailbox(q4_kv_paging_host_ctx_t *pctx, q4_miss_mailbox_t *mb) {
                 err_no = errno ? errno : EIO;
             } else {
                 io_bytes = (uint64_t)pctx->kv->page_disk_bytes;
+                if (pctx->stridekv) {
+                    q4_stridekv_notify_ring_evict(pctx->stridekv, slot, evict_logical_page + 1u);
+                }
             }
         }
     } else if (rflags & Q4_MB_FLAG_KV_FETCH) {
@@ -1103,8 +1107,16 @@ int q4_kv_serve_mailbox(q4_kv_paging_host_ctx_t *pctx, q4_miss_mailbox_t *mb) {
             uint8_t *dst_v = pctx->kv_slab_host + pctx->gather_v_off + dst_tok * (size_t)vb;
             uint8_t *dst_s = sb ? (pctx->kv_slab_host + pctx->gather_s_off + dst_tok * (size_t)sb) : NULL;
             const uint64_t prev_rd = pctx->kv->stat_disk_read_bytes;
-            if (q4_kv_gather_blocks_planar(pctx->kv, slot, blk_ids, n_cold,
-                                           dst_k, dst_v, dst_s) != 0) {
+            int grc;
+            if (pctx->stridekv) {
+                grc = q4_stridekv_serve_cold_fetch(pctx->stridekv, pctx->kv, slot,
+                                                   blk_ids, n_cold,
+                                                   dst_k, dst_v, dst_s, NULL, NULL);
+            } else {
+                grc = q4_kv_gather_blocks_planar(pctx->kv, slot, blk_ids, n_cold,
+                                                 dst_k, dst_v, dst_s);
+            }
+            if (grc != 0) {
                 rc = -1;
                 err_no = errno ? errno : EIO;
             } else {
