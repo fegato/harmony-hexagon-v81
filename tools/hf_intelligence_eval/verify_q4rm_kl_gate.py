@@ -147,6 +147,8 @@ def main():
         "ALL": _stats(list(range(len(DEFAULT_PROMPTS)))),
         "en_eval": _stats([i for i, (g, _) in enumerate(DEFAULT_PROMPTS) if g == "en_eval"]),
         "ar_msa_gulf": _stats([i for i, (g, _) in enumerate(DEFAULT_PROMPTS) if g.startswith("ar")]),
+        "ar_msa": _stats([i for i, (g, _) in enumerate(DEFAULT_PROMPTS) if g == "ar_msa"]),
+        "ar_gulf": _stats([i for i, (g, _) in enumerate(DEFAULT_PROMPTS) if g == "ar_gulf"]),
     }
     Path(args.out).write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(json.dumps(out, indent=2))
