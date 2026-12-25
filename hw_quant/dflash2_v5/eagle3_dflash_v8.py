@@ -91,6 +91,8 @@ V8_BLOCK_SIZE_WIDE: int = 16
 V8_MAX_DRAFT_TOKENS: int = 15
 V8_CASCADE_STAGE1_DRAFT: int = 7
 V8_CASCADE_STAGE2_DRAFT: int = 8
+V8_MFD_NUM_MODES: int = 3
+V8_MFD_BRANCH_DEPTH: int = 5
 V8_Q4D_MANIFEST_SCHEMA: str = "harmony_q4d_v8_eagle3_dflash2_manifest_v1"
 V8_Q4D_ABI_REVISION: int = 8
 
@@ -98,6 +100,7 @@ V8_Q4D_ABI_REVISION: int = 8
 Q4_DF_FLAG_EAGLE3_GATED_FUSION: int = 1 << 4
 Q4_DF_FLAG_DSPARK_CONF_HEAD: int = 1 << 5
 Q4_DF_FLAG_CASCADE_B16: int = 1 << 6
+Q4_DF_FLAG_MFD_TREE_B16: int = 1 << 7
 
 # Additive V8 tensor IDs for `.q4d` v8 directory (strictly disjoint from canonical
 # colab_quantize_qwen4_hvx._map_df_tid core IDs 100..120!)
@@ -112,6 +115,7 @@ Q4_TID_DF_V8_CONF_OUT_W: int = 128
 Q4_TID_DF_V8_CONF_OUT_B: int = 129
 Q4_TID_DF_V8_CONF_CAL_TEMP: int = 130
 Q4_TID_DF_V8_CONF_CAL_BIAS: int = 131
+Q4_TID_DF_V8_MODE_EMBD: int = 132  # M=3 learned mode embeddings [3, D] (12 KiB FP16)
 
 # SM8850 V7 `fq1p5` (592 KiB/exp) real skewed unique-expert occupancy curve u(K)
 # Verbatim anchors from MOONSHOT_100X_CLEAN_SLATE_ARCHITECTURE.md §2.2:
@@ -164,6 +168,8 @@ class Eagle3DFlashV8Config:
     conf_head_hidden: int = 256
     dspark_tau_hi: float = 0.85
     dspark_tau_lo: float = 0.45
+    mfd_num_modes: int = V8_MFD_NUM_MODES
+    mfd_branch_depth: int = V8_MFD_BRANCH_DEPTH
 
     def __post_init__(self) -> None:
         self.target_layer_ids = tuple(int(x) for x in self.target_layer_ids)
@@ -183,6 +189,10 @@ class Eagle3DFlashV8Config:
             raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
         if self.conf_head_hidden < 16:
             raise ValueError(f"conf_head_hidden must be >= 16, got {self.conf_head_hidden}")
+        if self.mfd_num_modes < 1 or self.mfd_num_modes > 8:
+            raise ValueError(f"mfd_num_modes must be in [1, 8], got {self.mfd_num_modes}")
+        if self.mfd_branch_depth < 1 or self.mfd_branch_depth > 15:
+            raise ValueError(f"mfd_branch_depth must be in [1, 15], got {self.mfd_branch_depth}")
 
     @property
     def num_taps(self) -> int:
@@ -244,6 +254,9 @@ class Eagle3DFlashV8Config:
                 "conf_head_hidden": self.conf_head_hidden,
                 "dspark_tau_hi": self.dspark_tau_hi,
                 "dspark_tau_lo": self.dspark_tau_lo,
+                "mfd_num_modes": self.mfd_num_modes,
+                "mfd_branch_depth": self.mfd_branch_depth,
+                "mfd_mode_embed_tid": Q4_TID_DF_V8_MODE_EMBD,
             },
         }
 
@@ -503,6 +516,104 @@ class CascadeDraftOutput:
     recommended_k: int
 
 
+@dataclasses.dataclass
+class MfdTreeDraftOutput:
+    """Outputs of a single-pass `1 + M*d` (`1 + 3x5 = 16`) Multi-Future Drafting pass."""
+
+    fn_branches: torch.Tensor      # [M, d, D]
+    fn_flat: torch.Tensor          # [M * d, D]
+    conf_logits: torch.Tensor      # [M, d]
+    conf_probs: torch.Tensor       # [M, d]
+    parent: List[int]              # length 1 + M*d (-1 for root anchor)
+    branch_ids: List[int]          # length 1 + M*d (-1 for root anchor)
+    depth_offsets: List[int]       # length 1 + M*d (0 for root, 1..d per branch)
+    attn_mask: torch.Tensor        # [1, 1, 1 + M*d, S_ctx + 1 + M*d] bool
+
+
+def build_mfd_tree_layout(n_modes: int = V8_MFD_NUM_MODES, branch_depth: int = V8_MFD_BRANCH_DEPTH) -> Dict[str, Any]:
+    """Build exact parent-indexed `1 + M*d` MFD tree layout (canonical `1 + 3x5 = 16`)."""
+    m_cnt = int(n_modes)
+    d_len = int(branch_depth)
+    if m_cnt < 1 or d_len < 1 or (1 + m_cnt * d_len) > 32:
+        raise ValueError(f"Invalid MFD tree geometry: n_modes={m_cnt}, branch_depth={d_len}")
+    parent: List[int] = [-1]
+    branch_ids: List[int] = [-1]
+    depth_offsets: List[int] = [0]
+    for m in range(m_cnt):
+        for r in range(d_len):
+            slot = 1 + m * d_len + r
+            parent.append(0 if r == 0 else (slot - 1))
+            branch_ids.append(m)
+            depth_offsets.append(r + 1)
+    return {
+        "n_modes": m_cnt,
+        "branch_depth": d_len,
+        "block_size": 1 + m_cnt * d_len,
+        "parent": parent,
+        "branch_ids": branch_ids,
+        "depth_offsets": depth_offsets,
+    }
+
+
+def build_mfd_branch_isolated_attn_mask(
+    ctx_len: int,
+    n_modes: int = V8_MFD_NUM_MODES,
+    branch_depth: int = V8_MFD_BRANCH_DEPTH,
+    *,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """
+    Build exact `[1, 1, B_blk, ctx_len + B_blk]` boolean branch-isolated attention mask for
+    `1 + M*d` (`1 + 3x5 = 16`) Multi-Future Drafting:
+      - Every slot attends to ALL strictly past target context KVs `[0 .. ctx_len - 1]`.
+      - Anchor slot `0` attends ONLY to past context + itself (`slot 0`), NEVER to any draft
+        branch (guarantees zero cross-branch leakage through anchor across layers!).
+      - Each draft slot in branch `m` attends to past context + anchor `slot 0` + all slots
+        in the SAME branch `m` (bidirectional within branch `m`, strictly `0` cross-branch
+        attention to any sibling branch `m' != m`).
+    """
+    layout = build_mfd_tree_layout(n_modes, branch_depth)
+    b_blk = int(layout["block_size"])
+    branch_ids: List[int] = layout["branch_ids"]
+    c_len = max(0, int(ctx_len))
+    mask = torch.zeros((1, 1, b_blk, c_len + b_blk), dtype=torch.bool, device=device)
+    if c_len > 0:
+        mask[:, :, :, :c_len] = True
+    # Anchor attends only to itself inside the block
+    mask[:, :, 0, c_len + 0] = True
+    # Each branch slot attends to anchor + all slots in its own branch only
+    for i in range(1, b_blk):
+        mask[:, :, i, c_len + 0] = True
+        bm = branch_ids[i]
+        for j in range(1, b_blk):
+            if branch_ids[j] == bm:
+                mask[:, :, i, c_len + j] = True
+    return mask
+
+
+def _df2_tree_dynamic_conv2(
+    x: torch.Tensor,
+    dyn: torch.Tensor,
+    base_kernel: torch.Tensor,
+    group_size: int,
+    parent_idx: Sequence[int],
+    residual: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Tree-parent dynamic causal conv2: lag-1 tap reads `x[parent_idx[i]]` (0 for root),
+    preventing cross-branch conv leakage between sibling MFD futures!"""
+    n_groups = x.shape[-1] // group_size
+    k0 = base_kernel[0].unsqueeze(0) + dyn[:, :n_groups].repeat_interleave(group_size, dim=-1)
+    k1 = base_kernel[1].unsqueeze(0) + dyn[:, n_groups : 2 * n_groups].repeat_interleave(group_size, dim=-1)
+    out = k0 * x
+    if x.shape[0] > 1:
+        p_t = torch.tensor(parent_idx, device=x.device, dtype=torch.long)
+        has_p = p_t >= 0
+        safe_p = p_t.clamp(min=0)
+        x_prev = x.index_select(0, safe_p) * has_p.unsqueeze(-1).to(dtype=x.dtype)
+        out = out + k1 * x_prev
+    return out if residual is None else (residual + out)
+
+
 class Eagle3DFlashV8Net(nn.Module):
     """
     Harmony V8 `EAGLE-3 x DFlash2` 5-Tap `{2, 11, 20, 29, 37}` `B=16` Drafter:
@@ -511,6 +622,7 @@ class Eagle3DFlashV8Net(nn.Module):
       - `norm`: final RMSNorm
       - `candidate_selector`: rank-256 top-16 predecessor/successor codebooks
       - `conf_head`: `DSpark` calibrated per-slot acceptance probability head
+      - `mode_embed`: `M=3` learned Multi-Future Drafting mode embeddings (`[3, D]`, `12 KiB` FP16)
     """
 
     def __init__(self, cfg: Eagle3DFlashV8Config) -> None:
@@ -522,6 +634,11 @@ class Eagle3DFlashV8Net(nn.Module):
         self.norm = nn.Parameter(torch.ones(cfg.hidden_size))
         self.candidate_selector = g4.CandidateSelector(base_cfg)
         self.conf_head = DSparkConfidenceHead(cfg)
+        # M=3 learned mode embeddings ([3, 2048] = 12 KiB FP16, Q4_TID_DF_V8_MODE_EMBD=132).
+        # Deterministic small symmetry-breaking init prevents mode collapse without perturbing global RNG.
+        _gen = torch.Generator().manual_seed(Q4_TID_DF_V8_MODE_EMBD)
+        _init_me = torch.randn((cfg.mfd_num_modes, cfg.hidden_size), generator=_gen) * 0.02
+        self.mode_embed = nn.Parameter(_init_me)
 
     def precompute_ctx_kv(
         self,
@@ -549,13 +666,16 @@ class Eagle3DFlashV8Net(nn.Module):
         extra_kvs: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
         *,
         ctx_end_pos: Optional[int] = None,
+        pos_offsets: Optional[Sequence[int]] = None,
+        tree_parent: Optional[Sequence[int]] = None,
+        blk_attn_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, List[Tuple[torch.Tensor, torch.Tensor]]]:
         """Run 5-layer bidirectional dynamic-conv diffusion block, returning `(H_out, blk_kvs)`.
 
         `ctx_end_pos` separates the causal target-context ceiling (strictly `< anchor_pos`
-        for Stage 1 and Stage 2) from `blk_start_pos` (`anchor_pos` for Stage 1,
-        `anchor_pos + n1` for Stage 2), preventing future target KV leakage and duplicate
-        RoPE positions when `extra_kvs` supplies Stage-1 KVs.
+        for Stage 1, Stage 2, and MFD trees) from `blk_start_pos`, preventing future target
+        KV leakage. When `tree_parent` and `blk_attn_mask` are provided (MFD `1 + 3x5` tree),
+        both dynamic conv2 and self-attention strictly isolate sibling branches.
         """
         cfg = self.cfg
         B_blk = int(blk_embs.shape[0])
@@ -565,7 +685,10 @@ class Eagle3DFlashV8Net(nn.Module):
         win_start = max(0, blk_start_pos - cfg.sliding_window)
         start_pos = min(eff_ctx_end, win_start)
         ek_start = max(0, win_start - eff_ctx_end)
-        pos_blk = torch.arange(blk_start_pos, blk_start_pos + B_blk, device=H.device, dtype=torch.int64)
+        if pos_offsets is not None:
+            pos_blk = blk_start_pos + torch.tensor(pos_offsets, device=H.device, dtype=torch.int64)
+        else:
+            pos_blk = torch.arange(blk_start_pos, blk_start_pos + B_blk, device=H.device, dtype=torch.int64)
         gqa_rep = cfg.num_attention_heads // cfg.num_key_value_heads
         scale = 1.0 / math.sqrt(float(cfg.head_dim))
         blk_kvs: List[Tuple[torch.Tensor, torch.Tensor]] = []
@@ -584,7 +707,12 @@ class Eagle3DFlashV8Net(nn.Module):
 
             xn = g4.rms_norm_df(H, layer.input_layernorm, cfg.rms_norm_eps, cfg.use_gemma_norm)
             da_pre, da_post = layer.attention_conv.pre_post_dyn(xn)
-            xc = g4.df2_dynamic_conv2(xn, da_pre, layer.attention_conv.base_kernel[0], cfg.conv_group_size, None)
+            if tree_parent is not None:
+                xc = _df2_tree_dynamic_conv2(
+                    xn, da_pre, layer.attention_conv.base_kernel[0], cfg.conv_group_size, tree_parent, None
+                )
+            else:
+                xc = g4.df2_dynamic_conv2(xn, da_pre, layer.attention_conv.base_kernel[0], cfg.conv_group_size, None)
 
             q = layer.self_attn.q_proj(xc).reshape(1, B_blk, cfg.num_attention_heads, cfg.head_dim)
             kb = layer.self_attn.k_proj(xc).reshape(1, B_blk, cfg.num_key_value_heads, cfg.head_dim)
@@ -603,18 +731,103 @@ class Eagle3DFlashV8Net(nn.Module):
             V_cat = torch.cat([vc, vb], dim=1).repeat_interleave(gqa_rep, dim=2)
             ao = F.scaled_dot_product_attention(
                 q.transpose(1, 2), K_cat.transpose(1, 2), V_cat.transpose(1, 2),
+                attn_mask=blk_attn_mask,
                 is_causal=False, scale=scale,
             ).transpose(1, 2).reshape(B_blk, cfg.num_attention_heads * cfg.head_dim)
             o = layer.self_attn.o_proj(ao)
-            H = g4.df2_dynamic_conv2(o, da_post, layer.attention_conv.base_kernel[1], cfg.conv_group_size, H)
+            if tree_parent is not None:
+                H = _df2_tree_dynamic_conv2(
+                    o, da_post, layer.attention_conv.base_kernel[1], cfg.conv_group_size, tree_parent, H
+                )
+            else:
+                H = g4.df2_dynamic_conv2(o, da_post, layer.attention_conv.base_kernel[1], cfg.conv_group_size, H)
 
             xn = g4.rms_norm_df(H, layer.post_attention_layernorm, cfg.rms_norm_eps, cfg.use_gemma_norm)
             dm_pre, dm_post = layer.mlp_conv.pre_post_dyn(xn)
-            xc = g4.df2_dynamic_conv2(xn, dm_pre, layer.mlp_conv.base_kernel[0], cfg.conv_group_size, None)
+            if tree_parent is not None:
+                xc = _df2_tree_dynamic_conv2(
+                    xn, dm_pre, layer.mlp_conv.base_kernel[0], cfg.conv_group_size, tree_parent, None
+                )
+            else:
+                xc = g4.df2_dynamic_conv2(xn, dm_pre, layer.mlp_conv.base_kernel[0], cfg.conv_group_size, None)
             m_out = layer.mlp(xc)
-            H = g4.df2_dynamic_conv2(m_out, dm_post, layer.mlp_conv.base_kernel[1], cfg.conv_group_size, H)
+            if tree_parent is not None:
+                H = _df2_tree_dynamic_conv2(
+                    m_out, dm_post, layer.mlp_conv.base_kernel[1], cfg.conv_group_size, tree_parent, H
+                )
+            else:
+                H = g4.df2_dynamic_conv2(m_out, dm_post, layer.mlp_conv.base_kernel[1], cfg.conv_group_size, H)
 
         return H, blk_kvs
+
+    def forward_mfd_tree_b16(
+        self,
+        ctx_kvs: List[Tuple[torch.Tensor, torch.Tensor]],
+        anchor_pos: int,
+        anchor_emb: torch.Tensor,               # [D] or [1, D]
+        mask_emb: torch.Tensor,                 # [D] or [1, D] or [M, d, D]
+        *,
+        n_modes: Optional[int] = None,
+        branch_depth: Optional[int] = None,
+    ) -> MfdTreeDraftOutput:
+        """
+        Single-pass `1 + M*d` (`1 + 3x5 = 16`) Multi-Future Drafting forward pass:
+          - Adds learned `mode_embed[m]` (`[M, D]`, `Q4_TID_DF_V8_MODE_EMBD=132`) to each
+            branch `m`'s `<MASK>` slots.
+          - Uses tree-aligned RoPE positions (`anchor_pos + 1..d` per branch), tree-parent
+            dynamic conv2 (every branch root taps `anchor`), and branch-isolated attention
+            mask (`0.000000e+00` cross-branch or future-target-KV leakage across all layers!).
+        """
+        cfg = self.cfg
+        m_cnt = cfg.mfd_num_modes if n_modes is None else int(n_modes)
+        d_len = cfg.mfd_branch_depth if branch_depth is None else int(branch_depth)
+        if m_cnt < 1 or m_cnt > cfg.mfd_num_modes:
+            raise ValueError(f"n_modes={m_cnt} out of range [1..{cfg.mfd_num_modes}]")
+        layout = build_mfd_tree_layout(m_cnt, d_len)
+        b_blk = int(layout["block_size"])
+        if b_blk > cfg.block_size:
+            raise ValueError(f"MFD tree size {b_blk} exceeds cfg.block_size={cfg.block_size}")
+
+        anc = anchor_emb.reshape(1, cfg.hidden_size)
+        if mask_emb.ndim == 3 and tuple(mask_emb.shape) == (m_cnt, d_len, cfg.hidden_size):
+            branch_in = mask_emb + self.mode_embed[:m_cnt].to(dtype=mask_emb.dtype).unsqueeze(1)
+        else:
+            base_m = mask_emb.reshape(1, 1, cfg.hidden_size).expand(m_cnt, d_len, cfg.hidden_size)
+            branch_in = base_m + self.mode_embed[:m_cnt].to(dtype=base_m.dtype).unsqueeze(1)
+
+        blk_embs = torch.cat([anc, branch_in.reshape(m_cnt * d_len, cfg.hidden_size)], dim=0)
+        eff_ctx_end = max(0, int(anchor_pos))
+        avail_ctx = int(ctx_kvs[0][0].shape[1]) if ctx_kvs else 0
+        actual_ctx_end = min(eff_ctx_end, avail_ctx)
+        win_start = max(0, eff_ctx_end - cfg.sliding_window)
+        start_pos = min(actual_ctx_end, win_start)
+        ctx_len = max(0, actual_ctx_end - start_pos)
+        attn_mask = build_mfd_branch_isolated_attn_mask(
+            ctx_len, m_cnt, d_len, device=blk_embs.device
+        )
+
+        H, _ = self._run_block_layers(
+            ctx_kvs,
+            anchor_pos,
+            blk_embs,
+            extra_kvs=None,
+            ctx_end_pos=eff_ctx_end,
+            pos_offsets=layout["depth_offsets"],
+            tree_parent=layout["parent"],
+            blk_attn_mask=attn_mask,
+        )
+        fn_flat = g4.rms_norm_df(H[1:b_blk], self.norm, cfg.rms_norm_eps, cfg.use_gemma_norm)
+        cl_flat, cp_flat = self.conf_head(fn_flat)
+        return MfdTreeDraftOutput(
+            fn_branches=fn_flat.reshape(m_cnt, d_len, cfg.hidden_size),
+            fn_flat=fn_flat,
+            conf_logits=cl_flat.reshape(m_cnt, d_len),
+            conf_probs=cp_flat.reshape(m_cnt, d_len),
+            parent=layout["parent"],
+            branch_ids=layout["branch_ids"],
+            depth_offsets=layout["depth_offsets"],
+            attn_mask=attn_mask,
+        )
 
     def forward_wide_b16(
         self,
@@ -856,6 +1069,114 @@ def compute_v8_bilingual_loss(
     return total, stats
 
 
+def compute_v8_mfd_mixture_tree_loss(
+    branch_logits: torch.Tensor,         # [M, d, V] float32
+    branch_conf_logits: torch.Tensor,    # [M, d] float32
+    target_greedy_toks: torch.Tensor,    # [d] int64
+    target_top_ids: torch.Tensor,        # [d, K_top] int64
+    target_top_logits: torch.Tensor,     # [d, K_top] float32
+    *,
+    wta_tau: float = 0.25,
+    min_resp_floor: float = 0.05,
+    diversity_weight: float = 0.05,
+    is_arabic: bool = False,
+    arabic_weight: float = 1.5,
+    dpace_gamma: float = 4.0,
+    ce_weight: float = 0.30,
+    rkl_weight: float = 0.25,
+    eal_weight: float = 0.35,
+    wtv_weight: float = 0.35,
+    margin_weight: float = 0.15,
+    conf_weight: float = 0.25,
+    skew_alpha: float = 0.10,
+    temp: float = 1.0,
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """
+    Winner-Takes-All Mixture-Tree `EAL + WTV` Loss (`MFD`, arXiv:2611.13017 §3.2):
+      - Evaluates exact per-branch bilingual `EAL + WTV + CE + RKL + Margin + Conf`
+        loss `L_m` across all `M` branches (e.g. `M=3`, `d=5` -> `1 + 3x5 = 16`).
+      - Computes annealed relaxed-WTA responsibility weights:
+          `r_m = (1 - eps) * softmax(-L_m.detach() / wta_tau)_m + eps / M`
+        so the winning mode specializes sharply on the trajectory while non-winning
+        modes retain bounded non-zero gradient (`eps / M`) preventing mode collapse.
+      - Adds pairwise depth-0 root probability overlap regularizer
+        `diversity_weight * mean_{m < m'} <P_m[0], P_{m'}[0]>` to keep sibling futures
+        semantically distinct and chimera-free.
+    """
+    if branch_logits.ndim != 3:
+        raise ValueError(f"Expected branch_logits [M, d, V], got {tuple(branch_logits.shape)}")
+    m_cnt, d_len, _vocab = branch_logits.shape
+    if tuple(branch_conf_logits.shape) != (m_cnt, d_len):
+        raise ValueError(
+            f"branch_conf_logits shape {tuple(branch_conf_logits.shape)} != ({m_cnt}, {d_len})"
+        )
+
+    mode_losses: List[torch.Tensor] = []
+    mode_eals: List[float] = []
+    mode_wtvs: List[float] = []
+    for m in range(m_cnt):
+        lm, sm = compute_v8_bilingual_loss(
+            branch_logits[m],
+            branch_conf_logits[m],
+            target_greedy_toks,
+            target_top_ids,
+            target_top_logits,
+            is_arabic=False,  # apply domain_scale once cleanly at mixture level
+            arabic_weight=1.0,
+            dpace_gamma=dpace_gamma,
+            ce_weight=ce_weight,
+            rkl_weight=rkl_weight,
+            eal_weight=eal_weight,
+            wtv_weight=wtv_weight,
+            margin_weight=margin_weight,
+            conf_weight=conf_weight,
+            skew_alpha=skew_alpha,
+            temp=temp,
+        )
+        mode_losses.append(lm)
+        mode_eals.append(float(sm["eal_tokens"]))
+        mode_wtvs.append(float(sm["wtv_stoch_al"]))
+
+    losses_stack = torch.stack(mode_losses, dim=0)  # [M]
+    tau = max(float(wta_tau), 1e-3)
+    eps = max(0.0, min(0.5, float(min_resp_floor)))
+    with torch.no_grad():
+        soft_r = F.softmax(-losses_stack.detach() / tau, dim=0)
+        resp = (1.0 - eps) * soft_r + (eps / float(m_cnt))
+        winner_mode = int(torch.argmin(losses_stack.detach()).item())
+
+    wta_loss = (resp * losses_stack).sum()
+
+    # Cross-mode depth-0 root probability overlap regularizer (anti-mode-collapse)
+    root_overlap = torch.zeros((), device=branch_logits.device, dtype=torch.float32)
+    if m_cnt > 1 and diversity_weight > 0.0:
+        p0 = F.softmax(branch_logits[:, 0, :].float() / max(float(temp), 1e-4), dim=-1)  # [M, V]
+        pair_sum = torch.zeros((), device=branch_logits.device, dtype=torch.float32)
+        n_pairs = 0
+        for i in range(m_cnt):
+            for j in range(i + 1, m_cnt):
+                pair_sum = pair_sum + (p0[i] * p0[j]).sum()
+                n_pairs += 1
+        root_overlap = pair_sum / float(max(n_pairs, 1))
+
+    domain_scale = float(arabic_weight) if is_arabic else 1.0
+    total = domain_scale * (wta_loss + float(diversity_weight) * root_overlap)
+
+    stats: Dict[str, Any] = {
+        "total": float(total.detach().item()),
+        "wta_loss": float(wta_loss.detach().item()),
+        "root_overlap": float(root_overlap.detach().item()),
+        "winner_mode": winner_mode,
+        "responsibilities": [round(float(x), 4) for x in resp.detach().cpu().tolist()],
+        "per_mode_loss": [round(float(x), 4) for x in losses_stack.detach().cpu().tolist()],
+        "per_mode_eal": [round(x, 4) for x in mode_eals],
+        "best_mode_eal": max(mode_eals),
+        "best_mode_wtv_al": max(mode_wtvs),
+        "domain_scale": domain_scale,
+    }
+    return total, stats
+
+
 # =============================================================================
 # 6. W4Q8 STE-QAT Session & Dead-Codebook Revival for V8 Net
 # =============================================================================
@@ -975,6 +1296,7 @@ _V8_EXTRA_TENSOR_META: Dict[str, Tuple[int, int, bool]] = {
     "conf_head.proj_out.bias": (Q4_TID_DF_V8_CONF_OUT_B, cq.Q4_LAYER_GLOBAL, False),
     "conf_head.cal_log_temp": (Q4_TID_DF_V8_CONF_CAL_TEMP, cq.Q4_LAYER_GLOBAL, False),
     "conf_head.cal_bias": (Q4_TID_DF_V8_CONF_CAL_BIAS, cq.Q4_LAYER_GLOBAL, False),
+    "mode_embed": (Q4_TID_DF_V8_MODE_EMBD, cq.Q4_LAYER_GLOBAL, False),
 }
 
 
@@ -1052,7 +1374,7 @@ def export_q4d_v8_bundle(
             t.ndim == 2
             and "hidden_projection" not in name
             and not name.startswith("conf_head.")
-            and name not in ("fusion.tap_norms", "fusion.tap_gate.weight")
+            and name not in ("fusion.tap_norms", "fusion.tap_gate.weight", "mode_embed")
             and (shape[0] % 32 == 0)
             and (shape[1] % 256 == 0)
         )
@@ -1133,6 +1455,14 @@ def export_q4d_v8_bundle(
             "cal_temp": round(float(model.conf_head.cal_temp.detach().item()), 6),
             "cal_bias": round(float(model.conf_head.cal_bias.detach().item()), 6),
         },
+        "mfd_tree": {
+            "enabled": True,
+            "num_modes": cfg.mfd_num_modes,
+            "branch_depth": cfg.mfd_branch_depth,
+            "tree_nodes": 1 + cfg.mfd_num_modes * cfg.mfd_branch_depth,
+            "mode_embed_tid": Q4_TID_DF_V8_MODE_EMBD,
+            "mode_embed_fp16_bytes": cfg.mfd_num_modes * cfg.hidden_size * 2,
+        },
     }
     meta_bytes = json.dumps(meta_obj, sort_keys=True).encode("utf-8")
     meta_off = _align_up(cur, cq.Q4_ALIGN_HVX)
@@ -1189,6 +1519,7 @@ def export_q4d_v8_bundle(
         | Q4_DF_FLAG_EAGLE3_GATED_FUSION
         | Q4_DF_FLAG_DSPARK_CONF_HEAD
         | Q4_DF_FLAG_CASCADE_B16
+        | Q4_DF_FLAG_MFD_TREE_B16
     )
     tids8 = list(cfg.target_layer_ids) + [0, 0, 0]
     mname_b = model_name.encode("utf-8")[:127].ljust(128, b"\x00")
@@ -1253,6 +1584,7 @@ def export_q4d_v8_bundle(
         "cascade_stages": [cfg.cascade_stage1_draft + 1, cfg.cascade_stage2_draft],
         "fusion_type": "eagle3_rmsnorm_gated_5tap",
         "dspark_confidence_head": meta_obj["dspark_confidence_head"],
+        "mfd_tree": meta_obj["mfd_tree"],
         "quantization": {
             "backbone_qtype": "HVX_W4_G64",
             "codebook_qtype": codebook_qtype,
@@ -1309,7 +1641,12 @@ def verify_q4d_v8_bundle(q4d_path: Path | str, manifest_path: Path | str) -> Dic
         calc_crc = cq.crc32_u32(hdr[:24] + b"\x00\x00\x00\x00" + hdr[28:])
         if calc_crc != stored_crc:
             raise ValueError(f"Header CRC32 mismatch: calc=0x{calc_crc:08x} stored=0x{stored_crc:08x}")
-        need_flags = Q4_DF_FLAG_EAGLE3_GATED_FUSION | Q4_DF_FLAG_DSPARK_CONF_HEAD | Q4_DF_FLAG_CASCADE_B16
+        need_flags = (
+            Q4_DF_FLAG_EAGLE3_GATED_FUSION
+            | Q4_DF_FLAG_DSPARK_CONF_HEAD
+            | Q4_DF_FLAG_CASCADE_B16
+            | Q4_DF_FLAG_MFD_TREE_B16
+        )
         if (hflags & need_flags) != need_flags:
             raise ValueError(f"Missing V8 header flags: got 0x{hflags:x}, need 0x{need_flags:x}")
 
@@ -1411,14 +1748,47 @@ def run_cli_self_test() -> int:
         loss.backward()
         assert math.isfinite(stats["total"])
 
+        # M=3 Multi-Future Drafting (1 + 3x5 = 16) forward, 0.0 cross-branch & future-KV leak, WTA EAL+WTV
+        kvs_mfd, _ = net.precompute_ctx_kv(ctx_taps)
+        mfd_out = net.forward_mfd_tree_b16(kvs_mfd, 16, blk_embs[0], blk_embs[1])
+        assert tuple(mfd_out.fn_branches.shape) == (3, 5, cfg.hidden_size)
+        mfd_logits = F.linear(mfd_out.fn_branches, lm_head_w)
+        mfd_loss, mfd_stats = compute_v8_mfd_mixture_tree_loss(
+            mfd_logits, mfd_out.conf_logits, target_toks[:5], target_top_ids[:5], target_top_logits[:5],
+            is_arabic=True,
+        )
+        mfd_loss.backward()
+        assert math.isfinite(mfd_stats["total"]) and net.mode_embed.grad is not None
+
+    with torch.no_grad():
+        # Verify 0.000000e+00 cross-branch leakage across sibling modes AND 0.0 future target KV leakage
+        ctx_p = ctx_taps.clone()
+        ctx_p[16:] += 50.0 * torch.randn_like(ctx_p[16:])
+        kvs_ref, _ = net.precompute_ctx_kv(ctx_taps)
+        kvs_p, _ = net.precompute_ctx_kv(ctx_p)
+        m_ref = net.forward_mfd_tree_b16(kvs_ref, 16, blk_embs[0], blk_embs[1])
+        m_fut = net.forward_mfd_tree_b16(kvs_p, 16, blk_embs[0], blk_embs[1])
+        assert float((m_ref.fn_branches - m_fut.fn_branches).abs().max().item()) == 0.0
+
+        saved_m1 = net.mode_embed[1].clone()
+        net.mode_embed[1].add_(25.0)
+        m_sib = net.forward_mfd_tree_b16(kvs_ref, 16, blk_embs[0], blk_embs[1])
+        net.mode_embed[1].copy_(saved_m1)
+        assert float((m_ref.fn_branches[0] - m_sib.fn_branches[0]).abs().max().item()) == 0.0
+        assert float((m_ref.fn_branches[2] - m_sib.fn_branches[2]).abs().max().item()) == 0.0
+        assert float((m_ref.fn_branches[1] - m_sib.fn_branches[1]).abs().max().item()) > 0.0
+
     with tempfile.TemporaryDirectory(prefix="eagle3_v8_selftest_") as td:
         q4d_p = Path(td) / "eagle3_dflash_v8.q4d"
         man = export_q4d_v8_bundle(net, q4d_p, revive_report=rev, verify_readback=True)
         assert man["readback_verification"]["status"] == "PASS"
+        by_name = {t["name"]: t for t in man["tensors"]}
+        assert by_name["mode_embed"]["tensor_id"] == Q4_TID_DF_V8_MODE_EMBD == 132
         print(
             f"[PASS] eagle3_dflash_v8 --self-test: taps={man['tap_layers_0based']}, "
-            f"B={man['block_size']}, tensors={man['tensor_count']}, "
-            f"loss={stats['total']:.4f}, ece={stats['conf_ece']:.4f}"
+            f"B={man['block_size']}, MFD=1+3x5 (TID={Q4_TID_DF_V8_MODE_EMBD}), "
+            f"tensors={man['tensor_count']}, loss={stats['total']:.4f}, "
+            f"mfd_loss={mfd_stats['total']:.4f}, ece={stats['conf_ece']:.4f}"
         )
     return 0
 

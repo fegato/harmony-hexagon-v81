@@ -845,6 +845,287 @@ static void test_concurrent_dsp_host_poller_tsan(void) {
     free(shm);
 }
 
+/* =========================================================================
+ * Test 7: 2D (M, d) Expert-Activation Footprint Scheduler (arXiv:2612.32635)
+ * ========================================================================= */
+static void test_2d_footprint_and_mfd_scheduler(void) {
+    /* 1. Exact 1D continuity: E_union(1, d) == u_1d(1 + d) for all d=0..15 */
+    for (uint32_t d = 0u; d <= 15u; ++d) {
+        float e1d = q4_wave_sm8850_unique_experts(1u + d);
+        float e2d = q4_wave_sm8850_unique_experts_2d(1u, d);
+        CHECK(fabsf(e1d - e2d) < 1e-6f, "E_union(1, d) matches u_1d(1 + d) identically");
+    }
+
+    /* 2. Strict sibling divergence & 2D monotonicity */
+    float e_m1_k16 = q4_wave_sm8850_unique_experts_2d(1u, 15u);
+    float e_m3_k16 = q4_wave_sm8850_unique_experts_2d(3u, 5u);
+    float e_m1_k13 = q4_wave_sm8850_unique_experts_2d(1u, 12u);
+    float e_m4_k13 = q4_wave_sm8850_unique_experts_2d(4u, 3u);
+    CHECK(e_m3_k16 > e_m1_k16, "E_union(M=3, d=5) > E_union(M=1, d=15) at matched K=16");
+    CHECK(e_m4_k13 > e_m1_k13, "E_union(M=4, d=3) > E_union(M=1, d=12) at matched K=13");
+    CHECK(q4_wave_sm8850_unique_experts_2d(3u, 5u) > q4_wave_sm8850_unique_experts_2d(3u, 4u),
+          "E_union strictly monotonic in depth d");
+    CHECK(q4_wave_sm8850_unique_experts_2d(3u, 3u) > q4_wave_sm8850_unique_experts_2d(2u, 3u),
+          "E_union strictly monotonic in branch count M");
+    /* 2b. uint32_t overflow saturation guard (0 modulo-2^32 wrap!) */
+    const float e_4_15 = q4_wave_sm8850_unique_experts_2d(4u, 15u);
+    const float e_2_15 = q4_wave_sm8850_unique_experts_2d(2u, 15u);
+    CHECK(fabsf(q4_wave_sm8850_unique_experts_2d(65536u, 65536u) - e_4_15) < 1e-5f,
+          "E_union(65536, 65536) saturates cleanly to E_union(4, 15) without u32 wrap");
+    CHECK(fabsf(q4_wave_sm8850_unique_experts_2d(2u, UINT32_MAX) - e_2_15) < 1e-5f,
+          "E_union(2, UINT32_MAX) saturates cleanly to E_union(2, 15) without u32 wrap");
+    CHECK(fabsf(q4_wave_sm8850_unique_experts_2d(UINT32_MAX, UINT32_MAX) - e_4_15) < 1e-5f,
+          "E_union(UINT32_MAX, UINT32_MAX) saturates cleanly without u32 wrap");
+
+    /* 3. Regime selection on 16 GB:
+     *    (a) Low-entropy Code (dominant Branch 0): chooses M=1 deep chain (K=16)!
+     *    (b) High-entropy Arabic / T=0.7 (split across 3 futures): chooses M=3, d=5 (K=16)! */
+    q4_wave_dspark_cfg_t cfg16;
+    q4_wave_dspark_cfg_default(&cfg16, true);
+    uint32_t lens_code[3] = { 15u, 5u, 5u };
+    float confs_code[3][Q4_SPEC_WAVE_MAX_DRAFT];
+    memset(confs_code, 0, sizeof(confs_code));
+    for (uint32_t r = 0u; r < 15u; ++r) confs_code[0][r] = 0.96f;
+    for (uint32_t r = 0u; r < 5u; ++r) {
+        confs_code[1][r] = 0.02f;
+        confs_code[2][r] = 0.01f;
+    }
+    q4_wave_tree_plan_t plan_code;
+    CHECK(q4_wave_schedule_tree_2d(&cfg16, 3u, lens_code, &confs_code[0][0], 0u, &plan_code) == Q4_WAVE_OK,
+          "2D schedule Code OK");
+    CHECK(plan_code.chosen_m == 1u && plan_code.chosen_k == 16u,
+          "Low-entropy Code picks single deep chain (M=1, d=15, K=16)");
+
+    uint32_t lens_ar[3] = { 5u, 5u, 5u };
+    float confs_ar[3][Q4_SPEC_WAVE_MAX_DRAFT];
+    memset(confs_ar, 0, sizeof(confs_ar));
+    confs_ar[0][0] = 0.42f; confs_ar[1][0] = 0.30f; confs_ar[2][0] = 0.22f;
+    for (uint32_t r = 1u; r < 5u; ++r) {
+        confs_ar[0][r] = 0.92f;
+        confs_ar[1][r] = 0.90f;
+        confs_ar[2][r] = 0.88f;
+    }
+    q4_wave_tree_plan_t plan_ar;
+    CHECK(q4_wave_schedule_tree_2d(&cfg16, 3u, lens_ar, &confs_ar[0][0], 0u, &plan_ar) == Q4_WAVE_OK,
+          "2D schedule Arabic MFD OK");
+    CHECK(plan_ar.chosen_m == 3u && plan_ar.chosen_depth == 5u && plan_ar.chosen_k == 16u,
+          "High-entropy Arabic picks M=3 x d=5 (K=16) MFD tree");
+    /* Empty leading branch lens={0, 5, 5} still schedules branches 1 & 2 cleanly */
+    uint32_t lens_sparse[3] = { 0u, 5u, 5u };
+    q4_wave_tree_plan_t plan_sparse;
+    CHECK(q4_wave_schedule_tree_2d(&cfg16, 3u, lens_sparse, &confs_ar[0][0], 0u, &plan_sparse) == Q4_WAVE_OK &&
+              plan_sparse.chosen_m == 2u && plan_sparse.kept_lens[0] == 0u &&
+              plan_sparse.kept_lens[1] == 5u && plan_sparse.kept_lens[2] == 5u,
+          "Empty leading branch skipped cleanly in 2D scheduler");
+    printf("  [2D Footprint] Code->(M=%u,d=%u,K=%u,E=%.1f,AL=%.2f) | Arabic->(M=%u,d=%u,K=%u,E=%.1f,AL=%.2f)\n",
+           plan_code.chosen_m, plan_code.chosen_depth, plan_code.chosen_k, plan_code.est_e_union, plan_code.expected_al,
+           plan_ar.chosen_m, plan_ar.chosen_depth, plan_ar.chosen_k, plan_ar.est_e_union, plan_ar.expected_al);
+}
+
+/* =========================================================================
+ * Test 8: Exact 48 KiB L0 LUT 0-FLOP Cold-Miss Branch Pruning on 8 GB Phones
+ * ========================================================================= */
+static void test_48k_l0_lut_cold_miss_branch_pruning(void) {
+    CHECK(sizeof(q4_wave_l0_lut_t) == 49152u, "q4_wave_l0_lut_t exact 48 KiB (49,152 B)");
+    q4_wave_l0_lut_t *lut = (q4_wave_l0_lut_t *)calloc(1u, sizeof(q4_wave_l0_lut_t));
+    CHECK(lut != NULL, "alloc 48 KiB L0 LUT");
+    if (!lut) return;
+    q4_wave_l0_lut_init(lut);
+
+    /* Mark experts [0..63] as RAM-resident (hot) and [64..255] as cold UFS spill */
+    uint64_t hot_bm[4] = { 0xFFFFFFFFFFFFFFFFULL, 0ULL, 0ULL, 0ULL };
+
+    /* Populate L0 LUT:
+     *   - Anchor (tok=10) & Branch 0 tokens (100..104): ALL route to hot experts [0..15]!
+     *   - Branch 1 tokens (200..204): route to hot experts [16..31]!
+     *   - Branch 2 tokens (300..304, low-prob tail branch): route to DISJOINT cold experts [64..103]
+     *     (40 unique cold L0 UFS misses!!). */
+    uint8_t hot_exp[8] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u };
+    q4_wave_l0_lut_update(lut, 10u, hot_exp, 8u);
+
+    int32_t toks[3][Q4_SPEC_WAVE_MAX_DRAFT];
+    float confs[3][Q4_SPEC_WAVE_MAX_DRAFT];
+    memset(toks, 0, sizeof(toks));
+    memset(confs, 0, sizeof(confs));
+
+    for (uint32_t r = 0u; r < 5u; ++r) {
+        toks[0][r] = (int32_t)(100u + r);
+        toks[1][r] = (int32_t)(200u + r);
+        toks[2][r] = (int32_t)(300u + r);
+
+        uint8_t e0[8], e1[8], e2[8];
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            e0[e] = (uint8_t)((e + r) & 15u);               /* 100% hot */
+            e1[e] = (uint8_t)(16u + ((e + r) & 15u));       /* 100% hot */
+            e2[e] = (uint8_t)(64u + r * 8u + e);            /* 40 unique COLD UFS experts! */
+        }
+        q4_wave_l0_lut_update(lut, (uint32_t)toks[0][r], e0, 8u);
+        q4_wave_l0_lut_update(lut, (uint32_t)toks[1][r], e1, 8u);
+        q4_wave_l0_lut_update(lut, (uint32_t)toks[2][r], e2, 8u);
+
+        confs[0][r] = (r == 0u) ? 0.44f : 0.90f;
+        confs[1][r] = (r == 0u) ? 0.30f : 0.88f;
+        confs[2][r] = (r == 0u) ? 0.24f : 0.88f; /* viable on 16 GB DDR, cold-UFS-heavy on 8 GB! */
+    }
+
+    uint8_t probe[8];
+    CHECK(q4_wave_l0_lut_lookup(lut, 302u, probe) && probe[0] == 80u,
+          "48 KiB L0 LUT lookup exact hit");
+    CHECK(!q4_wave_l0_lut_lookup(lut, 99999u, probe),
+          "48 KiB L0 LUT unpopulated token cleanly misses");
+
+    uint32_t lens[3] = { 5u, 5u, 5u };
+    q4_wave_dspark_cfg_t cfg8, cfg16;
+    q4_wave_dspark_cfg_default(&cfg8, false);
+    cfg8.max_k = 16u;
+    cfg8.ufs_bw_gbps = 1.80f; /* 8 GB UFS 3.1 phone */
+    cfg8.ram_hit_rate_ema = 0.55f;
+    q4_wave_dspark_cfg_default(&cfg16, true);
+
+    q4_wave_tree_plan_t pl8, pl16;
+    CHECK(q4_wave_prune_tree_l0_lut(&cfg8, lut, hot_bm, 10, 3u, lens, &toks[0][0], &confs[0][0], 2u, &pl8) == Q4_WAVE_OK,
+          "8 GB L0 LUT branch prune OK");
+    CHECK(q4_wave_prune_tree_l0_lut(&cfg16, lut, hot_bm, 10, 3u, lens, &toks[0][0], &confs[0][0], 0u, &pl16) == Q4_WAVE_OK,
+          "16 GB L0 LUT branch schedule OK");
+
+    printf("  [48K L0 LUT] 16GB kept=[%u,%u,%u] K=%u | 8GB kept=[%u,%u,%u] K=%u pruned_nodes=%u cold_l0=%u hits=%u\n",
+           pl16.kept_lens[0], pl16.kept_lens[1], pl16.kept_lens[2], pl16.chosen_k,
+           pl8.kept_lens[0], pl8.kept_lens[1], pl8.kept_lens[2], pl8.chosen_k,
+           pl8.pruned_nodes, pl8.est_l0_cold_experts, pl8.lut_hits);
+
+    CHECK(pl16.chosen_k == 16u && pl16.kept_lens[2] == 5u,
+          "16 GB RAM-resident keeps all 3 branches (K=16)");
+    CHECK(pl8.kept_lens[2] == 0u && pl8.pruned_branches >= 1u && pl8.est_l0_cold_experts == 0u,
+          "8 GB L0 LUT prunes cold-UFS-heavy Branch 2 -> 0 cold Layer-0 experts!");
+    CHECK(pl8.kept_lens[0] > 0u && pl8.kept_lens[1] > 0u && pl8.chosen_k < pl16.chosen_k,
+          "8 GB L0 LUT preserves hot Branches 0 & 1 while shrinking total K");
+    CHECK(pl8.parent[0] == Q4_WAVE_TREE_NO_PARENT && pl8.tokens[0] == 10,
+          "packed pruned tree has valid root anchor");
+
+    free(lut);
+}
+
+/* =========================================================================
+ * Test 9: Exact 0.000% TVD Multi-Branch Tree Verification Proof (200K Trials)
+ * ========================================================================= */
+static void test_exact_tree_verification_zero_tvd(void) {
+    /* 1 + 3x2 = 7-node multi-branch tree (root 0 has 3 sibling children 1, 3, 5) */
+    const uint8_t parent[7]    = { Q4_WAVE_TREE_NO_PARENT, 0u, 1u, 0u, 3u, 0u, 5u };
+    const uint8_t branch_id[7] = { Q4_WAVE_TREE_NO_PARENT, 0u, 0u, 1u, 1u, 2u, 2u };
+    const uint32_t V = 8u;
+
+    /* Non-trivial target p_root and 3 mismatched branch draft proposals q0, q1, q2 */
+    const float p_root[8] = { 0.28f, 0.22f, 0.16f, 0.12f, 0.09f, 0.06f, 0.04f, 0.03f };
+    const float q0[8]     = { 0.45f, 0.10f, 0.15f, 0.08f, 0.07f, 0.06f, 0.05f, 0.04f };
+    const float q1[8]     = { 0.05f, 0.45f, 0.20f, 0.10f, 0.06f, 0.05f, 0.05f, 0.04f };
+    const float q2[8]     = { 0.04f, 0.08f, 0.10f, 0.40f, 0.18f, 0.08f, 0.07f, 0.05f };
+
+    float target_probs[7 * 8];
+    float draft_q[7 * 8];
+    for (uint32_t n = 0u; n < 7u; ++n) {
+        memcpy(target_probs + n * V, p_root, sizeof(p_root));
+        memcpy(draft_q + n * V, p_root, sizeof(p_root));
+    }
+    memcpy(draft_q + 1u * V, q0, sizeof(q0));
+    memcpy(draft_q + 3u * V, q1, sizeof(q1));
+    memcpy(draft_q + 5u * V, q2, sizeof(q2));
+
+    const uint32_t TRIALS = 200000u;
+    q4_xoshiro128ss_t rng_d, rng_v;
+    q4_xoshiro128ss_seed(&rng_d, 0x13579BDFULL, 9u, 0u);
+    q4_xoshiro128ss_seed(&rng_v, 0x2468ACE0ULL, 9u, 1u);
+
+    uint64_t cnt_rej_q[8]  = {0};
+    uint64_t cnt_rej_0q[8] = {0};
+    uint64_t cnt_gmb[8]    = {0};
+    uint64_t acc_rej_q = 0ULL, acc_gmb = 0ULL;
+    float p_res_buf[8];
+
+    for (uint32_t t = 0u; t < TRIALS; ++t) {
+        int32_t toks_q[7] = { 0, 0, 1, 1, 2, 3, 4 };
+        toks_q[1] = q4_wave_sample_probs(q0, V, &rng_d);
+        toks_q[3] = q4_wave_sample_probs(q1, V, &rng_d);
+        toks_q[5] = q4_wave_sample_probs(q2, V, &rng_d);
+
+        q4_wave_tree_verify_out_t out;
+        /* (a) Exact multi-branch Tree Rejection Sampling WITH draft q_probs */
+        (void)q4_wave_verify_tree_exact(Q4_WAVE_SAMPLE_REJECTION, parent, toks_q, branch_id, 7u,
+                                        target_probs, draft_q, V, 0ULL, &rng_v, p_res_buf, &out);
+        if (out.emitted_len > 0u && out.emitted_tokens[0] >= 0 && (uint32_t)out.emitted_tokens[0] < V) {
+            cnt_rej_q[(uint32_t)out.emitted_tokens[0]]++;
+        }
+        if (out.n_accepted_drafts > 0u) acc_rej_q++;
+
+        /* (b) Exact multi-branch Tree Rejection Sampling WITHOUT draft q_probs (distinct sibling tokens {0,1,3}) */
+        int32_t toks_fixed[7] = { 0, 0, 2, 1, 4, 3, 5 };
+        (void)q4_wave_verify_tree_exact(Q4_WAVE_SAMPLE_REJECTION, parent, toks_fixed, branch_id, 7u,
+                                        target_probs, NULL, V, 0ULL, &rng_v, p_res_buf, &out);
+        if (out.emitted_len > 0u && out.emitted_tokens[0] >= 0 && (uint32_t)out.emitted_tokens[0] < V) {
+            cnt_rej_0q[(uint32_t)out.emitted_tokens[0]]++;
+        }
+
+        /* (c) Exact multi-branch Coupled Gumbel-Max tree verify (0 draft-q RAM!) */
+        uint64_t sseed = 0xAA000000ULL + (uint64_t)t * 37ULL;
+        (void)q4_wave_verify_tree_exact(Q4_WAVE_SAMPLE_COUPLED_GUMBEL, parent, toks_fixed, branch_id, 7u,
+                                        target_probs, NULL, V, sseed, NULL, NULL, &out);
+        if (out.emitted_len > 0u && out.emitted_tokens[0] >= 0 && (uint32_t)out.emitted_tokens[0] < V) {
+            cnt_gmb[(uint32_t)out.emitted_tokens[0]]++;
+        }
+        if (out.n_accepted_drafts > 0u) acc_gmb++;
+    }
+
+    double tvd_rq = 0.0, tvd_r0 = 0.0, tvd_g = 0.0;
+    for (uint32_t i = 0u; i < V; ++i) {
+        tvd_rq += 0.5 * fabs((double)cnt_rej_q[i]  / (double)TRIALS - (double)p_root[i]);
+        tvd_r0 += 0.5 * fabs((double)cnt_rej_0q[i] / (double)TRIALS - (double)p_root[i]);
+        tvd_g  += 0.5 * fabs((double)cnt_gmb[i]    / (double)TRIALS - (double)p_root[i]);
+    }
+    printf("  [Tree TVD-Proof 200K] TreeRej(q)=%.6f (acc=%.3f) | TreeRej(0q)=%.6f | TreeGumbel=%.6f (acc=%.3f)\n",
+           tvd_rq, (double)acc_rej_q / (double)TRIALS,
+           tvd_r0,
+           tvd_g, (double)acc_gmb / (double)TRIALS);
+    CHECK(tvd_rq < 0.004, "Multi-branch Tree Rejection (with q) TVD < 0.004");
+    CHECK(tvd_r0 < 0.004, "Multi-branch Tree Rejection (0-qRAM) TVD < 0.004");
+    CHECK(tvd_g  < 0.004, "Multi-branch Tree Coupled Gumbel-Max TVD < 0.004");
+    /* Distinct {0,1,3} children cover p[0]+p[1]+p[3] = 0.28+0.22+0.12 = 0.62 exact accept rate! */
+    CHECK(fabs((double)acc_gmb / (double)TRIALS - 0.62) < 0.006,
+          "Multi-branch Tree Coupled Gumbel-Max depth-1 accept rate matches exact sum p[c_j] = 0.62");
+
+    /* Fail-closed invalid sample_mode & NULL rng under REJECTION rejected cleanly */
+    q4_wave_tree_verify_out_t bad_out;
+    int32_t toks_chk[7] = { 0, 0, 2, 1, 4, 3, 5 };
+    CHECK(q4_wave_verify_tree_exact(99u, parent, toks_chk, branch_id, 7u,
+                                    target_probs, NULL, V, 0ULL, NULL, NULL, &bad_out)
+              == Q4_WAVE_ERR_INVALID_ARG,
+          "invalid sample_mode rejected fail-closed");
+    CHECK(q4_wave_verify_tree_exact(Q4_WAVE_SAMPLE_REJECTION, parent, toks_chk, branch_id, 7u,
+                                    target_probs, NULL, V, 0ULL, NULL, p_res_buf, &bad_out)
+              == Q4_WAVE_ERR_INVALID_ARG,
+          "REJECTION with NULL rng rejected fail-closed");
+
+    /* Regression: OOV child token (d_tok = -1) with draft_q_probs != NULL MUST NOT
+     * subtract q_c from p_res (preserves exact 0.000% TVD: 50/50 split on {0, 1}!) */
+    const uint8_t p_oov_tree[2] = { Q4_WAVE_TREE_NO_PARENT, 0u };
+    const int32_t t_oov_tree[2] = { 0, -1 };
+    const float tp_oov[2 * 4] = { 0.50f, 0.50f, 0.0f, 0.0f,  0.50f, 0.50f, 0.0f, 0.0f };
+    const float qp_oov[2 * 4] = { 1.00f, 0.00f, 0.0f, 0.0f,  1.00f, 0.00f, 0.0f, 0.0f };
+    uint32_t oov_cnt0 = 0u, oov_cnt1 = 0u;
+    float p_res_oov[4];
+    for (uint32_t it = 0u; it < 10000u; ++it) {
+        q4_wave_tree_verify_out_t oov_out;
+        int rc_o = q4_wave_verify_tree_exact(Q4_WAVE_SAMPLE_REJECTION, p_oov_tree, t_oov_tree, NULL, 2u,
+                                             tp_oov, qp_oov, 4u, 0ULL, &rng_v, p_res_oov, &oov_out);
+        if (rc_o == Q4_WAVE_OK && oov_out.emitted_len == 1u) {
+            if (oov_out.emitted_tokens[0] == 0) oov_cnt0++;
+            else if (oov_out.emitted_tokens[0] == 1) oov_cnt1++;
+        }
+    }
+    CHECK(oov_cnt0 + oov_cnt1 == 10000u &&
+              fabs((double)oov_cnt0 / 10000.0 - 0.50) < 0.025 &&
+              fabs((double)oov_cnt1 / 10000.0 - 0.50) < 0.025,
+          "OOV child token never mutates p_res (preserves exact 50/50 target distribution)");
+}
+
 int main(void) {
     printf("=== Harmony V8 Spec-Wave Host C11 Verification Suite ===\n");
     test_abi_and_rng();
@@ -853,6 +1134,9 @@ int main(void) {
     test_dspark_bigmomo_scheduler();
     test_persistent_waves_and_exits();
     test_concurrent_dsp_host_poller_tsan();
+    test_2d_footprint_and_mfd_scheduler();
+    test_48k_l0_lut_cold_miss_branch_pruning();
+    test_exact_tree_verification_zero_tvd();
     printf("SPEC WAVE HOST SUMMARY: pass=%d fail=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

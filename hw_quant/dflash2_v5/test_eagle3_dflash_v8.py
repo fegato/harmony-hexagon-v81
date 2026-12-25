@@ -362,6 +362,12 @@ class TestEagle3DFlashV8(unittest.TestCase):
                 self.assertEqual(by_name["candidate_selector.successor_codebook"]["tensor_id"], 120)
                 self.assertEqual(by_name["layers.0.mlp_conv.base_kernel"]["tensor_id"], 116)
                 self.assertEqual(by_name["layers.0.mlp_conv.kernel_projection.weight"]["tensor_id"], 117)
+                self.assertEqual(by_name["mode_embed"]["tensor_id"], e3v8.Q4_TID_DF_V8_MODE_EMBD)
+                self.assertEqual(by_name["mode_embed"]["tensor_id"], 132)
+                self.assertEqual(by_name["mode_embed"]["shape"], [3, cfg.hidden_size])
+                self.assertEqual(man["mfd_tree"]["num_modes"], 3)
+                self.assertEqual(man["mfd_tree"]["branch_depth"], 5)
+                self.assertEqual(man["mfd_tree"]["mode_embed_tid"], 132)
 
                 # Ensure w4_g64 codebook pack is strictly smaller than q8_g64
                 if cb_qt == "w4_g64":
@@ -381,7 +387,120 @@ class TestEagle3DFlashV8(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
-    def test_08_cli_selftest_and_train_codistill_v5_unbroken(self) -> None:
+    def test_08_mfd_3mode_1x3x5_tree_isolation_wta_loss_and_specialization(self) -> None:
+        # 1. Verify full-scale default mode_embed size is exact 12 KiB in FP16 ([3, 2048])
+        full_cfg = e3v8.Eagle3DFlashV8Config()
+        self.assertEqual(full_cfg.mfd_num_modes, 3)
+        self.assertEqual(full_cfg.mfd_branch_depth, 5)
+        self.assertEqual(full_cfg.mfd_num_modes * full_cfg.hidden_size * 2, 12288)
+        self.assertEqual(e3v8.Q4_TID_DF_V8_MODE_EMBD, 132)
+
+        cfg = _make_mini_cfg(block_size=16)
+        net = _init_realistic_mini_net(cfg, seed=505)
+        self.assertEqual(tuple(net.mode_embed.shape), (3, cfg.hidden_size))
+
+        # 2. Verify 1+3x5=16 tree layout & branch-isolated attention mask structure
+        layout = e3v8.build_mfd_tree_layout(3, 5)
+        self.assertEqual(layout["block_size"], 16)
+        self.assertEqual(layout["parent"], [-1, 0, 1, 2, 3, 4, 0, 6, 7, 8, 9, 0, 11, 12, 13, 14])
+        self.assertEqual(layout["depth_offsets"], [0, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5])
+        mask = e3v8.build_mfd_branch_isolated_attn_mask(ctx_len=12, n_modes=3, branch_depth=5)
+        self.assertEqual(tuple(mask.shape), (1, 1, 16, 28))
+        # Anchor attends to ctx + self only (no draft slots!)
+        self.assertTrue(bool(mask[0, 0, 0, :13].all().item()))
+        self.assertFalse(bool(mask[0, 0, 0, 13:].any().item()))
+        # Branch 0 (slots 1..5) never attends to Branch 1 (6..10) or Branch 2 (11..15)
+        self.assertFalse(bool(mask[0, 0, 1:6, 12 + 6 : 12 + 16].any().item()))
+        self.assertFalse(bool(mask[0, 0, 6:11, 12 + 1 : 12 + 6].any().item()))
+        self.assertFalse(bool(mask[0, 0, 6:11, 12 + 11 : 12 + 16].any().item()))
+        self.assertFalse(bool(mask[0, 0, 11:16, 12 + 1 : 12 + 11].any().item()))
+
+        # 3. Strict 0.000000e+00 cross-branch & future-KV non-leakage across all layers!
+        torch.manual_seed(506)
+        ctx_taps = torch.randn(40, 5, cfg.hidden_size)
+        anchor_emb = torch.randn(cfg.hidden_size)
+        mask_embs = torch.randn(3, 5, cfg.hidden_size)
+
+        with torch.no_grad():
+            kvs_base, _ = net.precompute_ctx_kv(ctx_taps)
+            out_base = net.forward_mfd_tree_b16(kvs_base, 20, anchor_emb, mask_embs)
+            self.assertEqual(tuple(out_base.fn_branches.shape), (3, 5, cfg.hidden_size))
+            self.assertEqual(tuple(out_base.conf_probs.shape), (3, 5))
+
+            # (a) Perturbing strictly future target context ctx_taps[20:] -> 0.000000e+00 diff!
+            ctx_fut = ctx_taps.clone()
+            ctx_fut[20:] += 100.0 * torch.randn_like(ctx_fut[20:])
+            kvs_fut, _ = net.precompute_ctx_kv(ctx_fut)
+            out_fut = net.forward_mfd_tree_b16(kvs_fut, 20, anchor_emb, mask_embs)
+            self.assertEqual(float((out_base.fn_branches - out_fut.fn_branches).abs().max().item()), 0.0)
+
+            # (b) Perturbing EVERY sibling branch m' -> 0.000000e+00 diff on all m != m'!
+            for pert_m in range(3):
+                m_pert = mask_embs.clone()
+                m_pert[pert_m] += 50.0 * torch.randn_like(m_pert[pert_m])
+                out_p = net.forward_mfd_tree_b16(kvs_base, 20, anchor_emb, m_pert)
+                for chk_m in range(3):
+                    diff = float((out_base.fn_branches[chk_m] - out_p.fn_branches[chk_m]).abs().max().item())
+                    if chk_m == pert_m:
+                        self.assertGreater(diff, 0.0)
+                    else:
+                        self.assertEqual(diff, 0.0, f"Cross-branch leak from mode {pert_m} -> {chk_m}")
+
+            # (c) Boundary anchor_pos=0 (empty past context) & anchor_pos > S (short ctx_kvs)
+            out_pos0 = net.forward_mfd_tree_b16(kvs_base, 0, anchor_emb, mask_embs)
+            self.assertEqual(tuple(out_pos0.fn_branches.shape), (3, 5, cfg.hidden_size))
+            self.assertTrue(bool(torch.isfinite(out_pos0.fn_branches).all().item()))
+            out_short = net.forward_mfd_tree_b16(kvs_base, 50, anchor_emb, mask_embs)
+            self.assertEqual(tuple(out_short.fn_branches.shape), (3, 5, cfg.hidden_size))
+            self.assertTrue(bool(torch.isfinite(out_short.fn_branches).all().item()))
+
+        # 4. Winner-Takes-All Mixture-Tree EAL+WTV loss convergence & gradient flow into mode_embed
+        lm_head_w = torch.randn(cfg.vocab_size, cfg.hidden_size) * 0.08
+        target_toks = torch.randint(0, cfg.vocab_size, (5,))
+        target_top_ids = torch.stack(
+            [torch.cat([target_toks[i : i + 1], torch.randint(0, cfg.vocab_size, (7,))]) for i in range(5)],
+            dim=0,
+        )
+        target_top_logits = torch.tensor([[6.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.0, -0.5]] * 5, dtype=torch.float32)
+
+        kvs_0, _ = net.precompute_ctx_kv(ctx_taps[:20])
+        m_out0 = net.forward_mfd_tree_b16(kvs_0, 16, anchor_emb, mask_embs[0, 0])
+        logits0 = F.linear(m_out0.fn_branches, lm_head_w)
+        loss_en, st_en = e3v8.compute_v8_mfd_mixture_tree_loss(
+            logits0, m_out0.conf_logits, target_toks, target_top_ids, target_top_logits,
+            is_arabic=False, arabic_weight=1.5,
+        )
+        loss_ar, st_ar = e3v8.compute_v8_mfd_mixture_tree_loss(
+            logits0, m_out0.conf_logits, target_toks, target_top_ids, target_top_logits,
+            is_arabic=True, arabic_weight=1.5,
+        )
+        self.assertAlmostEqual(st_ar["total"] / st_en["total"], 1.5, places=4)
+        self.assertAlmostEqual(sum(st_ar["responsibilities"]), 1.0, places=3)
+        self.assertIn(st_ar["winner_mode"], (0, 1, 2))
+
+        opt = torch.optim.AdamW(net.parameters(), lr=3e-3)
+        init_total = st_ar["total"]
+        init_best_eal = st_ar["best_mode_eal"]
+        last_st = st_ar
+        for _step in range(16):
+            opt.zero_grad(set_to_none=True)
+            kvs_s, _ = net.precompute_ctx_kv(ctx_taps[:20])
+            mo_s = net.forward_mfd_tree_b16(kvs_s, 16, anchor_emb, mask_embs[0, 0])
+            lg_s = F.linear(mo_s.fn_branches, lm_head_w)
+            ls, last_st = e3v8.compute_v8_mfd_mixture_tree_loss(
+                lg_s, mo_s.conf_logits, target_toks, target_top_ids, target_top_logits,
+                is_arabic=True,
+            )
+            ls.backward()
+            self.assertIsNotNone(net.mode_embed.grad)
+            self.assertTrue(bool(torch.isfinite(net.mode_embed.grad).all().item()))
+            self.assertGreater(float(net.mode_embed.grad.abs().sum().item()), 0.0)
+            opt.step()
+
+        self.assertLess(last_st["total"], init_total * 0.60)
+        self.assertGreater(last_st["best_mode_eal"], init_best_eal)
+
+    def test_09_cli_selftest_and_train_codistill_v5_unbroken(self) -> None:
         self.assertEqual(e3v8.main(["--self-test"]), 0)
         # Verify train_codistill_v5 existing CLI / Config stays 100% untouched
         c5 = tc.CodistillConfig()
