@@ -21,6 +21,7 @@
 #define _GNU_SOURCE
 #include "q4_runtime.h"
 #include "thermal_guard.h"
+#include "../dsp/q4_smmu_quarantine.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -54,6 +55,11 @@
 #define EC_SEG_PROB       1u   /* SLRU probationary */
 #define EC_SEG_PROT       2u   /* SLRU protected */
 #define EC_SEG_PINNED     3u   /* Startup profile-pinned */
+#define EC_SEG_DETACHED   4u   /* P0-1: Backing DMA-BUF chunk unmapped/freed via elastic shrink */
+
+#define EC_CHUNK_ACTIVE      0u
+#define EC_CHUNK_SHRUNK      1u
+#define EC_CHUNK_QUARANTINED 2u
 
 #define EC_TASK_UFS_TO_T1  0u   /* Cold UFS O_DIRECT pread -> Tier-1 slot */
 #define EC_TASK_T2_TO_T1   1u   /* Warm host RAM memcpy -> Tier-1 slot (zero UFS!) */
@@ -114,8 +120,23 @@ typedef struct ec_slot {
     uint32_t next;
 } ec_slot_t;
 
+typedef struct ec_t2_chunk {
+    q4_rpc_chunk_desc_t desc;
+    size_t              orig_size_bytes;    /* Usable T2 slot span (keep_b if d05_stg carved) */
+    size_t              backing_size_bytes; /* Full underlying DMA-BUF slab size (>= orig_size_bytes) */
+    uint32_t            orig_region_id;
+    uint32_t            first_slot;
+    uint32_t            slot_count;
+    uint8_t             state;       /* EC_CHUNK_* */
+    uint8_t             is_dmabuf;
+    uint8_t             is_ext40;
+    uint8_t             is_base;
+} ec_t2_chunk_t;
+
 typedef struct ec_t2_slot {
     uint32_t t2_id;
+    uint32_t chunk_idx;        /* P0-1: Owning t2_chunks[chunk_idx] */
+    uint32_t chunk_offset;     /* P0-1: Byte offset inside chunk for O(1) regrow re-binding */
     uint32_t region_id;        /* #417: owning 40-bit Q4_RGN_EXPERT_CACHE region index */
     int32_t  dmabuf_fd;        /* >=0 when backed by dma40 rpcmem_alloc2, else -1 (heap) */
     uint32_t stride_bytes;
@@ -240,9 +261,17 @@ struct q4_expert_cache {
     ec_class_t       t2_cls[EC_MAX_CLASSES];
     ec_t2_slot_t    *t2_slots;
     uint32_t         t2_total;
+    uint32_t         t2_active_slots;  /* P0-1: live non-detached Tier-2 slots */
     uint32_t         t2_used;
     uint32_t         t2_pinned;        /* #417: 100%-RAM pinned 40-bit T2 dma40 slots */
     _Atomic uint32_t *t2_ready;
+    /* P0-1: Chunk-paged DMA-BUF growth pool metadata + SMMU quarantine guard */
+    ec_t2_chunk_t         t2_chunks[Q4_MAX_MEM_REGIONS];
+    uint32_t              n_t2_chunks;
+    uint32_t              t2_base_chunks;
+    q4_ecache_chunk_ops_t chunk_ops;
+    q4_smmu_quarantine_t  smmu_q;
+    uint64_t              stat_elastic_dmabuf_bytes;
     /* Active Tier-1 & 40-bit VA Tier-2 slots pinned while DSP drains the current miss wave */
     uint32_t         t1_wave_pins[Q4_MAX_MISSES_PER_LAYER];
     uint32_t         n_t1_wave_pins;
@@ -530,6 +559,7 @@ static inline bool t1_slot_busy_dsp(const q4_expert_cache_t *ec, uint32_t sid) {
 }
 
 static inline bool t2_slot_busy_dsp(const q4_expert_cache_t *ec, uint32_t tid) {
+    if (ec->t2_slots[tid].seg == EC_SEG_DETACHED) return true;
     if (ec->t2_slots[tid].in_flight > 0) return true;
     if (ec->t2_slots[tid].needs_dmabuf_sync) return true;
     if (ec->t2_slots[tid].seg == EC_SEG_PINNED) return true;
@@ -1318,6 +1348,7 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
     ec->last_layer_id      = UINT32_MAX;
     ec->prefill_cold_admit = true;
     q4_d05_hot_gate_init(&ec->d05_hot_gate);
+    q4_smmu_quarantine_init(&ec->smmu_q);
 
     ec->locs       = (q4_expert_loc_t *)malloc(ec->num_experts_total * sizeof(q4_expert_loc_t));
     ec->key_to_t1  = (uint32_t *)malloc(ec->num_experts_total * sizeof(uint32_t));
@@ -1767,8 +1798,11 @@ uint32_t q4_ecache_attach_tier2(q4_expert_cache_t *ec,
 
     uint32_t cur = 0;
     uint64_t rem_t2_bytes = tot_b;
+    const uint32_t rec_chunks = (num_t2_chunks <= Q4_MAX_MEM_REGIONS) ? num_t2_chunks : Q4_MAX_MEM_REGIONS;
+    memset(ec->t2_chunks, 0, sizeof(ec->t2_chunks));
     for (uint32_t ch = 0; ch < num_t2_chunks; ch++) {
         const q4_rpc_chunk_desc_t *cd = &t2_chunks[ch];
+        const uint32_t ch_first_slot = cur;
         size_t mis = (size_t)((uintptr_t)cd->host_ptr & 4095u);
         size_t off = mis ? (4096u - mis) : 0u;
         /* #850: Proportional per-chunk striping across ALL size classes (FIFO push_back)!
@@ -1795,7 +1829,8 @@ uint32_t q4_ecache_attach_tier2(q4_expert_cache_t *ec,
                 if (ch_quota[ci] > 0u && rem[ci] > 0u &&
                     off + st <= cd->size_bytes && cur < max_p) {
                     ec_t2_slot_t *s = &ec->t2_slots[cur];
-                    s->t2_id = cur; s->region_id = cd->region_id;
+                    s->t2_id = cur; s->chunk_idx = ch; s->chunk_offset = (uint32_t)off;
+                    s->region_id = cd->region_id;
                     s->dmabuf_fd = cd->dmabuf_fd; s->stride_bytes = st;
                     s->host_ptr = cd->host_ptr + off;
                     s->dsp_addr = cd->dsp_addr ? (cd->dsp_addr + off) : 0ULL;
@@ -1811,7 +1846,8 @@ uint32_t q4_ecache_attach_tier2(q4_expert_cache_t *ec,
                     uint32_t st = ec->t2_cls[ci].stride_bytes;
                     if (rem[ci] > 0u && off + st <= cd->size_bytes && cur < max_p) {
                         ec_t2_slot_t *s = &ec->t2_slots[cur];
-                        s->t2_id = cur; s->region_id = cd->region_id;
+                        s->t2_id = cur; s->chunk_idx = ch; s->chunk_offset = (uint32_t)off;
+                        s->region_id = cd->region_id;
                         s->dmabuf_fd = cd->dmabuf_fd; s->stride_bytes = st;
                         s->host_ptr = cd->host_ptr + off;
                         s->dsp_addr = cd->dsp_addr ? (cd->dsp_addr + off) : 0ULL;
@@ -1828,7 +1864,8 @@ uint32_t q4_ecache_attach_tier2(q4_expert_cache_t *ec,
                     uint32_t st = ec->t2_cls[ci].stride_bytes;
                     if (off + st <= cd->size_bytes && cur < max_p) {
                         ec_t2_slot_t *s = &ec->t2_slots[cur];
-                        s->t2_id = cur; s->region_id = cd->region_id;
+                        s->t2_id = cur; s->chunk_idx = ch; s->chunk_offset = (uint32_t)off;
+                        s->region_id = cd->region_id;
                         s->dmabuf_fd = cd->dmabuf_fd; s->stride_bytes = st;
                         s->host_ptr = cd->host_ptr + off;
                         s->dsp_addr = cd->dsp_addr ? (cd->dsp_addr + off) : 0ULL;
@@ -1842,6 +1879,19 @@ uint32_t q4_ecache_attach_tier2(q4_expert_cache_t *ec,
                 }
             }
         }
+        if (ch < rec_chunks) {
+            ec_t2_chunk_t *ck = &ec->t2_chunks[ch];
+            ck->desc               = *cd;
+            ck->orig_size_bytes    = cd->size_bytes;
+            ck->backing_size_bytes = cd->size_bytes;
+            ck->orig_region_id     = cd->region_id;
+            ck->first_slot         = ch_first_slot;
+            ck->slot_count         = cur - ch_first_slot;
+            ck->state              = EC_CHUNK_ACTIVE;
+            ck->is_dmabuf          = (cd->dmabuf_fd >= 0) ? 1u : 0u;
+            ck->is_ext40           = q4_va_is_ext40(cd->dsp_addr) ? 1u : 0u;
+            ck->is_base            = (ch == 0u && rec_chunks > 1u) ? 1u : 0u;
+        }
         rem_t2_bytes = (rem_t2_bytes > cd->size_bytes) ? (rem_t2_bytes - cd->size_bytes) : 0ULL;
     }
     ec->t2_ready = NULL;
@@ -1852,6 +1902,9 @@ uint32_t q4_ecache_attach_tier2(q4_expert_cache_t *ec,
             free(ec->t2_slots);
             ec->t2_slots = NULL;
             ec->t2_total = 0u;
+            ec->t2_active_slots = 0u;
+            ec->n_t2_chunks = 0u;
+            ec->t2_base_chunks = 0u;
             for (uint32_t c = 0; c < ec->num_classes; c++) {
                 ec->t2_cls[c].free_list.head = ec->t2_cls[c].free_list.tail = EC_INVALID_SLOT;
                 ec->t2_cls[c].free_list.count = 0u;
@@ -1868,7 +1921,10 @@ uint32_t q4_ecache_attach_tier2(q4_expert_cache_t *ec,
         }
         for (uint32_t i = 0; i < cur; i++) atomic_init(&ec->t2_ready[i], 0u);
     }
-    ec->t2_total = cur;
+    ec->t2_total        = cur;
+    ec->t2_active_slots = cur;
+    ec->n_t2_chunks     = rec_chunks;
+    ec->t2_base_chunks  = (rec_chunks > 1u) ? 1u : 0u;
     for (uint32_t c = 0; c < ec->num_classes; c++) {
         ec->t2_cls[c].prot_cap = (ec->t2_cls[c].total_slots * 3u) / 4u;
     }
@@ -2941,10 +2997,10 @@ static int promote_d05_stg_locked(q4_expert_cache_t *ec, uint32_t g,
     if (u_is_t2) {
         ec_t2_slot_t *ts = &ec->t2_slots[u_slot];
         if (q4_va_is_ext40(ts->dsp_addr) && q4_va_is_ext40(stg->dsp_addr) &&
+            ts->dmabuf_fd == stg->dmabuf_fd &&
             ts->stride_bytes == stg->stride_bytes) {
-            /* #965/#1038: TRUE O(1) BACKING POINTER SWAP across all exact-matched size
-             * classes (t2/t3/t4 on V5-A & single-class V4: 0 B copy, 0 UFS, preserves
-             * staging class distribution forever!). Defers sync to layer's coalesced flush. */
+            /* #965/#1038 + P0-1: TRUE O(1) BACKING POINTER SWAP within the same DMA-BUF FD
+             * (prevents cross-chunk FD aliasing across independently unmapped growth chunks!). */
             uint32_t tmp_rgn = ts->region_id;
             int32_t  tmp_fd  = ts->dmabuf_fd;
             uint32_t tmp_st  = ts->stride_bytes;
@@ -5421,7 +5477,8 @@ static bool ec_can_fit_all_locked(const q4_expert_cache_t *ec) {
     uint32_t t2_va_cls[EC_MAX_CLASSES] = {0};
     if (use_t2_va) {
         for (uint32_t tid = 0; tid < ec->t2_total; tid++) {
-            if (ec->t2_slots[tid].dsp_addr != 0ULL) {
+            if (ec->t2_slots[tid].seg != EC_SEG_DETACHED &&
+                ec->t2_slots[tid].dsp_addr != 0ULL) {
                 t2_va_cls[ec->t2_slots[tid].size_class]++;
             }
         }
@@ -5495,7 +5552,8 @@ uint32_t q4_ecache_layer_wave_cap(const q4_expert_cache_t *ec, uint32_t layer_id
     if (use_t2_va) {
         for (uint32_t tid = 0u; tid < ec->t2_total; tid++) {
             const ec_t2_slot_t *ts = &ec->t2_slots[tid];
-            if (ts->seg != EC_SEG_PINNED && q4_va_is_ext40(ts->dsp_addr) &&
+            if (ts->seg != EC_SEG_PINNED && ts->seg != EC_SEG_DETACHED &&
+                q4_va_is_ext40(ts->dsp_addr) &&
                 ts->size_class < ec->num_classes) {
                 t2_dyn[ts->size_class]++;
             }
@@ -5812,7 +5870,7 @@ void q4_ecache_get_stats(const q4_expert_cache_t *ec, q4_expert_cache_stats_t *o
     out->total_slots       = ec->t1_total;
     out->used_slots        = ec->t1_used;
     out->pinned_slots      = ec->t1_pinned + ec->t2_pinned;
-    out->t2_total_slots    = ec->t2_total;
+    out->t2_total_slots    = ec->t2_active_slots;
     out->t2_used_slots     = ec->t2_used;
     out->num_layers        = ec->num_layers;
     out->experts_per_layer = ec->experts_per_layer;
@@ -6736,6 +6794,23 @@ uint32_t q4_ecache_attach_d05_staging(q4_expert_cache_t *ec,
         atomic_init(&s->state_gen, ec_stg_pack(1u, EC_STG_FREE));
         atomic_init(&s->expire_flag, 0u);
     }
+    /* P0-1: If D0.5 staging was tail-carved from an attached T2 DMA-BUF chunk (same fd),
+     * extend that chunk's backing_size_bytes to cover the full [dsp_addr, stg_end) VA span
+     * so emergency min_base_chunks==0 shrink/quarantine protects & accounts the entire slab! */
+    if (stg_chunk->dmabuf_fd >= 0) {
+        for (uint32_t ch = 0u; ch < ec->n_t2_chunks; ch++) {
+            ec_t2_chunk_t *ck = &ec->t2_chunks[ch];
+            if (ck->desc.dmabuf_fd == stg_chunk->dmabuf_fd &&
+                stg_chunk->dsp_addr >= ck->desc.dsp_addr) {
+                const uint64_t end_off = (stg_chunk->dsp_addr - ck->desc.dsp_addr) +
+                                         (uint64_t)stg_chunk->size_bytes;
+                if (end_off > (uint64_t)ck->backing_size_bytes && end_off <= (uint64_t)SIZE_MAX) {
+                    ck->backing_size_bytes = (size_t)end_off;
+                }
+                break;
+            }
+        }
+    }
     pthread_mutex_unlock(&ec->mu);
     return n_fit;
 }
@@ -7149,24 +7224,215 @@ bool q4_ecache_d05_poll(q4_expert_cache_t *ec) {
     return true;
 }
 
-/* #1541 V2.2-2: Elastic ~10 ms Tier-2 warm host-RAM shrink/reclaim via madvise(MADV_DONTNEED).
- * Drains in-flight prefetch, evicts unpinned anonymous host-RAM Tier-2 slots (preserving
- * immutable Tier-1/model weights & pinned slots), and returns physical pages to the kernel
- * without munmap/realloc so subsequent demand-faults work seamlessly after reclaim! */
-uint64_t q4_ecache_elastic_shrink(q4_expert_cache_t *ec, uint32_t *out_slots_evicted) {
-    if (out_slots_evicted) *out_slots_evicted = 0u;
-    if (!ec) return 0ULL;
+/* ============================================================================
+ * P0-1: Real DMA-BUF Chunk-Paged Elastic Shrink & Regrow w/ SMMU Quarantine
+ *   - Fixes the verified gap where q4_ecache_elastic_shrink() skipped all
+ *     dmabuf_fd >= 0 slabs (0 B reclaimed on SM8850 v81 dma40!).
+ *   - Drains prefetch/D0.5/wave-pins, detaches LIFO tail growth chunks, clears
+ *     sh_lookup[]/sh_slots[] + lowers n_pinned_slots BEFORE unmap (dsb osh),
+ *     then invokes caller-bound HAP_MEM_UNMAP + fastrpc_munmap + rpcmem_free
+ *     strictly outside ec->mu.
+ *   - On any unmap failure: quarantines (fd, dsp_va, len) in q4_smmu_quarantine_t,
+ *     skips rpcmem_free (zero CDSP SMMU SSR!), and retries reclaim safely later.
+ * ============================================================================ */
 
-    q4_ecache_drain_prefetch(ec);
-    uint64_t madv_bytes = 0ULL;
-    uint32_t evicted = 0u;
-    const size_t ps = q4_page_align_bytes();
+void q4_ecache_set_chunk_ops(q4_expert_cache_t *ec, const q4_ecache_chunk_ops_t *ops) {
+    if (!ec) return;
+    pthread_mutex_lock(&ec->mu);
+    if (ops) ec->chunk_ops = *ops;
+    else     memset(&ec->chunk_ops, 0, sizeof(ec->chunk_ops));
+    pthread_mutex_unlock(&ec->mu);
+}
+
+void q4_ecache_set_base_chunks(q4_expert_cache_t *ec, uint32_t base_chunks) {
+    if (!ec) return;
+    pthread_mutex_lock(&ec->mu);
+    if (base_chunks > ec->n_t2_chunks) base_chunks = ec->n_t2_chunks;
+    ec->t2_base_chunks = base_chunks;
+    for (uint32_t ch = 0u; ch < ec->n_t2_chunks; ch++) {
+        ec->t2_chunks[ch].is_base = (ch < base_chunks) ? 1u : 0u;
+    }
+    pthread_mutex_unlock(&ec->mu);
+}
+
+void q4_ecache_detach_gpu(q4_expert_cache_t *ec) {
+    if (!ec) return;
+    pthread_mutex_lock(&ec->mu);
+    q4_tier2_gpu_t *gpu = ec->t2_gpu;
+    ec->t2_gpu = NULL;
+    atomic_store_explicit(&ec->t2_gpu_iocoherent, false, memory_order_release);
+    pthread_mutex_unlock(&ec->mu);
+    if (gpu) {
+        q4_tier2_gpu_destroy(gpu);
+    }
+}
+
+uint32_t q4_ecache_smmu_quarantine_count(const q4_expert_cache_t *ec) {
+    if (!ec) return 0u;
+    q4_expert_cache_t *m = (q4_expert_cache_t *)ec;
+    pthread_mutex_lock(&m->mu);
+    uint32_t cnt = m->smmu_q.active_count;
+    pthread_mutex_unlock(&m->mu);
+    return cnt;
+}
+
+uint32_t q4_ecache_active_t2_chunks(const q4_expert_cache_t *ec) {
+    if (!ec) return 0u;
+    q4_expert_cache_t *m = (q4_expert_cache_t *)ec;
+    pthread_mutex_lock(&m->mu);
+    uint32_t cnt = 0u;
+    for (uint32_t ch = 0u; ch < m->n_t2_chunks; ch++) {
+        if (m->t2_chunks[ch].state == EC_CHUNK_ACTIVE) cnt++;
+    }
+    pthread_mutex_unlock(&m->mu);
+    return cnt;
+}
+
+void q4_ecache_set_t2_chunk_backing_size(q4_expert_cache_t *ec,
+                                         uint32_t chunk_idx,
+                                         size_t backing_size_bytes) {
+    if (!ec) return;
+    pthread_mutex_lock(&ec->mu);
+    if (chunk_idx < ec->n_t2_chunks &&
+        backing_size_bytes >= ec->t2_chunks[chunk_idx].orig_size_bytes) {
+        ec->t2_chunks[chunk_idx].backing_size_bytes = backing_size_bytes;
+    }
+    pthread_mutex_unlock(&ec->mu);
+}
+
+void q4_ecache_quarantine_t2_chunk(q4_expert_cache_t *ec,
+                                   uint32_t chunk_idx,
+                                   int32_t fd,
+                                   uint64_t dsp_va,
+                                   size_t len,
+                                   int32_t unmap_rc,
+                                   bool is_ext40) {
+    if (!ec) return;
+    pthread_mutex_lock(&ec->mu);
+    (void)q4_smmu_quarantine_add(&ec->smmu_q, fd, dsp_va, (uint64_t)len,
+                                 unmap_rc ? unmap_rc : -1,
+                                 is_ext40 ? 1u : 0u);
+    if (chunk_idx < ec->n_t2_chunks) {
+        ec_t2_chunk_t *ck = &ec->t2_chunks[chunk_idx];
+        ck->state           = EC_CHUNK_QUARANTINED;
+        ck->desc.host_ptr   = NULL;
+        ck->desc.dsp_addr   = dsp_va;
+        ck->desc.dmabuf_fd  = fd;
+        ck->desc.size_bytes = len;
+    }
+    ec->elastic_shrunk = true;
+    pthread_mutex_unlock(&ec->mu);
+}
+
+bool q4_ecache_is_elastic_shrunk(const q4_expert_cache_t *ec) {
+    if (!ec) return false;
+    q4_expert_cache_t *m = (q4_expert_cache_t *)ec;
+    pthread_mutex_lock(&m->mu);
+    bool shrunk = m->elastic_shrunk;
+    pthread_mutex_unlock(&m->mu);
+    return shrunk;
+}
+
+typedef struct ec_quarantine_probe_item {
+    int32_t  fd;
+    uint64_t dsp_va;
+    uint64_t len;
+    uint8_t  is_ext40;
+    int      rc;
+} ec_quarantine_probe_item_t;
+
+typedef struct ec_quarantine_apply_ctx {
+    const ec_quarantine_probe_item_t *items;
+    uint32_t                          count;
+} ec_quarantine_apply_ctx_t;
+
+static int ec_quarantine_apply_cb(void *user, int32_t fd, uint64_t dsp_va,
+                                  uint64_t len, uint8_t is_ext40) {
+    const ec_quarantine_apply_ctx_t *ctx = (const ec_quarantine_apply_ctx_t *)user;
+    if (!ctx || !ctx->items) return -1;
+    for (uint32_t i = 0u; i < ctx->count; i++) {
+        const ec_quarantine_probe_item_t *it = &ctx->items[i];
+        if (it->fd == fd && it->dsp_va == dsp_va &&
+            it->len == len && it->is_ext40 == is_ext40) {
+            return it->rc;
+        }
+    }
+    return -1;
+}
+
+/* Retry previously quarantined SMMU unmaps strictly OUTSIDE ec->mu (zero blocking under lock). */
+static uint32_t ec_retry_smmu_quarantine(q4_expert_cache_t *ec) {
+    if (!ec) return 0u;
+    ec_quarantine_probe_item_t items[Q4_SMMU_QUARANTINE_CAP];
+    uint32_t n_items = 0u;
+    q4_ecache_chunk_ops_t ops;
 
     pthread_mutex_lock(&ec->mu);
+    ops = ec->chunk_ops;
+    if (!ops.reclaim_quarantined || ec->smmu_q.active_count == 0u) {
+        pthread_mutex_unlock(&ec->mu);
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < Q4_SMMU_QUARANTINE_CAP; i++) {
+        const q4_smmu_quarantine_entry_t *e = &ec->smmu_q.slots[i];
+        if (!e->active) continue;
+        items[n_items].fd       = e->fd;
+        items[n_items].dsp_va   = e->dsp_va;
+        items[n_items].len      = e->len;
+        items[n_items].is_ext40 = e->is_ext40;
+        items[n_items].rc       = -1;
+        n_items++;
+    }
+    pthread_mutex_unlock(&ec->mu);
+
+    if (n_items == 0u) return 0u;
+    for (uint32_t i = 0u; i < n_items; i++) {
+        items[i].rc = ops.reclaim_quarantined(ops.user, items[i].fd,
+                                              items[i].dsp_va, items[i].len,
+                                              items[i].is_ext40);
+    }
+
+    ec_quarantine_apply_ctx_t actx = { items, n_items };
+    pthread_mutex_lock(&ec->mu);
+    uint32_t recovered = q4_smmu_quarantine_try_reclaim(&ec->smmu_q,
+                                                        ec_quarantine_apply_cb,
+                                                        &actx);
+    if (recovered > 0u) {
+        for (uint32_t ch = 0u; ch < ec->n_t2_chunks; ch++) {
+            ec_t2_chunk_t *ck = &ec->t2_chunks[ch];
+            if (ck->state != EC_CHUNK_QUARANTINED) continue;
+            const size_t full_sz = (ck->backing_size_bytes >= ck->orig_size_bytes)
+                                 ? ck->backing_size_bytes : ck->orig_size_bytes;
+            if (!q4_smmu_quarantine_is_fd_blocked(&ec->smmu_q, ck->desc.dmabuf_fd) &&
+                !q4_smmu_quarantine_is_va_blocked(&ec->smmu_q, ck->desc.dsp_addr,
+                                                  (uint64_t)full_sz)) {
+                ck->state           = EC_CHUNK_SHRUNK;
+                ck->desc.host_ptr   = NULL;
+                ck->desc.dsp_addr   = 0ULL;
+                ck->desc.dmabuf_fd  = -1;
+                ck->desc.size_bytes = 0u;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ec->mu);
+    return recovered;
+}
+
+typedef struct ec_unmap_plan_item {
+    uint32_t            chunk_idx;
+    q4_rpc_chunk_desc_t desc;
+    size_t              backing_size_bytes;
+    bool                is_ext40;
+} ec_unmap_plan_item_t;
+
+/* Helper: advise MADV_DONTNEED on anonymous host-RAM T2 slots (dmabuf_fd < 0). Caller holds ec->mu. */
+static uint64_t ec_shrink_anon_madvise_locked(q4_expert_cache_t *ec, uint32_t *io_evicted) {
+    uint64_t madv_bytes = 0ULL;
+    const size_t ps = q4_page_align_bytes();
     for (uint32_t i = 0u; i < ec->t2_total; i++) {
         ec_t2_slot_t *s = &ec->t2_slots[i];
-        /* Only advise anonymous host-RAM slabs (dmabuf_fd < 0), never DMA-BUF / rpcmem or pinned */
-        if (s->dmabuf_fd >= 0 || s->in_flight > 0u || s->seg == EC_SEG_PINNED) continue;
+        if (s->dmabuf_fd >= 0 || s->in_flight > 0u ||
+            s->seg == EC_SEG_PINNED || s->seg == EC_SEG_DETACHED) continue;
 
         uint32_t ci = (uint32_t)s->size_class;
         if (s->expert_key != EC_INVALID_KEY && ci < ec->num_classes) {
@@ -7198,7 +7464,7 @@ uint64_t q4_ecache_elastic_shrink(q4_expert_cache_t *ec, uint32_t *out_slots_evi
             }
             t2l_push_back(ec->t2_slots, &tcl->free_list, i);
             if (ec->t2_used > 0u) ec->t2_used--;
-            evicted++;
+            if (io_evicted) (*io_evicted)++;
         }
 
         if (s->seg == EC_SEG_NONE && s->expert_key == EC_INVALID_KEY &&
@@ -7217,20 +7483,457 @@ uint64_t q4_ecache_elastic_shrink(q4_expert_cache_t *ec, uint32_t *out_slots_evi
 #endif
         }
     }
-    ec->elastic_shrunk = true;
-    ec->stat_elastic_shrinks++;
-    ec->stat_elastic_madvise_bytes += madv_bytes;
+    return madv_bytes;
+}
+
+uint64_t q4_ecache_elastic_shrink_dmabuf(q4_expert_cache_t *ec,
+                                         uint64_t target_reclaim_bytes,
+                                         uint32_t min_base_chunks,
+                                         q4_ecache_elastic_dmabuf_result_t *out) {
+    q4_ecache_elastic_dmabuf_result_t res;
+    memset(&res, 0, sizeof(res));
+    if (!ec) {
+        if (out) *out = res;
+        return 0ULL;
+    }
+
+    /* 1. Drain all background prefetch, D0.5 staging, wave pins & GPU DMA-BUF refs first! */
+    q4_ecache_d05_cancel_all(ec);
+    q4_ecache_drain_prefetch(ec);
+    q4_ecache_release_dma40_pins(ec);
+    q4_ecache_detach_gpu(ec);
+
+    /* 2. Retry any previously quarantined SMMU unmaps safely outside ec->mu */
+    res.chunks_quarantine_recovered = ec_retry_smmu_quarantine(ec);
+
+    ec_unmap_plan_item_t plan[Q4_MAX_MEM_REGIONS];
+    uint32_t n_plan = 0u;
+    uint64_t planned_bytes = 0ULL;
+    q4_ecache_chunk_ops_t ops;
+
+    pthread_mutex_lock(&ec->mu);
+    ops = ec->chunk_ops;
+    res.chunks_total = ec->n_t2_chunks;
+
+    /* 2b. Reclaim any anonymous host-RAM Tier-2 slots (dmabuf_fd < 0) via MADV_DONTNEED */
+    if (ec->t2_slots && ec->t2_total > 0u) {
+        res.madvise_bytes_reclaimed = ec_shrink_anon_madvise_locked(ec, &res.slots_evicted);
+        if (res.madvise_bytes_reclaimed > 0ULL) {
+            ec->stat_elastic_madvise_bytes += res.madvise_bytes_reclaimed;
+            ec->elastic_shrunk = true;
+        }
+    }
+
+    if (!ops.unmap_and_free_chunk || ec->n_t2_chunks == 0u || !ec->t2_slots) {
+        for (uint32_t ch = 0u; ch < ec->n_t2_chunks; ch++) {
+            if (ec->t2_chunks[ch].state == EC_CHUNK_ACTIVE) res.chunks_active++;
+        }
+        res.base_chunks_kept = (min_base_chunks <= res.chunks_active)
+                             ? min_base_chunks : res.chunks_active;
+        ec->elastic_shrunk = true;
+        ec->stat_elastic_shrinks++;
+        pthread_mutex_unlock(&ec->mu);
+        if (out) *out = res;
+        return res.madvise_bytes_reclaimed;
+    }
+
+    if (min_base_chunks > ec->n_t2_chunks) min_base_chunks = ec->n_t2_chunks;
+
+    /* 3. Walk tail growth chunks in strict LIFO order [n_t2_chunks - 1 .. min_base_chunks] */
+    for (uint32_t rev = ec->n_t2_chunks; rev > min_base_chunks; rev--) {
+        if (target_reclaim_bytes > 0ULL && planned_bytes >= target_reclaim_bytes) break;
+        const uint32_t ch = rev - 1u;
+        ec_t2_chunk_t *ck = &ec->t2_chunks[ch];
+        if (ck->state != EC_CHUNK_ACTIVE || !ck->is_dmabuf ||
+            !ck->desc.host_ptr || ck->desc.size_bytes == 0u) {
+            continue;
+        }
+
+        const uint32_t s_lo = ck->first_slot;
+        const uint32_t s_hi = (s_lo + ck->slot_count <= ec->t2_total)
+                            ? (s_lo + ck->slot_count) : ec->t2_total;
+
+        /* Safety pre-check: refuse unmap if ANY slot in chunk is still in_flight or DSP-referenced */
+        bool busy = false;
+        for (uint32_t tid = s_lo; tid < s_hi; tid++) {
+            const ec_t2_slot_t *s = &ec->t2_slots[tid];
+            if (s->in_flight > 0u) { busy = true; break; }
+            if (ec->sh_slots && ec->t1_total + tid < ec->sh_max_slots) {
+                if (__atomic_load_n(&ec->sh_slots[ec->t1_total + tid].ref_count,
+                                    __ATOMIC_ACQUIRE) > 0u) {
+                    busy = true;
+                    break;
+                }
+            }
+        }
+        if (busy) {
+            res.chunks_skipped_busy++;
+            continue;
+        }
+
+        /* Detach every slot backed by chunk ch and clear sh_lookup[] + sh_slots[] BEFORE unmap */
+        const int32_t ck_fd = ck->desc.dmabuf_fd;
+        for (uint32_t tid = s_lo; tid < s_hi; tid++) {
+            ec_t2_slot_t *s = &ec->t2_slots[tid];
+            if (s->seg == EC_SEG_DETACHED) continue;
+            uint32_t ci = (uint32_t)s->size_class;
+            if (ci < ec->num_classes) {
+                ec_class_t *tcl = &ec->t2_cls[ci];
+                if (s->seg == EC_SEG_NONE) {
+                    t2l_remove(ec->t2_slots, &tcl->free_list, tid);
+                } else if (s->seg == EC_SEG_PROB) {
+                    t2l_remove(ec->t2_slots, &tcl->prob, tid);
+                } else if (s->seg == EC_SEG_PROT) {
+                    t2l_remove(ec->t2_slots, &tcl->prot, tid);
+                } else if (s->seg == EC_SEG_PINNED) {
+                    if (ec->t2_pinned > 0u) ec->t2_pinned--;
+                    if (tcl->pinned_slots > 0u) tcl->pinned_slots--;
+                }
+                if (tcl->total_slots > 0u) tcl->total_slots--;
+                tcl->prot_cap = (tcl->total_slots * 3u) / 4u;
+            }
+            if (s->expert_key != EC_INVALID_KEY) {
+                uint32_t key = s->expert_key;
+                if (key < ec->num_experts_total && ec->key_to_t2 && ec->key_to_t2[key] == tid) {
+                    ec->key_to_t2[key] = EC_INVALID_SLOT;
+                }
+                if (ec->sh_lookup && key < ec->num_experts_total) {
+                    uint32_t sh_id = ec->t1_total + tid;
+                    if (sh_id < ec->sh_max_slots &&
+                        __atomic_load_n(&ec->sh_lookup[key], __ATOMIC_ACQUIRE) == sh_id) {
+                        __atomic_store_n(&ec->sh_lookup[key], Q4_SLOT_INVALID, __ATOMIC_RELEASE);
+                    }
+                }
+                if (ec->t2_used > 0u) ec->t2_used--;
+                res.slots_evicted++;
+            }
+            if (ec->sh_slots && ec->t1_total + tid < ec->sh_max_slots) {
+                q4_exp_slot_t *ds = &ec->sh_slots[ec->t1_total + tid];
+                ds->packed_key = 0xFFFFFFFFu;
+                ds->dsp_vaddr  = 0ULL;
+                ds->byte_size  = 0u;
+                ds->generation++;
+                __atomic_store_n(&ds->state, Q4_SLOT_EMPTY, __ATOMIC_RELEASE);
+            }
+            if (ec->t2_ready) {
+                atomic_store_explicit(&ec->t2_ready[tid], 0u, memory_order_release);
+            }
+            s->expert_key        = EC_INVALID_KEY;
+            s->seg               = EC_SEG_DETACHED;
+            s->host_ptr          = NULL;
+            s->dsp_addr          = 0ULL;
+            s->dmabuf_fd         = -1;
+            s->prefetched        = 0u;
+            s->cold_admit        = 0u;
+            s->needs_dmabuf_sync = 0u;
+            s->sh_pub_queued     = 0u;
+            s->freq              = 0u;
+            s->decay_score       = 0.0;
+            if (ec->t2_active_slots > 0u) ec->t2_active_slots--;
+            res.slots_detached++;
+        }
+
+        /* If D0.5 staging ring shares this chunk's DMA-BUF FD, disable D0.5 staging safely */
+        for (uint32_t g = 0u; g < ec->d05_stg_count; g++) {
+            if (ec->d05_stg[g].dmabuf_fd == ck_fd) {
+                ec->d05_stg_count = 0u;
+                atomic_store_explicit(&ec->d05_active_slots, 0u, memory_order_release);
+                memset(ec->d05_stg, 0, sizeof(ec->d05_stg));
+                break;
+            }
+        }
+
+        /* Drop all_slots_pinned fast-path AND unpin surviving T1/T2 slots to EC_SEG_PROT
+         * so post-shrink demand misses for evicted experts can evict/reload cleanly via SLRU
+         * (while keeping all surviving experts hot & resident in RAM with 0 data loss!). */
+        if (ec->all_experts_pinned || ec->t1_pinned > 0u || ec->t2_pinned > 0u) {
+            for (uint32_t sid = 0u; sid < ec->t1_total; sid++) {
+                ec_slot_t *s1 = &ec->t1_slots[sid];
+                if (s1->seg != EC_SEG_PINNED) continue;
+                uint32_t ci1 = (uint32_t)s1->size_class;
+                s1->seg = EC_SEG_PROT;
+                if (ci1 < ec->num_classes) {
+                    t1l_push_front(ec->t1_slots, &ec->t1_cls[ci1].prot, sid);
+                    if (ec->t1_cls[ci1].pinned_slots > 0u) ec->t1_cls[ci1].pinned_slots--;
+                }
+                if (ec->t1_pinned > 0u) ec->t1_pinned--;
+                if (ec->sh_slots && sid < ec->sh_max_slots &&
+                    __atomic_load_n(&ec->sh_slots[sid].state, __ATOMIC_ACQUIRE) == Q4_SLOT_PINNED) {
+                    __atomic_store_n(&ec->sh_slots[sid].state, Q4_SLOT_READY, __ATOMIC_RELEASE);
+                }
+            }
+            for (uint32_t tid = 0u; tid < ec->t2_total; tid++) {
+                ec_t2_slot_t *s2 = &ec->t2_slots[tid];
+                if (s2->seg != EC_SEG_PINNED) continue;
+                uint32_t ci2 = (uint32_t)s2->size_class;
+                s2->seg = EC_SEG_PROT;
+                if (ci2 < ec->num_classes) {
+                    t2l_push_front(ec->t2_slots, &ec->t2_cls[ci2].prot, tid);
+                    if (ec->t2_cls[ci2].pinned_slots > 0u) ec->t2_cls[ci2].pinned_slots--;
+                }
+                if (ec->t2_pinned > 0u) ec->t2_pinned--;
+                if (ec->sh_slots && ec->t1_total + tid < ec->sh_max_slots &&
+                    __atomic_load_n(&ec->sh_slots[ec->t1_total + tid].state, __ATOMIC_ACQUIRE) == Q4_SLOT_PINNED) {
+                    __atomic_store_n(&ec->sh_slots[ec->t1_total + tid].state, Q4_SLOT_READY, __ATOMIC_RELEASE);
+                }
+            }
+        }
+        ec->all_experts_pinned = false;
+        atomic_store_explicit(&ec->all_pinned_atomic, 0u, memory_order_release);
+        if (ec->sh_hdr) {
+            ec->sh_hdr->n_pinned_slots = ec->t1_pinned + ec->t2_pinned;
+        }
+
+        const size_t full_sz = (ck->backing_size_bytes >= ck->desc.size_bytes)
+                             ? ck->backing_size_bytes : ck->desc.size_bytes;
+        plan[n_plan].chunk_idx          = ch;
+        plan[n_plan].desc               = ck->desc;
+        plan[n_plan].desc.size_bytes    = full_sz;
+        plan[n_plan].backing_size_bytes = full_sz;
+        plan[n_plan].is_ext40           = (ck->is_ext40 != 0u);
+        n_plan++;
+        planned_bytes += (uint64_t)full_sz;
+
+        /* Mark chunk tentatively shrunk; slots are detached and unreachable by any reader */
+        ck->state           = EC_CHUNK_SHRUNK;
+        ck->desc.host_ptr   = NULL;
+        ck->desc.dsp_addr   = 0ULL;
+        ck->desc.dmabuf_fd  = -1;
+        ck->desc.size_bytes = 0u;
+    }
+
+    if (n_plan > 0u) {
+        ec_arm64_dsb_osh();
+    }
     pthread_mutex_unlock(&ec->mu);
 
-    if (out_slots_evicted) *out_slots_evicted = evicted;
-    return madv_bytes;
+    /* 4. Unmap & free planned DMA-BUF chunks strictly OUTSIDE ec->mu in LIFO order */
+    for (uint32_t i = 0u; i < n_plan; i++) {
+        int32_t unmap_rc = 0;
+        int rc = ops.unmap_and_free_chunk(ops.user, plan[i].chunk_idx,
+                                          &plan[i].desc, plan[i].is_ext40,
+                                          &unmap_rc);
+        if (rc == 0) {
+            res.dmabuf_bytes_reclaimed += (uint64_t)plan[i].backing_size_bytes;
+            res.chunks_shrunk++;
+        } else {
+            /* SMMU SSR guard: quarantine failed unmap & preserve full backing fd/VA record for retry */
+            pthread_mutex_lock(&ec->mu);
+            (void)q4_smmu_quarantine_add(&ec->smmu_q,
+                                         plan[i].desc.dmabuf_fd,
+                                         plan[i].desc.dsp_addr,
+                                         (uint64_t)plan[i].backing_size_bytes,
+                                         unmap_rc ? unmap_rc : (int32_t)rc,
+                                         plan[i].is_ext40 ? 1u : 0u);
+            ec_t2_chunk_t *ck = &ec->t2_chunks[plan[i].chunk_idx];
+            ck->state = EC_CHUNK_QUARANTINED;
+            ck->desc  = plan[i].desc;
+            pthread_mutex_unlock(&ec->mu);
+            res.chunks_quarantined++;
+        }
+    }
+
+    pthread_mutex_lock(&ec->mu);
+    for (uint32_t ch = 0u; ch < ec->n_t2_chunks; ch++) {
+        if (ec->t2_chunks[ch].state == EC_CHUNK_ACTIVE) res.chunks_active++;
+    }
+    res.base_chunks_kept = (min_base_chunks <= res.chunks_active)
+                         ? min_base_chunks : res.chunks_active;
+    if (res.chunks_shrunk > 0u || res.chunks_quarantined > 0u) {
+        ec->elastic_shrunk = true;
+        ec->stat_elastic_dmabuf_bytes += res.dmabuf_bytes_reclaimed;
+    }
+    ec->stat_elastic_shrinks++;
+    pthread_mutex_unlock(&ec->mu);
+
+    if (out) *out = res;
+    return res.dmabuf_bytes_reclaimed + res.madvise_bytes_reclaimed;
+}
+
+uint64_t q4_ecache_elastic_regrow_dmabuf(q4_expert_cache_t *ec,
+                                         uint32_t max_chunks_to_regrow,
+                                         q4_ecache_elastic_dmabuf_result_t *out) {
+    q4_ecache_elastic_dmabuf_result_t res;
+    memset(&res, 0, sizeof(res));
+    if (!ec) {
+        if (out) *out = res;
+        return 0ULL;
+    }
+
+    /* 1. Retry any previously quarantined SMMU mappings first */
+    res.chunks_quarantine_recovered = ec_retry_smmu_quarantine(ec);
+
+    uint32_t cand_idx[Q4_MAX_MEM_REGIONS];
+    size_t   cand_sz[Q4_MAX_MEM_REGIONS];
+    uint32_t cand_rgn[Q4_MAX_MEM_REGIONS];
+    bool     cand_ext40[Q4_MAX_MEM_REGIONS];
+    uint32_t n_cand = 0u;
+    q4_ecache_chunk_ops_t ops;
+
+    pthread_mutex_lock(&ec->mu);
+    ops = ec->chunk_ops;
+    res.chunks_total = ec->n_t2_chunks;
+    /* Strict SMMU safety invariant: never allocate/map fresh DMA-BUF slabs while ANY
+     * prior failed-unmap chunk remains stuck in SMMU quarantine! */
+    const uint32_t regrow_cap = (max_chunks_to_regrow == 0u) ? ec->n_t2_chunks : max_chunks_to_regrow;
+    if (ops.alloc_and_map_chunk && ec->t2_slots && ec->smmu_q.active_count == 0u) {
+        for (uint32_t ch = 0u; ch < ec->n_t2_chunks && n_cand < regrow_cap; ch++) {
+            const ec_t2_chunk_t *ck = &ec->t2_chunks[ch];
+            if (ck->state == EC_CHUNK_SHRUNK && ck->is_dmabuf && ck->orig_size_bytes > 0u) {
+                const size_t full_sz = (ck->backing_size_bytes >= ck->orig_size_bytes)
+                                     ? ck->backing_size_bytes : ck->orig_size_bytes;
+                cand_idx[n_cand]   = ch;
+                cand_sz[n_cand]    = full_sz;
+                cand_rgn[n_cand]   = ck->orig_region_id;
+                cand_ext40[n_cand] = (ck->is_ext40 != 0u);
+                n_cand++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ec->mu);
+
+    for (uint32_t i = 0u; i < n_cand; i++) {
+        q4_rpc_chunk_desc_t nd;
+        memset(&nd, 0, sizeof(nd));
+        nd.dmabuf_fd = -1;
+        int arc = ops.alloc_and_map_chunk(ops.user, cand_idx[i], cand_sz[i],
+                                          cand_rgn[i], cand_ext40[i], &nd);
+        if (arc != 0 || !nd.host_ptr || nd.size_bytes < cand_sz[i]) {
+            /* Stop cleanly on deterministic headroom/budget refusal (never probe-to-OOM!) */
+            break;
+        }
+
+        /* Defense-in-depth SMMU quarantine block check before exposing new fd/VA */
+        bool blocked = false;
+        pthread_mutex_lock(&ec->mu);
+        if (q4_smmu_quarantine_is_fd_blocked(&ec->smmu_q, nd.dmabuf_fd) ||
+            q4_smmu_quarantine_is_va_blocked(&ec->smmu_q, nd.dsp_addr, (uint64_t)nd.size_bytes)) {
+            blocked = true;
+        }
+        pthread_mutex_unlock(&ec->mu);
+        if (blocked) {
+            if (ops.unmap_and_free_chunk) {
+                int32_t dummy_rc = 0;
+                int urc = ops.unmap_and_free_chunk(ops.user, cand_idx[i], &nd, cand_ext40[i], &dummy_rc);
+                if (urc != 0) {
+                    pthread_mutex_lock(&ec->mu);
+                    (void)q4_smmu_quarantine_add(&ec->smmu_q, nd.dmabuf_fd, nd.dsp_addr,
+                                                 (uint64_t)nd.size_bytes,
+                                                 dummy_rc ? dummy_rc : (int32_t)urc,
+                                                 cand_ext40[i] ? 1u : 0u);
+                    ec_t2_chunk_t *qck = &ec->t2_chunks[cand_idx[i]];
+                    qck->state = EC_CHUNK_QUARANTINED;
+                    qck->desc  = nd;
+                    pthread_mutex_unlock(&ec->mu);
+                }
+            }
+            break;
+        }
+
+        pthread_mutex_lock(&ec->mu);
+        ec_t2_chunk_t *ck = &ec->t2_chunks[cand_idx[i]];
+        ck->desc  = nd;
+        ck->state = EC_CHUNK_ACTIVE;
+
+        const uint32_t s_lo = ck->first_slot;
+        const uint32_t s_hi = (s_lo + ck->slot_count <= ec->t2_total)
+                            ? (s_lo + ck->slot_count) : ec->t2_total;
+        for (uint32_t tid = s_lo; tid < s_hi; tid++) {
+            ec_t2_slot_t *s = &ec->t2_slots[tid];
+            if ((size_t)s->chunk_offset + (size_t)s->stride_bytes > nd.size_bytes) continue;
+            s->region_id         = nd.region_id;
+            s->dmabuf_fd         = nd.dmabuf_fd;
+            s->host_ptr          = nd.host_ptr + s->chunk_offset;
+            s->dsp_addr          = nd.dsp_addr ? (nd.dsp_addr + (uint64_t)s->chunk_offset) : 0ULL;
+            s->seg               = EC_SEG_NONE;
+            s->expert_key        = EC_INVALID_KEY;
+            s->in_flight         = 0u;
+            s->prefetched        = 0u;
+            s->cold_admit        = 0u;
+            s->needs_dmabuf_sync = 0u;
+            s->sh_pub_queued     = 0u;
+            s->freq              = 0u;
+            s->decay_score       = 0.0;
+            s->prev              = EC_INVALID_SLOT;
+            s->next              = EC_INVALID_SLOT;
+            if (ec->t2_ready) {
+                atomic_store_explicit(&ec->t2_ready[tid], 0u, memory_order_release);
+            }
+            uint32_t ci = (uint32_t)s->size_class;
+            if (ci < ec->num_classes) {
+                t2l_push_back(ec->t2_slots, &ec->t2_cls[ci].free_list, tid);
+                ec->t2_cls[ci].total_slots++;
+                ec->t2_cls[ci].prot_cap = (ec->t2_cls[ci].total_slots * 3u) / 4u;
+            }
+            if (ec->sh_slots && ec->t1_total + tid < ec->sh_max_slots) {
+                q4_exp_slot_t *ds = &ec->sh_slots[ec->t1_total + tid];
+                ds->packed_key = 0xFFFFFFFFu;
+                ds->dsp_vaddr  = s->dsp_addr;
+                ds->region_id  = s->region_id;
+                ds->byte_size  = s->stride_bytes;
+                ds->generation++;
+                __atomic_store_n(&ds->state, Q4_SLOT_EMPTY, __ATOMIC_RELEASE);
+            }
+            ec->t2_active_slots++;
+            res.slots_regrown++;
+        }
+        ec_arm64_dsb_osh();
+        pthread_mutex_unlock(&ec->mu);
+
+        res.chunks_regrown++;
+        res.dmabuf_bytes_regrown += (uint64_t)nd.size_bytes;
+    }
+
+    pthread_mutex_lock(&ec->mu);
+    uint32_t active = 0u;
+    for (uint32_t ch = 0u; ch < ec->n_t2_chunks; ch++) {
+        if (ec->t2_chunks[ch].state == EC_CHUNK_ACTIVE) active++;
+    }
+    res.chunks_active = active;
+    if (active == ec->n_t2_chunks && ec->smmu_q.active_count == 0u) {
+        ec->elastic_shrunk = false;
+    }
+    pthread_mutex_unlock(&ec->mu);
+
+    if (out) *out = res;
+    return res.dmabuf_bytes_regrown;
+}
+
+/* #1541 V2.2-2 + P0-1: Elastic ~10 ms Tier-2 warm shrink/reclaim:
+ *   1. Anonymous host-RAM Tier-2 slots (dmabuf_fd < 0): madvise(MADV_DONTNEED)
+ *   2. DMA-BUF Tier-2 growth chunks (dmabuf_fd >= 0): real chunk-paged HAP_MEM_UNMAP +
+ *      fastrpc_munmap + rpcmem_free via q4_ecache_elastic_shrink_dmabuf()! */
+uint64_t q4_ecache_elastic_shrink(q4_expert_cache_t *ec, uint32_t *out_slots_evicted) {
+    if (out_slots_evicted) *out_slots_evicted = 0u;
+    if (!ec) return 0ULL;
+
+    pthread_mutex_lock(&ec->mu);
+    const uint32_t base_keep = ec->t2_base_chunks;
+    pthread_mutex_unlock(&ec->mu);
+
+    q4_ecache_elastic_dmabuf_result_t dres;
+    uint64_t total_reclaimed = q4_ecache_elastic_shrink_dmabuf(ec, 0ULL, base_keep, &dres);
+    if (out_slots_evicted) *out_slots_evicted = dres.slots_evicted;
+    return total_reclaimed;
 }
 
 void q4_ecache_elastic_reclaim(q4_expert_cache_t *ec) {
     if (!ec) return;
     pthread_mutex_lock(&ec->mu);
-    ec->elastic_shrunk = false;
+    const bool has_regrow = (ec->chunk_ops.alloc_and_map_chunk != NULL);
+    if (!has_regrow) {
+        uint32_t active = 0u;
+        for (uint32_t ch = 0u; ch < ec->n_t2_chunks; ch++) {
+            if (ec->t2_chunks[ch].state == EC_CHUNK_ACTIVE) active++;
+        }
+        if (active == ec->n_t2_chunks && ec->smmu_q.active_count == 0u) {
+            ec->elastic_shrunk = false;
+        }
+    }
     pthread_mutex_unlock(&ec->mu);
+    if (has_regrow) {
+        (void)q4_ecache_elastic_regrow_dmabuf(ec, 0u, NULL);
+    }
 }
 
 /* ============================================================================
@@ -7418,7 +8121,8 @@ int q4_ecache_guard_kv_growth(q4_expert_cache_t *ec,
     uint32_t n_res = 0u;
     for (uint32_t i = 0u; i < ec->t2_total; i++) {
         const ec_t2_slot_t *s = &ec->t2_slots[i];
-        if (s->dmabuf_fd >= 0 || s->in_flight > 0u || s->seg == EC_SEG_PINNED) continue;
+        if (s->dmabuf_fd >= 0 || s->in_flight > 0u ||
+            s->seg == EC_SEG_PINNED || s->seg == EC_SEG_DETACHED) continue;
         if (s->expert_key == EC_INVALID_KEY || (uint32_t)s->size_class >= ec->num_classes) continue;
         uint32_t key = s->expert_key;
         uint64_t kf  = (ec->key_freq && key < ec->num_experts_total) ? ec->key_freq[key] : (uint64_t)s->freq;

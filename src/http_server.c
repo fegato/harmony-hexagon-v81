@@ -5083,26 +5083,38 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             er.bytes_reclaimed += er.visual_cache_freed;
         }
         er.elapsed_ms = (double)(q4_now_ns() - t0_el) * 1e-6;
-        char ejson[640];
+        char ejson[1024];
         int en = snprintf(ejson, sizeof(ejson),
                           "{\"ok\":%s,\"action\":\"%s\",\"shrunk\":%s,"
                           "\"bytes_reclaimed\":%llu,\"t2_madvise_bytes\":%llu,"
+                          "\"t2_dmabuf_reclaimed_bytes\":%llu,\"two_pass_dmabuf_freed\":%llu,"
                           "\"kv_spill_madvise_bytes\":%llu,\"prefix_ram_freed\":%llu,"
                           "\"kv_streamer_freed\":%llu,\"visual_cache_freed\":%llu,"
                           "\"engram_cache_freed\":%llu,\"t2_slots_evicted\":%u,"
-                          "\"prefix_slots_evicted\":%u,\"elapsed_ms\":%.3f}",
+                          "\"t2_chunks_shrunk\":%u,\"t2_chunks_quarantined\":%u,"
+                          "\"t2_chunks_regrown\":%u,\"t2_chunks_active\":%u,"
+                          "\"prefix_slots_evicted\":%u,\"regrow_blocked_churn_guard\":%s,"
+                          "\"pressure_level\":%d,\"elapsed_ms\":%.3f}",
                           (erc == 0) ? "true" : "false",
                           is_reclaim ? "reclaim" : "shrink",
                           er.shrunk ? "true" : "false",
                           (unsigned long long)er.bytes_reclaimed,
                           (unsigned long long)er.t2_madvise_bytes,
+                          (unsigned long long)er.t2_dmabuf_reclaimed_bytes,
+                          (unsigned long long)er.two_pass_dmabuf_freed,
                           (unsigned long long)er.kv_spill_madvise_bytes,
                           (unsigned long long)er.prefix_ram_freed,
                           (unsigned long long)er.kv_streamer_freed,
                           (unsigned long long)er.visual_cache_freed,
                           (unsigned long long)er.engram_cache_freed,
                           er.t2_slots_evicted,
+                          er.t2_chunks_shrunk,
+                          er.t2_chunks_quarantined,
+                          er.t2_chunks_regrown,
+                          er.t2_chunks_active,
                           er.prefix_slots_evicted,
+                          er.regrow_blocked_churn_guard ? "true" : "false",
+                          er.pressure_level,
                           er.elapsed_ms);
         send_http_resp(fd, (erc == 0) ? 200 : 500, (erc == 0) ? "OK" : "Internal Server Error",
                        "application/json", ejson, (en > 0) ? (size_t)en : 0u);
