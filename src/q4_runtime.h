@@ -1761,6 +1761,9 @@ int             q4_tier2_gpu_vk_audit_pb_abi_sizes(void);
 #define Q4_VK_PB_TDR_MAX_SUBMIT_GFLOP 64.0
 double          q4_tier2_gpu_vk_pb_gflop_for_cols(uint32_t strip_cols, uint32_t inter_dim);
 uint32_t        q4_tier2_gpu_vk_pb_max_submit_cols(uint32_t inter_dim);
+int             q4_tier2_gpu_vk_audit_spirv_module_no_8bit_pack(const uint32_t *words,
+                                                                size_t bytes,
+                                                                uint32_t *out_bad_ops);
 int             q4_tier2_gpu_vk_audit_all_spirv_no_8bit_pack(uint32_t *out_modules_checked,
                                                              uint32_t *out_bad_ops);
 void            q4_tier2_gpu_vk_i8_selftest_build_inputs(float *x_16x2048,

@@ -1050,7 +1050,8 @@ uint32_t q4_vk_thermal_gpu_ratio_observe(q4_vk_thermal_gpu_ratio_t *st,
 }
 
 /* #1413 (llama.cpp#30821): Audit a single SPIR-V binary for Adreno 840 miscompile hazards:
- *   - ZERO GLSL.std.450 PackSnorm4x8/PackUnorm4x8/UnpackSnorm4x8/UnpackUnorm4x8 (ops 54/55/62/63)
+ *   - ZERO GLSL.std.450 PackSnorm4x8/PackUnorm4x8/UnpackSnorm4x8/UnpackUnorm4x8 (ops 54/55/63/64;
+ *     note: 16-bit FP16 PackHalf2x16=58 and UnpackHalf2x16=62 are safe standard FP16 instructions)
  *   - ZERO OpTypeVector of 8-bit int (u8vec4/i8vec4) and ZERO OpBitcast targeting 8-bit types
  *   - ZERO 8-bit storage capabilities (StorageBuffer8BitAccess=4448, UniformAndStorageBuffer8BitAccess=4449,
  *     StoragePushConstant8=4450). Scalar Int8 is permitted solely for coopmat<int8_t> loaded from uint32[]. */
@@ -1092,7 +1093,7 @@ static int qvk_audit_spirv_module_no_8bit_pack(const uint32_t *words, size_t byt
         } else if (op == 12u && wc >= 5u) { /* OpExtInst */
             if (ext450_id != 0u && words[i + 3u] == ext450_id) {
                 const uint32_t ext_op = words[i + 4u];
-                if (ext_op == 54u || ext_op == 55u || ext_op == 62u || ext_op == 63u) bad++;
+                if (ext_op == 54u || ext_op == 55u || ext_op == 63u || ext_op == 64u) bad++;
             }
         } else if (op == 124u && wc >= 4u) { /* OpBitcast */
             const uint32_t dst_ty = words[i + 1u];
@@ -1104,6 +1105,15 @@ static int qvk_audit_spirv_module_no_8bit_pack(const uint32_t *words, size_t byt
     }
     if (io_bad_ops) *io_bad_ops += bad;
     return (bad == 0u) ? 0 : -4;
+}
+
+int q4_tier2_gpu_vk_audit_spirv_module_no_8bit_pack(const uint32_t *words,
+                                                    size_t bytes,
+                                                    uint32_t *out_bad_ops) {
+    uint32_t bad = 0u;
+    int rc = qvk_audit_spirv_module_no_8bit_pack(words, bytes, &bad);
+    if (out_bad_ops) *out_bad_ops = bad;
+    return rc;
 }
 
 int q4_tier2_gpu_vk_audit_all_spirv_no_8bit_pack(uint32_t *out_modules_checked,
@@ -3251,7 +3261,7 @@ static int qvk_submit_async_impl(void *impl,
                                  const q4_tier2_job_t *jobs,
                                  uint32_t n_jobs) {
     q4_tier2_gpu_vk_t *vk = (q4_tier2_gpu_vk_t *)impl;
-    if (!vk || vk->device_lost || vk->has_inflight ||
+    if (!vk || vk->device_lost || vk->has_inflight || vk->pb_has_inflight ||
         !x_in || !weights_in || !jobs || n_jobs == 0u ||
         batch_k == 0u || batch_k > Q4_MAX_BATCH_K) {
         return -1;
@@ -5058,6 +5068,7 @@ static int qvk_submit_pass_b_async_mode(q4_tier2_gpu_vk_t *vk,
     }
 
     const uint32_t n_cmds = cmd_idx + 1u;
+    uint32_t n_submitted = 0u;
     VkResult sr = VK_SUCCESS;
     for (uint32_t ci = 0u; ci < n_cmds; ci++) {
         VkSubmitInfo si;
@@ -5084,11 +5095,19 @@ static int qvk_submit_pass_b_async_mode(q4_tier2_gpu_vk_t *vk,
             sr = vk->QueueSubmit(vk->queue, 1u, &si, vk->fence);
         }
         if (sr != VK_SUCCESS) break;
+        n_submitted++;
     }
 
     if (sr != VK_SUCCESS) {
         /* Guardrail G6: NEVER call vkGetDeviceFaultInfoEXT! */
-        if (sr == VK_ERROR_DEVICE_LOST) vk->device_lost = true;
+        if (sr == VK_ERROR_DEVICE_LOST) {
+            vk->device_lost = true;
+        } else if (n_submitted > 0u && vk->DeviceWaitIdle) {
+            /* Drain already-submitted earlier TDR chunks before returning error so caller
+             * cannot unpin Tier-2 slabs, reuse aliased y_gpu, or reset live pb_cmds[0]. */
+            VkResult wr = vk->DeviceWaitIdle(vk->dev);
+            if (wr == VK_ERROR_DEVICE_LOST) vk->device_lost = true;
+        }
         goto fail_submit;
     }
 
@@ -6419,7 +6438,8 @@ static int qvk_qsa_exec_on_slab(q4_tier2_gpu_vk_t *vk,
                                 bool has_vcenter,
                                 double *out_gpu_ms) {
     if (out_gpu_ms) *out_gpu_ms = 0.0;
-    if (!vk || !vk->has_qsa_tile || vk->device_lost || tile_bda == 0ULL) return -1;
+    if (!vk || !vk->has_qsa_tile || vk->device_lost ||
+        vk->has_inflight || vk->pb_has_inflight || tile_bda == 0ULL) return -1;
 
     q4_vk_qsa_tile_plan_t plan;
     if (q4_tier2_gpu_vk_qsa_plan_tile(m_tokens, n_kv, tile_bytes, &plan) != 0) return -2;
@@ -6602,6 +6622,7 @@ static int qvk_run_qsa_attn_impl(void *impl,
     if (out_tile_heap_active) *out_tile_heap_active = false;
     q4_tier2_gpu_vk_t *vk = (q4_tier2_gpu_vk_t *)impl;
     if (!vk || !vk->has_qsa_tile || vk->device_lost ||
+        vk->has_inflight || vk->pb_has_inflight ||
         !q_f32 || !k_raw || !v_raw || !o_f32 || m_tokens == 0u || n_kv == 0u) {
         return -1;
     }
