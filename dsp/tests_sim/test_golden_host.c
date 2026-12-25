@@ -1575,7 +1575,8 @@ static void syn_vit_fp64_ref(uint32_t D, uint32_t H, uint32_t HD, uint32_t FFN, 
     double *qkv = (double *)calloc((size_t)N * 3u * D, sizeof(double));
     double *ffn = (double *)calloc((size_t)N * FFN, sizeof(double));
     double *m1  = (double *)calloc((size_t)M * MH, sizeof(double));
-    uint32_t tx[64], ty[64];
+    uint32_t *tx = (uint32_t *)calloc((size_t)N_sp, sizeof(uint32_t));
+    uint32_t *ty = (uint32_t *)calloc((size_t)N_sp, sizeof(uint32_t));
     for (uint32_t ts = 0u; ts < N_sp; ts++) q4_vis_patch_xy(ts, nx, &tx[ts], &ty[ts]);
 
     /* Patch embed */
@@ -1619,12 +1620,14 @@ static void syn_vit_fp64_ref(uint32_t D, uint32_t H, uint32_t HD, uint32_t FFN, 
     }
     /* 2D RoPE tables */
     const uint32_t half = HD / 2u, quarter = HD / 4u;
-    double rc[64][32], rs[64][32];
+    double *rc = (double *)calloc((size_t)N_sp * half, sizeof(double));
+    double *rs = (double *)calloc((size_t)N_sp * half, sizeof(double));
+    double *scs = (double *)calloc((size_t)N_sp, sizeof(double));
     for (uint32_t ts = 0u; ts < N_sp; ts++) {
         for (uint32_t j = 0u; j < half; j++) {
             double invf = pow(10000.0, -2.0 * (double)(j % quarter) / (double)half);
             double ang = ((j < quarter) ? (double)ty[ts] : (double)tx[ts]) * invf;
-            rc[ts][j] = cos(ang); rs[ts][j] = sin(ang);
+            rc[(size_t)ts * half + j] = cos(ang); rs[(size_t)ts * half + j] = sin(ang);
         }
     }
     const double s2pi = sqrt(2.0 / 3.14159265358979323846);
@@ -1654,7 +1657,7 @@ static void syn_vit_fp64_ref(uint32_t D, uint32_t H, uint32_t HD, uint32_t FFN, 
                 double *qh = qkv + (size_t)t * 3u * D + hi * HD;
                 double *kh = qh + D;
                 for (uint32_t j = 0u; j < half; j++) {
-                    double c = rc[ts][j], s = rs[ts][j];
+                    double c = rc[(size_t)ts * half + j], s = rs[(size_t)ts * half + j];
                     double q0 = qh[j], q1 = qh[j + half]; qh[j] = q0 * c - q1 * s; qh[j + half] = q1 * c + q0 * s;
                     double k0 = kh[j], k1 = kh[j + half]; kh[j] = k0 * c - k1 * s; kh[j + half] = k1 * c + k0 * s;
                 }
@@ -1665,7 +1668,7 @@ static void syn_vit_fp64_ref(uint32_t D, uint32_t H, uint32_t HD, uint32_t FFN, 
         for (uint32_t ti = 0u; ti < nt; ti++) {
             for (uint32_t hi = 0u; hi < H; hi++) {
                 for (uint32_t q = 0u; q < N_sp; q++) {
-                    double scs[64], mx = -1e30, ls = 0.0;
+                    double mx = -1e30, ls = 0.0;
                     const double *qv = qkv + (size_t)(ti * N_sp + q) * 3u * D + hi * HD;
                     for (uint32_t k = 0u; k < N_sp; k++) {
                         const double *kv = qkv + (size_t)(ti * N_sp + k) * 3u * D + D + hi * HD;
@@ -1736,6 +1739,7 @@ static void syn_vit_fp64_ref(uint32_t D, uint32_t H, uint32_t HD, uint32_t FFN, 
             out_f32[(size_t)m * DO + o] = (float)s;
         }
     }
+    free(scs); free(rs); free(rc); free(ty); free(tx);
     free(x); free(hb); free(qkv); free(ffn); free(m1);
 }
 
@@ -1907,17 +1911,74 @@ static int run_pillar5_vision_vit_unit(void) {
                    ok_v ? "PASS" : "FAIL", csv.cos_sim, csv.l2_rel, csf0.max_abs, csf1.max_abs);
             if (!ok_v) fails++;
 
-            /* Error rejection checks: bad magic, odd pw, wrong n_patches, truncated file_bytes */
+            /* Error rejection checks: bad magic, odd pw, wrong n_patches, truncated file_bytes, uint64_t wrap */
             int e1 = q4_vision_vit_encode_ref(NULL, total_sz, patches_still, 24u, 4u, 6u, 0u, 0u, out_erf, &m_erf);
             int e2 = q4_vision_vit_encode_ref(b.buf, total_sz, patches_still, 24u, 3u, 6u, 0u, 0u, out_erf, &m_erf);
             int e3 = q4_vision_vit_encode_ref(b.buf, total_sz, patches_still, 25u, 4u, 6u, 0u, 0u, out_erf, &m_erf);
             int e4 = q4_vision_vit_encode_ref(b.buf, 64u, patches_still, 24u, 4u, 6u, 0u, 0u, out_erf, &m_erf);
             b.buf[0] ^= 0xFFu;
             int e5 = q4_vision_vit_encode_ref(b.buf, total_sz, patches_still, 24u, 4u, 6u, 0u, 0u, out_erf, &m_erf);
-            int ok_e = (e1 < 0 && e2 < 0 && e3 < 0 && e4 < 0 && e5 < 0);
-            printf("  [%s] ViT error guards: null=%d odd_pw=%d bad_n=%d trunc=%d bad_magic=%d\n",
-                   ok_e ? "PASS" : "FAIL", e1, e2, e3, e4, e5);
+            b.buf[0] ^= 0xFFu;
+            q4_vis_tensor_desc_t *dir_mut = (q4_vis_tensor_desc_t *)(b.buf + dir_off);
+            uint16_t n1b_slot = q4_vis_tensor_slot(Q4_VTID_BLK_NORM1_B, 0u);
+            uint64_t saved_off = dir_mut[n1b_slot].file_offset;
+            dir_mut[n1b_slot].file_offset = UINT64_MAX - 100ULL;
+            int e6 = q4_vision_vit_encode_ref(b.buf, total_sz, patches_still, 24u, 4u, 6u, 0u, 0u, out_erf, &m_erf);
+            dir_mut[n1b_slot].file_offset = saved_off;
+            int ok_e = (e1 < 0 && e2 < 0 && e3 < 0 && e4 < 0 && e5 < 0 && e6 < 0);
+            printf("  [%s] ViT error guards: null=%d odd_pw=%d bad_n=%d trunc=%d bad_magic=%d u64_wrap=%d\n",
+                   ok_e ? "PASS" : "FAIL", e1, e2, e3, e4, e5, e6);
             if (!ok_e) fails++;
+
+            /* v302: Dense Arabic document aspect ratios (wide 12x4 & tall 4x12, N=48 -> M=12)
+             *       + high-N (pw=32, ph=32 -> N=1024 > 896 mlp_blk) scratch_big & tiled MLP parity! */
+            float patches_ar[48 * 48];
+            for (uint32_t i = 0u; i < 48u * 48u; i++) {
+                patches_ar[i] = patches_still[i % (24u * 48u)] * (0.85f + 0.30f * (float)(i & 3u) / 3.0f);
+            }
+            const uint32_t ar_pw[2] = { 12u, 4u };
+            const uint32_t ar_ph[2] = { 4u, 12u };
+            const char *ar_lbl[2]   = { "wide_12x4", "tall_4x12" };
+            for (int ai = 0; ai < 2; ai++) {
+                float out_ar[12 * 48], ref_ar[12 * 48];
+                uint32_t m_ar = 0u;
+                int rca = q4_vision_vit_encode_ref(b.buf, total_sz, patches_ar, 48u, ar_pw[ai], ar_ph[ai],
+                                                   0u, Q4_STEP_FLAG_REF_C_KERNELS, out_ar, &m_ar);
+                syn_vit_fp64_ref(D, H, HD, FFN, P, G, MI, MH, DO, depth, ar_pw[ai], ar_ph[ai], 1u, 0, 0,
+                                 patches_ar, pw_w, pw_b, pe_w, bn1w, bn1b, bqkv_d, bqkv_b,
+                                 bprj_d, bprj_b, bn2w, bn2b, bfc1_d, bfc1_b, bfc2_d, bfc2_b,
+                                 mnw, mnb, m1d, m1b, m2d, m2b, ref_ar);
+                cmp_stat_t csa = cmp_f32(out_ar, ref_ar, 12u * DO);
+                /* Synthetic FILL_R bqkv_w (~2.6 max) creates O(150) Q*K/sqrt(HD) logits;
+                 * FP32 vs FP64 softmax amplification is ~2.4e-5 at N=48..1024 (cos=1.0000000). */
+                int ok_a = (rca == Q4_OK && m_ar == 12u && csa.cos_sim >= 0.999999 && csa.l2_rel < 5e-5);
+                printf("  [%s] ViT v302 Arabic aspect %s (Q8_0): cos=%.7f (rel=%.2e)\n",
+                       ok_a ? "PASS" : "FAIL", ar_lbl[ai], csa.cos_sim, csa.l2_rel);
+                if (!ok_a) fails++;
+            }
+
+            /* N=1024 (pw=32, ph=32 -> M=256) exercises VIS_MLP_BLK=896 chunking + scratch_big aliasing! */
+            {
+                float *p1024 = (float *)malloc((size_t)1024u * 48u * sizeof(float));
+                float *o1024 = (float *)malloc((size_t)256u  * DO  * sizeof(float));
+                float *r1024 = (float *)malloc((size_t)256u  * DO  * sizeof(float));
+                uint32_t m1024 = 0u;
+                for (uint32_t i = 0u; i < 1024u * 48u; i++) {
+                    p1024[i] = patches_still[i % (24u * 48u)] * (0.75f + 0.5f * (float)(i % 7u) / 6.0f);
+                }
+                int rc1k = q4_vision_vit_encode_ref(b.buf, total_sz, p1024, 1024u, 32u, 32u,
+                                                    0u, Q4_STEP_FLAG_REF_C_KERNELS, o1024, &m1024);
+                syn_vit_fp64_ref(D, H, HD, FFN, P, G, MI, MH, DO, depth, 32u, 32u, 1u, 0, 0,
+                                 p1024, pw_w, pw_b, pe_w, bn1w, bn1b, bqkv_d, bqkv_b,
+                                 bprj_d, bprj_b, bn2w, bn2b, bfc1_d, bfc1_b, bfc2_d, bfc2_b,
+                                 mnw, mnb, m1d, m1b, m2d, m2b, r1024);
+                cmp_stat_t cs1k = cmp_f32(o1024, r1024, 256u * DO);
+                int ok_1k = (rc1k == Q4_OK && m1024 == 256u && cs1k.cos_sim >= 0.999999 && cs1k.l2_rel < 5e-5);
+                printf("  [%s] ViT v302 N=1024 tiled-MLP(896+128) + scratch_big alias: cos=%.7f (rel=%.2e)\n",
+                       ok_1k ? "PASS" : "FAIL", cs1k.cos_sim, cs1k.l2_rel);
+                if (!ok_1k) fails++;
+                free(p1024); free(o1024); free(r1024);
+            }
         }
     }
 
