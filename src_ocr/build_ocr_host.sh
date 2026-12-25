@@ -34,6 +34,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_ocr_img.c"
     "${SCRIPT_DIR}/q4_ocr_dbnet.c"
     "${SCRIPT_DIR}/q4_ocr_dsp.c"
+    "${SCRIPT_DIR}/q4_ocr_charlm.c"
     "${SCRIPT_DIR}/q4_ocr_engine.c"
     "${SCRIPT_DIR}/q4_ocr_pdf.c"
 )

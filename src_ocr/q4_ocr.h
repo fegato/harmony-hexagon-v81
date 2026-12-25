@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "q4_ocr_charlm.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -72,6 +74,14 @@ typedef struct q4_ocr_opts {
     bool              dsp_use_fp16_attn; /* false => SageAttention INT8 QK; true => FP16 FlashAttn */
     const char       *dsp_lib_dir;       /* Optional dir holding libq4_img_skel[_v79].so */
     bool              normalize_uthmani; /* Opt-in Uthmani -> Imla'i normalizer (default false!) */
+    bool              enable_charlm;     /* Opt-in Phase-2 CharLM6 beam search (default false!) */
+    const char       *charlm_path;       /* Optional standalone Q4CLM601 trailer file path */
+    float             charlm_alpha;      /* CharLM6 shallow-fusion weight (default 0.09f; <0 => trailer default) */
+    float             charlm_beta;       /* Character insertion bonus (default 0.0f) */
+    uint32_t          charlm_beam_width; /* CTC prefix beam width B (default 8, 1..32) */
+    uint32_t          charlm_top_k;      /* Top-K non-blank CTC candidates per frame (default 8, 1..32) */
+    float             charlm_conf_mean_thr; /* Gate: skip beam when greedy mean>=thr & min>=min_thr (default 0.96f; >=1 always run) */
+    float             charlm_conf_min_thr;  /* Gate: min-char conf threshold (default 0.78f) */
 } q4_ocr_opts_t;
 
 typedef struct q4_ocr_profile {
@@ -124,6 +134,9 @@ void q4_ocr_get_last_profile(const q4_ocr_engine_t *eng, q4_ocr_profile_t *out_p
 void q4_ocr_get_last_stats(const q4_ocr_engine_t *eng, q4_ocr_stats_t *out_stats);
 void q4_ocr_set_uthmani_normalize(q4_ocr_engine_t *eng, bool enable);
 bool q4_ocr_get_uthmani_normalize(const q4_ocr_engine_t *eng);
+bool q4_ocr_has_charlm6(const q4_ocr_engine_t *eng);
+void q4_ocr_set_charlm_enabled(q4_ocr_engine_t *eng, bool enable);
+bool q4_ocr_get_charlm_enabled(const q4_ocr_engine_t *eng);
 const char *q4_ocr_backend_name(q4_ocr_backend_t b);
 q4_ocr_backend_t q4_ocr_detect_cpu_backend(void);
 
@@ -187,6 +200,13 @@ typedef struct q4_ocr_cli_cfg {
     const char       *dsp_lib_dir;
     bool              normalize_uthmani;
     const char       *pdf_out_path;
+    bool              enable_charlm;
+    const char       *charlm_path;
+    float             charlm_alpha;
+    float             charlm_beta;
+    uint32_t          charlm_beam_width;
+    uint32_t          charlm_top_k;
+    bool              charlm_always;
 } q4_ocr_cli_cfg_t;
 
 int q4_ocr_parse_cli_args(int argc, char **argv, q4_ocr_cli_cfg_t *out_cfg);
