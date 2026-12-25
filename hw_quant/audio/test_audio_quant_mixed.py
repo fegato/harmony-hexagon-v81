@@ -399,6 +399,136 @@ class TestAudioMixedPrecisionQuant(unittest.TestCase):
         self.assertIn("arabic_sensitive", j_aqs["cohere"]["profiles"])
         self.assertIn("mixed_midffn", j_aqs["audar"]["profiles"])
 
+    def test_05_pr168_audit_gate_preservation_planner_parity_and_fp64_kurtosis(self) -> None:
+        """Regression tests for Engine Issue #181 Python converter fixes (Hashem Alamoudi @abualhesh):
+        1. [PR168-2] Failing Audar SQNR gate MUST preserve pre-existing valid `out_path` & clean stage tmp.
+        2. [PR168-3] Audar `mixed_sensitivity` planner MUST match enforcement SQNR gate 1:1 on non-Q8
+           `speech_head_qtype` (`f32`, `q4_0`) and exact-zero / inf-SQNR 2D tensors.
+        3. [PR168-4] `compute_cohere_q4_sensitivity` MUST compute excess kurtosis in float64 without
+           `1e-30` clamping collapse (`1e-9` scale) or `float32` squaring overflow (`1e10` scale).
+        """
+        import math
+        import warnings
+
+        tmp = Path(tempfile.mkdtemp(prefix="q4aud_pr168_"))
+        try:
+            llm_sd, codec_sd, meta, vocab_b = audar_conv.build_synthetic_mini_audar_neucodec(
+                llm_layers=8, codec_layers=2
+            )
+
+            # --- [PR168-2] Pre-existing valid out_path MUST survive a failing SQNR gate untouched ---
+            existing_p = tmp / "existing_valid.q4aud"
+            sentinel = b"HARMONY_EXISTING_VALID_Q4AUD_SENTINEL_V1"
+            existing_p.write_bytes(sentinel)
+            with self.assertRaises(ValueError):
+                audar_conv.convert_audar_and_neucodec_state_dicts(
+                    llm_sd,
+                    codec_sd,
+                    existing_p,
+                    meta=meta,
+                    vocab_bytes=vocab_b,
+                    quant_profile="mixed_midffn",
+                    min_mean_sqnr_db=44.5,
+                    enforce_sqnr_gate=True,
+                )
+            self.assertTrue(existing_p.is_file(), "Failing SQNR gate deleted pre-existing out_path!")
+            self.assertEqual(existing_p.read_bytes(), sentinel, "Failing SQNR gate corrupted pre-existing out_path!")
+            leftover_tmps = [p.name for p in tmp.iterdir() if ".stage.tmp" in p.name or p.name.endswith(".tmp")]
+            self.assertEqual(leftover_tmps, [], f"Leaked staging temp files: {leftover_tmps}")
+
+            # --- [PR168-3a] mixed_sensitivity + non-Q8 speech_head_qtype (q4_0 & f32) parity ---
+            for tag, sh_qt in (("q4sh", qio.QT_Q4_0_G32), ("f32sh", qio.QT_F32)):
+                out_sh = tmp / f"audar_sens_{tag}.q4aud"
+                rep_sh = audar_conv.convert_audar_and_neucodec_state_dicts(
+                    llm_sd,
+                    codec_sd,
+                    out_sh,
+                    meta=meta,
+                    vocab_bytes=vocab_b,
+                    quant_profile="mixed_sensitivity",
+                    speech_head_qtype=sh_qt,
+                    target_bw_reduction_pct=50.0,
+                    min_mean_sqnr_db=42.0,
+                )
+                self.assertTrue(rep_sh["sqnr_gate_passed"])
+                self.assertEqual(rep_sh["path"], out_sh.name)
+                self.assertGreaterEqual(rep_sh["mean_2d_sqnr_db"], 42.0)
+                self.assertEqual(
+                    rep_sh["mean_2d_sqnr_db"],
+                    rep_sh["sensitivity_plan"]["projected_mean_2d_sqnr_db"],
+                    f"Planner diverged from enforcement gate for speech_head={tag}",
+                )
+                _, _, _, sp_sh = qio.read_and_verify_q4aud(out_sh, verify_sha256=True)
+                self.assertEqual(sp_sh["llm.speech_head.w"].qtype, sh_qt)
+
+            # Dry-run estimator also forwards speech_head_qtype without crashing
+            est_f32sh = audar_conv.estimate_audar_tts_neucodec_bytes(
+                quant_profile="mixed_sensitivity",
+                speech_head_qtype=qio.QT_F32,
+                target_bw_reduction_pct=25.0,
+            )
+            self.assertGreater(est_f32sh["q4_2d_tensors"], 0)
+
+            # --- [PR168-3b] mixed_sensitivity + exact-zero (inf-SQNR) 2D weights parity ---
+            llm_sd_zero = {k: v.copy() for k, v in llm_sd.items()}
+            for li in range(8):
+                llm_sd_zero[f"model.layers.{li}.self_attn.q_proj.weight"] = np.zeros_like(
+                    llm_sd_zero[f"model.layers.{li}.self_attn.q_proj.weight"]
+                )
+                llm_sd_zero[f"model.layers.{li}.self_attn.k_proj.weight"] = np.zeros_like(
+                    llm_sd_zero[f"model.layers.{li}.self_attn.k_proj.weight"]
+                )
+            out_zero = tmp / "audar_sens_zero2d.q4aud"
+            rep_zero = audar_conv.convert_audar_and_neucodec_state_dicts(
+                llm_sd_zero,
+                codec_sd,
+                out_zero,
+                meta=meta,
+                vocab_bytes=vocab_b,
+                quant_profile="mixed_sensitivity",
+                target_bw_reduction_pct=50.0,
+                min_mean_sqnr_db=42.0,
+            )
+            self.assertTrue(rep_zero["sqnr_gate_passed"])
+            self.assertGreaterEqual(rep_zero["mean_2d_sqnr_db"], 42.0)
+            self.assertEqual(
+                rep_zero["mean_2d_sqnr_db"],
+                rep_zero["sensitivity_plan"]["projected_mean_2d_sqnr_db"],
+            )
+            qio.read_and_verify_q4aud(out_zero, verify_sha256=True)
+
+            # --- [PR168-4] Cohere fp64 excess kurtosis invariance across 1e-9 .. 1e10 scales ---
+            rng = np.random.default_rng(2026181)
+            base_w = rng.standard_normal((64, 64)).astype(np.float32)
+            base_w[0, 0] = 20.0
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                s_unit = cohere_conv.compute_cohere_q4_sensitivity(base_w)
+                s_small = cohere_conv.compute_cohere_q4_sensitivity(base_w * np.float32(1e-9))
+                s_large = cohere_conv.compute_cohere_q4_sensitivity(base_w * np.float32(1e10))
+            overflow_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+            self.assertEqual(overflow_warns, [], f"Unexpected RuntimeWarnings: {[str(w.message) for w in overflow_warns]}")
+
+            for label, rec in (("unit", s_unit), ("1e-9", s_small), ("1e10", s_large)):
+                self.assertTrue(math.isfinite(rec["excess_kurtosis"]), f"{label} kurtosis non-finite: {rec}")
+                self.assertGreater(rec["excess_kurtosis"], 25.0, f"{label} kurtosis collapsed: {rec}")
+            self.assertAlmostEqual(s_small["excess_kurtosis"], s_unit["excess_kurtosis"], delta=1e-2)
+            self.assertAlmostEqual(s_large["excess_kurtosis"], s_unit["excess_kurtosis"], delta=1e-2)
+
+            # Verify sensitivity_auto actually promotes the 1e-9 scaled heavy-tailed outlier tensor!
+            promoted_sm, reason_sm = cohere_conv.is_cohere_enc_promoted_to_q8(
+                "enc.L10.ff1.down.w",
+                enc_profile="sensitivity_auto",
+                enc_layers=24,
+                tensor_arr=base_w * np.float32(1e-9),
+                kurtosis_floor=25.0,
+                sqnr_floor_db=-100.0,
+            )
+            self.assertTrue(promoted_sm, f"1e-9 high-kurtosis tensor failed auto-promotion: {reason_sm}")
+            self.assertIn("kurtosis_gt_", reason_sm)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1076,6 +1076,165 @@ class TestRecalibrateRouterNormsV7V2(unittest.TestCase):
                 self.assertNotIn(tgt, seen_targets, f"Synthetic key collision on {tgt} ({k!r})")
                 seen_targets.add(tgt)
 
+    def test_08_pr182_audit_fixes_mtp_exclusion_nan_guard_and_backprop_gradient(self) -> None:
+        """Regression tests for Engine Issue #197 (Hashem Alamoudi @abualhesh):
+        1. Non-trunk prefixes (`mtp.*`, `model.visual.*`, `vision_tower.*`) MUST NEVER map to trunk Layer 0.
+        2. `BilingualKLFlipGuard` MUST reject `NaN`/`Inf` in `__init__` and `check_candidate` without poisoning `best_pooled_kl`.
+        3. Analytical expert backprop (`_moe_backprop_dh_n`) MUST match central finite differences to < 1e-8.
+        """
+        # --- [PR182-1] Non-trunk exclusion in classify_recalibratable_param & _resolve_q4rm_delta_key ---
+        non_trunk_keys = (
+            "mtp.layers.0.mlp.gate.weight",
+            "model.mtp.layers.0.mlp.gate.weight",
+            "language_model.mtp.layers.0.mlp.gate.weight",
+            "model.language_model.mtp.layers.0.mlp.gate.weight",
+            "mtp.layers.0.mlp.shared_expert_gate.weight",
+            "mtp.layers.0.mlp_hyper_connection.hc_norm.weight",
+            "mtp.layers.0.mlp.experts.0.down_proj.weight.s_row",
+            "language_model.mtp.layers.0.mlp.experts.0.gate_up_proj.weight.s_row",
+            "model.visual.layers.0.input_layernorm.weight",
+            "visual.layers.0.post_attention_layernorm.weight",
+            "vision_tower.layers.0.self_attn.q_norm.weight",
+            "model.vision_tower.layers.0.mlp.gate.weight",
+            "model.visual.blocks.0.attn.q_proj.weight.s_row",
+            "multi_modal_projector.linear_1.weight.s_row",
+        )
+        for nk in non_trunk_keys:
+            self.assertIsNone(rrn.classify_recalibratable_param(nk), f"Non-trunk classified as trainable: {nk}")
+            self.assertFalse(rrn.is_recalibratable_param_name(nk), f"Non-trunk whitelisted: {nk}")
+            self.assertIsNone(rrn._resolve_q4rm_delta_key(nk), f"Non-trunk resolved to trunk .q4rm target: {nk}")
+
+        # Trunk keys with all canonical prefixes MUST still resolve cleanly
+        for tk, exp_tgt in (
+            ("model.language_model.layers.0.mlp.gate.weight", ("dense_fp", (0, rrn.Q4_TID_FFN_GATE_INP))),
+            ("language_model.layers.0.mlp.gate.weight", ("dense_fp", (0, rrn.Q4_TID_FFN_GATE_INP))),
+            ("model.layers.0.mlp.gate.weight", ("dense_fp", (0, rrn.Q4_TID_FFN_GATE_INP))),
+            ("layers.0.mlp.gate.weight", ("dense_fp", (0, rrn.Q4_TID_FFN_GATE_INP))),
+            ("model.language_model.layers.0.mlp.experts.0.down_proj.weight.s_row", ("expert_ftq2_srow", (0, 0, "down"))),
+            ("layers.0.mlp.experts.0.gate_up.s_row", ("expert_ftq2_gate_up_srow", (0, 0))),
+        ):
+            self.assertIsNotNone(rrn.classify_recalibratable_param(tk), f"Valid trunk key rejected: {tk}")
+            self.assertEqual(rrn._resolve_q4rm_delta_key(tk), exp_tgt)
+
+        # End-to-end: `.q4rm` patcher MUST reject `mtp.layers.0.*` rather than corrupting Trunk Layer 0
+        with tempfile.TemporaryDirectory(prefix="v7_pr182_mtp_") as td:
+            tdp = Path(td)
+            ckpt = tdp / "ckpt"
+            q4_in = tdp / "in.q4rm"
+            _make_mixed_fitq2_ckpt(ckpt, n_layers=1, n_experts=4, hidden=64, inter=32, codes=["fq1p5", "fq3", "fq4", "fq1p5"])
+            p2q.pack_fitq2_to_q4rm(ckpt, q4_in, max_expert_codes=3, allow_experts_only=True)
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_q4rm_0b(
+                    q4_in,
+                    tdp / "bad_mtp.q4rm",
+                    {"mtp.layers.0.mlp.gate.weight": np.ones((4, 64), dtype=np.float32)},
+                )
+
+        # --- [PR182-2] BilingualKLFlipGuard non-finite rejection & unpoisoned best_pooled_kl ---
+        base_m = {
+            "pooled_weighted_kl": 0.45,
+            "pooled_uniform_kl": 0.42,
+            "per_domain": {
+                "arabic": {"top1_flips": 3, "mean_kl": 0.50, "weighted_kl": 0.50},
+                "english": {"top1_flips": 2, "mean_kl": 0.40, "weighted_kl": 0.40},
+            },
+        }
+        # Reject non-finite baseline or non-finite max_domain_kl_regress in __init__
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                rrn.BilingualKLFlipGuard(base_m, max_domain_kl_regress=bad_val)
+            bad_base = json.loads(json.dumps(base_m))
+            bad_base["pooled_weighted_kl"] = bad_val
+            with self.assertRaises(ValueError):
+                rrn.BilingualKLFlipGuard(bad_base)
+            bad_dom_base = json.loads(json.dumps(base_m))
+            bad_dom_base["per_domain"]["arabic"]["mean_kl"] = bad_val
+            with self.assertRaises(ValueError):
+                rrn.BilingualKLFlipGuard(bad_dom_base)
+
+        guard = rrn.BilingualKLFlipGuard(base_m, max_flip_regress=0, max_domain_kl_regress=0.0)
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            # Non-finite pooled KL
+            cand_p = json.loads(json.dumps(base_m))
+            cand_p["pooled_weighted_kl"] = bad_val
+            ok_p, viols_p = guard.check_candidate(cand_p)
+            self.assertFalse(ok_p, f"Guard accepted non-finite pooled_weighted_kl={bad_val}")
+            self.assertTrue(any("non_finite_pooled_kl" in v for v in viols_p), viols_p)
+            self.assertEqual(guard.best_pooled_kl, 0.45)
+            self.assertEqual(guard.accepted_updates, 0)
+
+            # Non-finite per-domain mean_kl even when pooled KL improved
+            cand_d = json.loads(json.dumps(base_m))
+            cand_d["pooled_weighted_kl"] = 0.30
+            cand_d["per_domain"]["arabic"]["mean_kl"] = bad_val
+            ok_d, viols_d = guard.check_candidate(cand_d)
+            self.assertFalse(ok_d, f"Guard accepted non-finite domain mean_kl={bad_val}")
+            self.assertTrue(any("domain=arabic:non_finite_kl" in v for v in viols_d), viols_d)
+            self.assertEqual(guard.best_pooled_kl, 0.45)
+            self.assertEqual(guard.accepted_updates, 0)
+
+        # A valid finite improving candidate MUST still be accepted after non-finite rejections
+        good_cand = {
+            "pooled_weighted_kl": 0.38,
+            "pooled_uniform_kl": 0.36,
+            "per_domain": {
+                "arabic": {"top1_flips": 2, "mean_kl": 0.42, "weighted_kl": 0.42},
+                "english": {"top1_flips": 2, "mean_kl": 0.35, "weighted_kl": 0.35},
+            },
+        }
+        ok_g, viols_g = guard.check_candidate(good_cand)
+        self.assertTrue(ok_g, viols_g)
+        self.assertEqual(viols_g, [])
+        self.assertAlmostEqual(guard.best_pooled_kl, 0.38, places=12)
+        self.assertEqual(guard.accepted_updates, 1)
+
+        # --- [PR182-3] Exact expert backprop gradient vs central finite differences ---
+        rng = np.random.default_rng(2026197)
+        t_len, d_dim, n_exp = 6, 12, 4
+        x_in = rng.normal(0.0, 1.0, size=(t_len, d_dim))
+        hc_norm = rng.uniform(0.85, 1.15, size=(d_dim,))
+        w_norm = rng.uniform(0.85, 1.15, size=(d_dim,))
+        w_exp = rng.normal(0.0, 0.4, size=(n_exp, d_dim, d_dim))  # strictly non-symmetric!
+        r_probs = rrn._softmax(rng.normal(0.0, 0.5, size=(t_len, n_exp)))
+        d_out = rng.normal(0.0, 1.0, size=(t_len, d_dim))
+
+        def _moe_scalar_loss(hc_n: np.ndarray, wn: np.ndarray) -> float:
+            x_hc_hat = x_in / np.sqrt(np.mean(x_in * x_in, axis=-1, keepdims=True) + 1e-6)
+            h_hc = x_hc_hat * hc_n[None, :]
+            h_n_hat = h_hc / np.sqrt(np.mean(h_hc * h_hc, axis=-1, keepdims=True) + 1e-6)
+            h_n = h_n_hat * wn[None, :]
+            exp_outs = np.einsum("td,eod->teo", h_n, w_exp)
+            moe_out = np.einsum("te,ted->td", r_probs, exp_outs)
+            return float(np.sum(d_out * moe_out))
+
+        # Analytical gradient using production `_moe_backprop_dh_n`
+        x_hc_hat = x_in / np.sqrt(np.mean(x_in * x_in, axis=-1, keepdims=True) + 1e-6)
+        h_hc = x_hc_hat * hc_norm[None, :]
+        inv_r = 1.0 / np.sqrt(np.mean(h_hc * h_hc, axis=-1, keepdims=True) + 1e-6)
+        h_n_hat = h_hc * inv_r
+        dh_n = rrn._moe_backprop_dh_n(d_out, r_probs, w_exp)
+        g_norm_an = np.sum(dh_n * h_n_hat, axis=0)
+        dh_n_hat = dh_n * w_norm[None, :]
+        dh_hc = inv_r * (dh_n_hat - (np.mean(dh_n_hat * h_n_hat, axis=-1, keepdims=True) * h_n_hat))
+        g_hc_norm_an = np.sum(dh_hc * x_hc_hat, axis=0)
+
+        eps_fd = 1e-6
+        g_norm_fd = np.zeros_like(w_norm)
+        g_hc_norm_fd = np.zeros_like(hc_norm)
+        for j in range(d_dim):
+            wn_p, wn_m = w_norm.copy(), w_norm.copy()
+            wn_p[j] += eps_fd
+            wn_m[j] -= eps_fd
+            g_norm_fd[j] = (_moe_scalar_loss(hc_norm, wn_p) - _moe_scalar_loss(hc_norm, wn_m)) / (2.0 * eps_fd)
+
+            hc_p, hc_m = hc_norm.copy(), hc_norm.copy()
+            hc_p[j] += eps_fd
+            hc_m[j] -= eps_fd
+            g_hc_norm_fd[j] = (_moe_scalar_loss(hc_p, w_norm) - _moe_scalar_loss(hc_m, w_norm)) / (2.0 * eps_fd)
+
+        self.assertLess(float(np.max(np.abs(g_norm_an - g_norm_fd))), 1e-8)
+        self.assertLess(float(np.max(np.abs(g_hc_norm_an - g_hc_norm_fd))), 1e-8)
+
 
 if __name__ == "__main__":
     unittest.main()

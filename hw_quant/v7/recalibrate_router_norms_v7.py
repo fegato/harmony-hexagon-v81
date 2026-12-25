@@ -220,8 +220,42 @@ def parse_param_groups(raw: str | Sequence[str] | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
 
 
+# Non-trunk parameter prefixes (MTP heads, vision towers, multimodal projectors)
+# that MUST NEVER be recalibrated or mapped onto LLM trunk layer indices in `.q4rm`.
+_NON_TRUNK_PREFIXES: tuple[str, ...] = (
+    "mtp.",
+    "model.mtp.",
+    "language_model.mtp.",
+    "model.language_model.mtp.",
+    "visual.",
+    "model.visual.",
+    "vision_tower.",
+    "model.vision_tower.",
+    "multi_modal_projector.",
+    "model.multi_modal_projector.",
+)
+
+
+def _strip_model_prefix(name: str) -> str:
+    tail = name
+    for pfx in ("model.language_model.", "language_model.", "model."):
+        if tail.startswith(pfx):
+            return tail[len(pfx):]
+    return tail
+
+
+def _is_non_trunk_param(name: str) -> bool:
+    """Return True if `name` belongs to a non-trunk module (MTP, vision tower, multimodal projector)."""
+    if name.startswith(_NON_TRUNK_PREFIXES):
+        return True
+    tail = _strip_model_prefix(name)
+    return tail.startswith(("mtp.", "visual.", "vision_tower.", "multi_modal_projector."))
+
+
 def classify_recalibratable_param(name: str) -> str | None:
     """Classify `name` into its `+0 B` trainable group (`router|norms|hyper_connection|s_row`) or None."""
+    if _is_non_trunk_param(name):
+        return None
     for grp, pats in PARAM_GROUP_PATTERNS.items():
         if any(p.search(name) is not None for p in pats):
             return grp
@@ -433,12 +467,21 @@ class BilingualKLFlipGuard:
     ) -> None:
         if max_flip_regress < 0:
             raise ValueError(f"max_flip_regress must be >= 0, got {max_flip_regress}")
-        if max_domain_kl_regress < 0.0:
-            raise ValueError(f"max_domain_kl_regress must be >= 0.0, got {max_domain_kl_regress}")
+        if not math.isfinite(max_domain_kl_regress) or max_domain_kl_regress < 0.0:
+            raise ValueError(
+                f"max_domain_kl_regress must be finite and >= 0.0, got {max_domain_kl_regress}"
+            )
+        base_pooled = float(baseline_metrics["pooled_weighted_kl"])
+        if not math.isfinite(base_pooled):
+            raise ValueError(f"Baseline pooled_weighted_kl must be finite, got {base_pooled}")
+        for dom, b_rec in sorted(baseline_metrics.get("per_domain", {}).items()):
+            b_kl = float(b_rec["mean_kl"])
+            if not math.isfinite(b_kl):
+                raise ValueError(f"Baseline domain={dom} mean_kl must be finite, got {b_kl}")
         self.baseline = baseline_metrics
         self.max_flip_regress = int(max_flip_regress)
         self.max_domain_kl_regress = float(max_domain_kl_regress)
-        self.best_pooled_kl = float(baseline_metrics["pooled_weighted_kl"])
+        self.best_pooled_kl = base_pooled
         self.accepted_updates = 0
         self.rejected_updates = 0
         self.last_violations: list[str] = []
@@ -458,16 +501,25 @@ class BilingualKLFlipGuard:
                 violations.append(
                     f"domain={dom}:flip_regress=+{flip_delta}>{self.max_flip_regress}"
                 )
+            c_kl = float(c_rec["mean_kl"])
             kl_lim = float(b_rec["mean_kl"]) * (1.0 + self.max_domain_kl_regress) + 1e-12
-            if float(c_rec["mean_kl"]) > kl_lim:
+            if not math.isfinite(c_kl):
+                violations.append(f"domain={dom}:non_finite_kl={c_kl}")
+            elif c_kl > kl_lim:
                 violations.append(
-                    f"domain={dom}:kl_regress={float(c_rec['mean_kl']):.8f}>{kl_lim:.8f}"
+                    f"domain={dom}:kl_regress={c_kl:.8f}>{kl_lim:.8f}"
                 )
+            if "weighted_kl" in c_rec and not math.isfinite(float(c_rec["weighted_kl"])):
+                violations.append(f"domain={dom}:non_finite_weighted_kl={c_rec['weighted_kl']}")
         cand_pooled = float(cand_metrics["pooled_weighted_kl"])
-        if cand_pooled >= self.best_pooled_kl - 1e-12:
+        if not math.isfinite(cand_pooled):
+            violations.append(f"non_finite_pooled_kl:{cand_pooled}")
+        elif cand_pooled >= self.best_pooled_kl - 1e-12:
             violations.append(
                 f"pooled_kl_not_improved:{cand_pooled:.8f}>={self.best_pooled_kl:.8f}"
             )
+        if "pooled_uniform_kl" in cand_metrics and not math.isfinite(float(cand_metrics["pooled_uniform_kl"])):
+            violations.append(f"non_finite_pooled_uniform_kl:{cand_metrics['pooled_uniform_kl']}")
         if violations:
             self.rejected_updates += 1
             self.last_violations = list(violations)
@@ -647,10 +699,10 @@ def _encode_fp_blob(
 
 
 _Q4RM_EXPERT_SROW_RE = re.compile(
-    r"(?:^|\.)layers\.(\d+)\.mlp\.experts\.(\d+)\."
+    r"^layers\.(\d+)\.mlp\.experts\.(\d+)\."
     r"(gate_up_proj|gate_up|w13|gate_proj|up_proj|down_proj|gate|up|down|w1|w2|w3)(?:\.weight)?\.s_row$"
 )
-_Q4RM_LAYER_DENSE_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
+_Q4RM_LAYER_DENSE_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
 
 _DENSE_SUFFIX_TO_TID: dict[str, int] = {
     "mlp.gate.weight": Q4_TID_FFN_GATE_INP,
@@ -723,16 +775,8 @@ _PROJ_ALIAS_MAP: dict[str, str] = {
 }
 
 
-def _strip_model_prefix(name: str) -> str:
-    tail = name
-    for pfx in ("model.language_model.", "language_model.", "model."):
-        if tail.startswith(pfx):
-            return tail[len(pfx):]
-    return tail
-
-
 def _resolve_q4rm_delta_key(name: str) -> tuple[str, Any] | None:
-    """Map a calibrated parameter key to its exact `.q4rm` target.
+    """Map a calibrated trunk parameter key to its exact `.q4rm` target.
 
     Returns one of:
       - `("expert_ftq2_srow", (lid, eid, "gate"|"up"|"down"))`
@@ -740,9 +784,13 @@ def _resolve_q4rm_delta_key(name: str) -> tuple[str, Any] | None:
       - `("dense_ftq2_srow", (lid, tid))`
       - `("dense_ftq2_index_qk_srow", lid)` (fused `self_attn.indexer.index_qk_proj` split Q/K)
       - `("dense_fp", (lid, tid))`
-      - `None` if unrecognized
+      - `None` if unrecognized or non-trunk (`mtp.*`, `model.visual.*`, etc.)
     """
-    m_es = _Q4RM_EXPERT_SROW_RE.search(name)
+    if _is_non_trunk_param(name):
+        return None
+
+    tail = _strip_model_prefix(name)
+    m_es = _Q4RM_EXPERT_SROW_RE.match(tail)
     if m_es is not None:
         lid, eid, raw_proj = int(m_es.group(1)), int(m_es.group(2)), m_es.group(3)
         proj = _PROJ_ALIAS_MAP[raw_proj]
@@ -757,7 +805,7 @@ def _resolve_q4rm_delta_key(name: str) -> tuple[str, Any] | None:
         tail_b = _strip_model_prefix(base)
         if tail_b in _GLOBAL_DENSE_FTQ2_SROW_TO_TID:
             return ("dense_ftq2_srow", (Q4_LAYER_GLOBAL, _GLOBAL_DENSE_FTQ2_SROW_TO_TID[tail_b]))
-        m_ld_s = _Q4RM_LAYER_DENSE_RE.search(base)
+        m_ld_s = _Q4RM_LAYER_DENSE_RE.match(tail_b)
         if m_ld_s is not None:
             lid = int(m_ld_s.group(1))
             sub = m_ld_s.group(2)
@@ -767,11 +815,10 @@ def _resolve_q4rm_delta_key(name: str) -> tuple[str, Any] | None:
                 return ("dense_ftq2_srow", (lid, _DENSE_FTQ2_SROW_SUFFIX_TO_TID[sub]))
         return None
 
-    tail = _strip_model_prefix(name)
     if tail in ("hyper_connection_mixer.hc_norm.weight", "output_hc_norm.weight", "norm.weight"):
         return ("dense_fp", (Q4_LAYER_GLOBAL, Q4_TID_OUTPUT_HC_NORM))
 
-    m_ld = _Q4RM_LAYER_DENSE_RE.search(name)
+    m_ld = _Q4RM_LAYER_DENSE_RE.match(tail)
     if m_ld is not None:
         lid = int(m_ld.group(1))
         sub = m_ld.group(2)
@@ -1617,6 +1664,15 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-xc))
 
 
+def _moe_backprop_dh_n(
+    d_out: np.ndarray,
+    r_probs: np.ndarray,
+    w_exp: np.ndarray,
+) -> np.ndarray:
+    """Exact MoE expert projection backprop for `exp_outs = einsum('td,eod->teo', h_n, w_exp)`."""
+    return np.einsum("to,te,eod->td", d_out, r_probs, w_exp)
+
+
 def _quant_dequant_w3(w: np.ndarray) -> np.ndarray:
     """Coarse symmetric 3-bit quantization to inject realistic MoE quantization noise."""
     amax = np.max(np.abs(w), axis=-1, keepdims=True)
@@ -1734,7 +1790,7 @@ def recalibrate_synthetic_moe_numpy(
     for step in range(steps):
         p_stu, cache = _forward(x_in, w_norm, w_router, w_sgate, w_experts_q, w_shared_q, w_lm_q)
         cur_kl, _, _ = _eval_kl(p_stu)
-        if cur_kl < best_kl:
+        if math.isfinite(cur_kl) and cur_kl < best_kl:
             best_kl = cur_kl
             best_params = (w_norm.copy(), w_router.copy(), w_sgate.copy())
 
@@ -1755,7 +1811,7 @@ def recalibrate_synthetic_moe_numpy(
         g_router = dr_logits.T @ cache["h_n"] + 2.0 * l2_reg * (w_router - w_router_0)
 
         dh_n = (
-            np.einsum("td,te,eod->to", dy, r_probs, w_experts_q)
+            _moe_backprop_dh_n(dy, r_probs, w_experts_q)
             + dr_logits @ w_router
             + (dy * sg) @ w_shared_q
             + dsg_raw @ w_sgate
@@ -1777,7 +1833,7 @@ def recalibrate_synthetic_moe_numpy(
 
     p_fin, _ = _forward(x_in, w_norm, w_router, w_sgate, w_experts_q, w_shared_q, w_lm_q)
     fin_kl, _, _ = _eval_kl(p_fin)
-    if fin_kl < best_kl:
+    if math.isfinite(fin_kl) and fin_kl < best_kl:
         best_params = (w_norm.copy(), w_router.copy(), w_sgate.copy())
 
     w_norm, w_router, w_sgate = best_params
@@ -2054,7 +2110,7 @@ def recalibrate_fitq2_bilingual_numpy(
         g_srow = np.einsum("to,te,teo->eo", dblock, r_probs, base_proj) + 2.0 * l2_reg * (s_row - s_row_0)
 
         dh_n = (
-            np.einsum("td,te,eod->to", dblock, r_probs, w_exp_cur)
+            _moe_backprop_dh_n(dblock, r_probs, w_exp_cur)
             + dr_logits @ w_router
             + (dblock * sg) @ w_shared_q
             + dsg_raw @ w_sgate

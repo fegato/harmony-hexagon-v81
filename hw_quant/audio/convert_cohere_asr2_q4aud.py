@@ -350,18 +350,25 @@ def compute_cohere_q4_sensitivity(arr: np.ndarray) -> Dict[str, float]:
     a = np.ascontiguousarray(arr, dtype=np.float32)
     raw4, sqnr4 = qio.encode_tensor(a, qio.QT_Q4_0_G32)
     del raw4
-    sig = float(np.sum(a * a, dtype=np.float64))
-    rms = math.sqrt(sig / max(1, a.size))
-    amax = float(np.max(np.abs(a))) if a.size > 0 else 0.0
+    a64 = a.astype(np.float64)
+    sig = float(np.sum(a64 * a64))
+    rms = math.sqrt(sig / max(1, a64.size))
+    amax = float(np.max(np.abs(a64))) if a64.size > 0 else 0.0
     outlier_ratio = amax / max(rms, 1e-12)
-    flat = a.ravel()
+    flat = a64.ravel()
     if flat.size > 1_000_000:
         flat = flat[:: max(1, flat.size // 1_000_000)]
-    mu = float(np.mean(flat, dtype=np.float64))
-    d = flat - np.float32(mu)
-    d2 = d * d
-    var = float(np.mean(d2, dtype=np.float64))
-    kurt = (float(np.mean(d2 * d2, dtype=np.float64)) / max(var * var, 1e-30)) - 3.0 if var > 1e-24 else 0.0
+    if flat.size > 0:
+        mu = float(np.mean(flat))
+        d = flat - mu
+        d2 = d * d
+        var = float(np.mean(d2))
+        if var > 1e-24:
+            kurt = (float(np.mean(d2 * d2)) / (var * var)) - 3.0
+        else:
+            kurt = 0.0
+    else:
+        kurt = 0.0
     return {
         "sqnr_q4_db": float(sqnr4),
         "outlier_ratio": float(outlier_ratio),
