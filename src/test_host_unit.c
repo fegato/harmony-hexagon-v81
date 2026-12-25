@@ -31959,6 +31959,11 @@ typedef struct t302_mock_dmabuf_ctx {
     uint32_t            free_calls;
     uint32_t            reclaim_calls;
     uint32_t            alloc_calls;
+    uint32_t            alloc_ok_calls;
+    uint32_t            max_alloc_ok;      /* 0 = unlimited; >0 caps successful allocs for partial-regrow test */
+    size_t              last_unmap_size;
+    uint64_t            last_reclaim_va;
+    uint64_t            last_reclaim_len;
     bool                drain_order_ok;
     bool                fail_next_unmap;
     bool                fail_reclaim_quarantine;
@@ -31980,23 +31985,28 @@ static int t302_mock_unmap_and_free(void *user,
         m->unmap_order[m->unmap_calls] = chunk_idx;
     }
     m->unmap_calls++;
+    m->last_unmap_size = chunk->size_bytes;
 
     /* Strict drain-before-free invariant: NO shared slot or lookup may reference this chunk VA! */
     const uint64_t va_lo = chunk->dsp_addr;
     const uint64_t va_hi = chunk->dsp_addr + (uint64_t)chunk->size_bytes;
-    for (uint32_t s = 0u; s < m->n_sh_slots; s++) {
-        const q4_exp_slot_t *sl = &m->sh_slots[s];
-        if (sl->dsp_vaddr >= va_lo && sl->dsp_vaddr < va_hi) {
-            m->drain_order_ok = false;
+    if (m->sh_slots) {
+        for (uint32_t s = 0u; s < m->n_sh_slots; s++) {
+            const q4_exp_slot_t *sl = &m->sh_slots[s];
+            if (sl->dsp_vaddr >= va_lo && sl->dsp_vaddr < va_hi) {
+                m->drain_order_ok = false;
+            }
         }
     }
-    for (uint32_t k = 0u; k < m->n_experts_total; k++) {
-        uint32_t sid = m->sh_lookup[k];
-        if (sid != Q4_SLOT_INVALID && sid < m->n_sh_slots) {
-            const q4_exp_slot_t *sl = &m->sh_slots[sid];
-            if ((sl->state != Q4_SLOT_READY && sl->state != Q4_SLOT_PINNED) ||
-                (sl->dsp_vaddr >= va_lo && sl->dsp_vaddr < va_hi)) {
-                m->drain_order_ok = false;
+    if (m->sh_lookup && m->sh_slots) {
+        for (uint32_t k = 0u; k < m->n_experts_total; k++) {
+            uint32_t sid = m->sh_lookup[k];
+            if (sid != Q4_SLOT_INVALID && sid < m->n_sh_slots) {
+                const q4_exp_slot_t *sl = &m->sh_slots[sid];
+                if ((sl->state != Q4_SLOT_READY && sl->state != Q4_SLOT_PINNED) ||
+                    (sl->dsp_vaddr >= va_lo && sl->dsp_vaddr < va_hi)) {
+                    m->drain_order_ok = false;
+                }
             }
         }
     }
@@ -32023,12 +32033,12 @@ static int t302_mock_reclaim_quarantined(void *user,
                                          uint64_t dsp_va,
                                          uint64_t len,
                                          uint8_t is_ext40) {
-    (void)dsp_va;
-    (void)len;
     (void)is_ext40;
     t302_mock_dmabuf_ctx_t *m = (t302_mock_dmabuf_ctx_t *)user;
     if (!m) return -1;
     m->reclaim_calls++;
+    m->last_reclaim_va  = dsp_va;
+    m->last_reclaim_len = len;
     if (m->fail_reclaim_quarantine) return -11;
     for (uint32_t i = 0u; i < 8u; i++) {
         if (m->chunk_ptrs[i] && m->chunk_fds[i] == fd) {
@@ -32051,6 +32061,10 @@ static int t302_mock_alloc_and_map(void *user,
                                    q4_rpc_chunk_desc_t *out_chunk) {
     t302_mock_dmabuf_ctx_t *m = (t302_mock_dmabuf_ctx_t *)user;
     if (!m || !out_chunk || chunk_idx >= 8u || m->chunk_ptrs[chunk_idx] != NULL) return -1;
+    m->alloc_calls++;
+    if (m->max_alloc_ok > 0u && m->alloc_ok_calls >= m->max_alloc_ok) {
+        return -ENOMEM;
+    }
     void *p = NULL;
     if (posix_memalign(&p, 4096u, size_bytes) != 0 || !p) return -ENOMEM;
     memset(p, 0, size_bytes);
@@ -32058,7 +32072,7 @@ static int t302_mock_alloc_and_map(void *user,
     m->chunk_fds[chunk_idx]  = m->next_fd++;
     m->chunk_vas[chunk_idx]  = want_ext40 ? m->next_va : 0ULL;
     if (want_ext40) m->next_va += 0x100000ULL;
-    m->alloc_calls++;
+    m->alloc_ok_calls++;
 
     memset(out_chunk, 0, sizeof(*out_chunk));
     out_chunk->host_ptr   = (uint8_t *)p;
@@ -32224,29 +32238,43 @@ static void test_v302_p0_dmabuf_elastic_and_low_ram(void) {
                       mctx.chunk_ptrs[0] != NULL && mctx.free_calls == 3u,
                       "#v302-p01 failed HAP_MEM_UNMAP quarantines chunk 0 & skips rpcmem_free (zero SMMU poisoning)");
 
-                /* Regrow blocked while chunk 0 remains quarantined */
+                /* Regrow blocked while chunk 0 remains quarantined; elastic_reclaim MUST keep elastic_shrunk=true! */
                 q4_ecache_elastic_dmabuf_result_t dres_blk;
                 (void)q4_ecache_elastic_regrow_dmabuf(ec, 0u, &dres_blk);
-                CHECK(dres_blk.chunks_regrown == 0u && q4_ecache_smmu_quarantine_count(ec) == 1u,
-                      "#v302-p01 regrow refuses to rebind quarantined chunk until SMMU unmap succeeds");
+                q4_ecache_elastic_reclaim(ec);
+                CHECK(dres_blk.chunks_regrown == 0u &&
+                      q4_ecache_smmu_quarantine_count(ec) == 1u &&
+                      q4_ecache_is_elastic_shrunk(ec),
+                      "#v302-p01 regrow/reclaim refuses to clear elastic_shrunk while SMMU quarantine is active");
 
-                /* Quarantine recovery succeeds -> all 4 chunks regrown & full-fit preload restored! */
+                /* Partial regrow (headroom caps after 2 of 4 chunks): MUST keep elastic_shrunk=true! */
                 mctx.fail_reclaim_quarantine = false;
+                mctx.max_alloc_ok            = mctx.alloc_ok_calls + 2u;
+                const uint32_t alloc_before_part = mctx.alloc_calls;
+                q4_ecache_elastic_reclaim(ec);
+                CHECK(q4_ecache_smmu_quarantine_count(ec) == 0u &&
+                      q4_ecache_active_t2_chunks(ec) == 2u &&
+                      q4_ecache_is_elastic_shrunk(ec) &&
+                      (mctx.alloc_calls - alloc_before_part) == 3u,
+                      "#v302-p01 partial regrow (2/4 chunks) keeps elastic_shrunk=true with 0 duplicate regrow pass");
+
+                /* Complete remaining 2 chunks -> elastic_shrunk clears to false & full-fit preload restored! */
+                mctx.max_alloc_ok = 0u;
                 q4_ecache_elastic_dmabuf_result_t dres_rg;
                 uint64_t rg_b = q4_ecache_elastic_regrow_dmabuf(ec, 0u, &dres_rg);
                 int pre2 = q4_ecache_preload_all_if_fits(ec);
                 q4_expert_cache_stats_t st_rg;
                 q4_ecache_get_stats(ec, &st_rg);
-                CHECK(rg_b == 4ULL * 128ULL * 1024ULL &&
-                      dres_rg.chunks_quarantine_recovered == 1u &&
-                      dres_rg.chunks_regrown == 4u &&
+                CHECK(rg_b == 2ULL * 128ULL * 1024ULL &&
+                      dres_rg.chunks_regrown == 2u &&
                       dres_rg.chunks_active == 4u &&
                       q4_ecache_smmu_quarantine_count(ec) == 0u &&
                       q4_ecache_active_t2_chunks(ec) == 4u &&
+                      !q4_ecache_is_elastic_shrunk(ec) &&
                       q4_ecache_can_fit_all(ec) && pre2 >= 24 &&
                       q4_ecache_is_all_pinned(ec) &&
                       (st_rg.used_slots + st_rg.t2_used_slots) == n_tot,
-                      "#v302-p01 quarantine drain recovers chunk 0 & regrows all 4 DMA-BUF chunks (512 KiB) cleanly");
+                      "#v302-p01 remaining regrow completes 4/4 DMA-BUF chunks, clears elastic_shrunk & restores full-fit");
             }
             q4_ecache_destroy(ec);
             free(sh_hdr); free(sh_lkp); free(sh_sl);
@@ -32254,6 +32282,96 @@ static void test_v302_p0_dmabuf_elastic_and_low_ram(void) {
             q4_ecache_destroy(ec);
         }
         for (uint32_t c = 0u; c < 4u; c++) free(mctx.chunk_ptrs[c]);
+
+        /* ---- 1b. P0-1: Carved base chunk (d05_stg tail-carved) full backing VA span on emergency shrink ---- */
+        {
+            t302_mock_dmabuf_ctx_t cctx;
+            memset(&cctx, 0, sizeof(cctx));
+            cctx.n_experts_total = n_tot;
+            cctx.drain_order_ok  = true;
+            cctx.next_fd         = 350;
+            cctx.next_va         = 0x300000000ULL;
+
+            void *bp = NULL;
+            const size_t full_b = 128u * 1024u;
+            const size_t keep_b =  96u * 1024u;
+            const size_t stg_b  =  32u * 1024u;
+            bool bp_ok = (posix_memalign(&bp, 4096u, full_b) == 0 && bp != NULL);
+            if (bp_ok) memset(bp, 0, full_b);
+            cctx.chunk_ptrs[0] = bp;
+            cctx.chunk_fds[0]  = 310;
+            cctx.chunk_vas[0]  = 0x180000000ULL;
+
+            q4_rpc_chunk_desc_t t2_base = {
+                (uint8_t *)bp, cctx.chunk_vas[0], cctx.chunk_fds[0], 20u, keep_b
+            };
+            q4_rpc_chunk_desc_t d05_stg = {
+                (uint8_t *)bp + keep_b, cctx.chunk_vas[0] + (uint64_t)keep_b,
+                cctx.chunk_fds[0], 20u, stg_b
+            };
+
+            q4_expert_cache_t *ec_c = bp_ok
+                ? q4_ecache_create(mp, n_layers, n_exp, locs, exp_sz, &c1, 1u, 2, NULL)
+                : NULL;
+            if (ec_c) {
+                q4_ecache_set_tier2_mode(ec_c, Q4_T2_DMA40);
+                uint32_t added_c = q4_ecache_attach_tier2(ec_c, &t2_base, 1u);
+                uint32_t stg_n   = q4_ecache_attach_d05_staging(ec_c, &d05_stg);
+                q4_ecache_set_t2_chunk_backing_size(ec_c, 0u, full_b);
+
+                q4_ecache_chunk_ops_t cops_c;
+                memset(&cops_c, 0, sizeof(cops_c));
+                cops_c.user                 = &cctx;
+                cops_c.unmap_and_free_chunk = t302_mock_unmap_and_free;
+                cops_c.reclaim_quarantined  = t302_mock_reclaim_quarantined;
+                cops_c.alloc_and_map_chunk  = t302_mock_alloc_and_map;
+                q4_ecache_set_chunk_ops(ec_c, &cops_c);
+                q4_ecache_set_base_chunks(ec_c, 1u);
+
+                /* Emergency min_base_chunks==0 shrink with unmap failure -> MUST quarantine FULL 128 KiB span! */
+                cctx.fail_next_unmap         = true;
+                cctx.fail_reclaim_quarantine = true;
+                q4_ecache_elastic_dmabuf_result_t dq;
+                (void)q4_ecache_elastic_shrink_dmabuf(ec_c, 0ULL, 0u, &dq);
+                /* Trigger quarantine retry to observe exact quarantined (va, len) */
+                (void)q4_ecache_elastic_regrow_dmabuf(ec_c, 0u, NULL);
+                const bool q_full_span_ok = (added_c == 6u && stg_n == 2u &&
+                                             dq.chunks_quarantined == 1u &&
+                                             cctx.last_unmap_size == full_b &&
+                                             cctx.last_reclaim_va == cctx.chunk_vas[0] &&
+                                             cctx.last_reclaim_len == (uint64_t)full_b &&
+                                             q4_ecache_smmu_quarantine_count(ec_c) == 1u &&
+                                             q4_ecache_is_elastic_shrunk(ec_c));
+
+                /* Recover quarantine, regrow full 128 KiB, then clean emergency shrink MUST account full 128 KiB! */
+                cctx.fail_reclaim_quarantine = false;
+                q4_ecache_elastic_dmabuf_result_t drg, dsh;
+                uint64_t rg_full = q4_ecache_elastic_regrow_dmabuf(ec_c, 0u, &drg);
+                uint64_t sh_full = q4_ecache_elastic_shrink_dmabuf(ec_c, 0ULL, 0u, &dsh);
+                /* Also test explicit regrow-failure quarantine helper (q4_ecache_quarantine_t2_chunk) */
+                cctx.fail_reclaim_quarantine = true;
+                q4_ecache_quarantine_t2_chunk(ec_c, 0u, 399, 0x390000000ULL, full_b, -19, true);
+                const bool ext_q_set = (q4_ecache_smmu_quarantine_count(ec_c) == 1u &&
+                                        q4_ecache_is_elastic_shrunk(ec_c));
+                cctx.fail_reclaim_quarantine = false;
+                q4_ecache_elastic_dmabuf_result_t drg2;
+                (void)q4_ecache_elastic_regrow_dmabuf(ec_c, 0u, &drg2);
+                const bool ext_q_clr = (drg2.chunks_quarantine_recovered == 1u &&
+                                        q4_ecache_smmu_quarantine_count(ec_c) == 0u &&
+                                        drg2.chunks_active == 1u &&
+                                        !q4_ecache_is_elastic_shrunk(ec_c));
+                CHECK(q_full_span_ok && ext_q_set && ext_q_clr &&
+                      rg_full == (uint64_t)full_b && drg.chunks_regrown == 1u &&
+                      sh_full == (uint64_t)full_b && dsh.dmabuf_bytes_reclaimed == (uint64_t)full_b &&
+                      cctx.last_unmap_size == full_b &&
+                      q4_ecache_smmu_quarantine_count(ec_c) == 0u,
+                      "#v302-p01 carved base chunk (keep_b+d05_stg) quarantines, regrows & accounts full 128 KiB backing VA");
+                q4_ecache_destroy(ec_c);
+            } else {
+                CHECK(false, "#v302-p01 carved base chunk fixture alloc");
+            }
+            free(cctx.chunk_ptrs[0]);
+        }
         free(t1m);
         (void)unlink(mp);
     }

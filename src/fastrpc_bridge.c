@@ -9731,22 +9731,26 @@ static void dsp_unmap_one_fd(q4_engine_t *eng, const char *label, int fd,
                              void *host_ptr, size_t size_bytes,
                              bool *io_va_mapped, bool *io_dsp_mapped,
                              uint32_t *io_va_cnt, uint32_t *io_mm_cnt, uint32_t *io_errs) {
+    bool va_ok = true;
     if (io_va_mapped && *io_va_mapped) {
         if (eng->dsp_open && fd >= 0) {
             int32_t urc = 0;
             int rpc_rc = q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
             if (rpc_rc != 0 || urc != 0) {
+                va_ok = false;
                 if (io_errs) (*io_errs)++;
                 fprintf(stderr,
                         "[q4-npu] WARN: q4_dsp_unmap_fd_va(%s fd=%d sz=%.1f MiB) rpc=0x%x urc=%d\n",
                         label, fd, (double)size_bytes / 1048576.0, (unsigned)rpc_rc, urc);
-            } else if (io_va_cnt) {
-                (*io_va_cnt)++;
+            } else {
+                *io_va_mapped = false;
+                if (io_va_cnt) (*io_va_cnt)++;
             }
+        } else {
+            *io_va_mapped = false;
         }
-        *io_va_mapped = false;
     }
-    if (io_dsp_mapped && *io_dsp_mapped) {
+    if (io_dsp_mapped && *io_dsp_mapped && va_ok) {
         if (host_ptr && fd >= 0) {
             int fmrc = fastrpc_munmap(CDSP_DOMAIN_ID, fd, host_ptr, size_bytes);
             if (fmrc != 0) {
@@ -9754,11 +9758,13 @@ static void dsp_unmap_one_fd(q4_engine_t *eng, const char *label, int fd,
                 fprintf(stderr,
                         "[q4-npu] WARN: fastrpc_munmap(%s fd=%d sz=%.1f MiB) rc=0x%x\n",
                         label, fd, (double)size_bytes / 1048576.0, (unsigned)fmrc);
-            } else if (io_mm_cnt) {
-                (*io_mm_cnt)++;
+            } else {
+                *io_dsp_mapped = false;
+                if (io_mm_cnt) (*io_mm_cnt)++;
             }
+        } else {
+            *io_dsp_mapped = false;
         }
-        *io_dsp_mapped = false;
     }
 }
 
@@ -9898,8 +9904,24 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
     eng->n_slabs = 0u;
     for (uint32_t i = 0; i < eng->n_t2_chunks; i++) {
         if (eng->t2_chunks[i].host_ptr) {
-            if (eng->t2_chunk_is_rpcmem[i]) { rpcmem_free(eng->t2_chunks[i].host_ptr); free_rpc_cnt++; }
-            else free(eng->t2_chunks[i].host_ptr);
+            if (eng->t2_chunk_is_rpcmem[i]) {
+                /* SMMU SSR guard: NEVER call rpcmem_free when SMMU or unclosed DSP VA mapping remains! */
+                const bool smmu_unsafe = eng->t2_chunk_dsp_mapped[i] ||
+                                         (!dsp_clean_close && eng->t2_chunk_va_mapped[i]);
+                if (!smmu_unsafe) {
+                    rpcmem_free(eng->t2_chunks[i].host_ptr);
+                    free_rpc_cnt++;
+                } else {
+                    fprintf(stderr,
+                            "[q4-npu] WARN: skipping rpcmem_free(t2_chunk[%u] fd=%d) — SMMU/VA unmap failed (dsp_mapped=%d va_mapped=%d close_ok=%d)\n",
+                            i, eng->t2_chunks[i].dmabuf_fd,
+                            eng->t2_chunk_dsp_mapped[i] ? 1 : 0,
+                            eng->t2_chunk_va_mapped[i] ? 1 : 0,
+                            dsp_clean_close ? 1 : 0);
+                }
+            } else {
+                free(eng->t2_chunks[i].host_ptr);
+            }
         }
         memset(&eng->t2_chunks[i], 0, sizeof(eng->t2_chunks[i]));
         eng->t2_chunks[i].dmabuf_fd   = -1;
@@ -9928,20 +9950,46 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
     }
     if (eng->two_pass_arena.base_ptr || eng->two_pass_arena.ctrl_base_ptr) {
         if (eng->two_pass_arena.ctrl_base_ptr) {
-            if (eng->two_pass_arena.ctrl_is_rpcmem) { rpcmem_free(eng->two_pass_arena.ctrl_base_ptr); free_rpc_cnt++; }
-            else free(eng->two_pass_arena.ctrl_base_ptr);
+            if (eng->two_pass_arena.ctrl_is_rpcmem) {
+                if (!eng->two_pass_arena.ctrl_dsp_mapped &&
+                    (dsp_clean_close || !eng->two_pass_arena.ctrl_va_mapped)) {
+                    rpcmem_free(eng->two_pass_arena.ctrl_base_ptr);
+                    free_rpc_cnt++;
+                } else {
+                    fprintf(stderr, "[q4-npu] WARN: skipping rpcmem_free(two_pass_ctrl) — SMMU/VA unmap failed\n");
+                }
+            } else {
+                free(eng->two_pass_arena.ctrl_base_ptr);
+            }
         }
         if (eng->two_pass_arena.base_ptr) {
-            if (eng->two_pass_arena.is_rpcmem) { rpcmem_free(eng->two_pass_arena.base_ptr); free_rpc_cnt++; }
-            else free(eng->two_pass_arena.base_ptr);
+            if (eng->two_pass_arena.is_rpcmem) {
+                if (!eng->two_pass_arena.dsp_mapped &&
+                    (dsp_clean_close || !eng->two_pass_arena.va_mapped)) {
+                    rpcmem_free(eng->two_pass_arena.base_ptr);
+                    free_rpc_cnt++;
+                } else {
+                    fprintf(stderr, "[q4-npu] WARN: skipping rpcmem_free(two_pass_data) — SMMU/VA unmap failed\n");
+                }
+            } else {
+                free(eng->two_pass_arena.base_ptr);
+            }
         }
         memset(&eng->two_pass_arena, 0, sizeof(eng->two_pass_arena));
         eng->two_pass_arena.dmabuf_fd      = -1;
         eng->two_pass_arena.ctrl_dmabuf_fd = -1;
     }
     if (eng->tp_df_taps_ptr) {
-        if (eng->tp_df_taps_is_rpcmem) { rpcmem_free(eng->tp_df_taps_ptr); free_rpc_cnt++; }
-        else free(eng->tp_df_taps_ptr);
+        if (eng->tp_df_taps_is_rpcmem) {
+            if (!eng->tp_df_taps_dsp_mapped && (dsp_clean_close || !eng->tp_df_taps_va_mapped)) {
+                rpcmem_free(eng->tp_df_taps_ptr);
+                free_rpc_cnt++;
+            } else {
+                fprintf(stderr, "[q4-npu] WARN: skipping rpcmem_free(tp_df_taps) — SMMU/VA unmap failed\n");
+            }
+        } else {
+            free(eng->tp_df_taps_ptr);
+        }
         eng->tp_df_taps_ptr        = NULL;
         eng->tp_df_taps_va         = 0ULL;
         eng->tp_df_taps_fd         = -1;
@@ -9952,8 +10000,16 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
     }
     if (eng->tp_ygpu_ptr) {
         if (!eng->tp_ygpu_aliases_dense_io) {
-            if (eng->tp_ygpu_is_rpcmem) { rpcmem_free(eng->tp_ygpu_ptr); free_rpc_cnt++; }
-            else free(eng->tp_ygpu_ptr);
+            if (eng->tp_ygpu_is_rpcmem) {
+                if (!eng->tp_ygpu_dsp_mapped && (dsp_clean_close || !eng->tp_ygpu_va_mapped)) {
+                    rpcmem_free(eng->tp_ygpu_ptr);
+                    free_rpc_cnt++;
+                } else {
+                    fprintf(stderr, "[q4-npu] WARN: skipping rpcmem_free(tp_ygpu) — SMMU/VA unmap failed\n");
+                }
+            } else {
+                free(eng->tp_ygpu_ptr);
+            }
         }
         eng->tp_ygpu_ptr              = NULL;
         eng->tp_ygpu_va               = 0ULL;
@@ -10242,10 +10298,58 @@ static int eng_t2_chunk_alloc_and_map(void *user,
         int32_t dmrc = -1;
         uint64 dpa = 0ULL;
         uint64 dva_raw = 0ULL;
-        if (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva_raw, &dpa) != 0 ||
-            dmrc != 0 || !q4_va_is_ext40(dva_raw)) {
-            (void)fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, alloc_sz);
-            rpcmem_free(p);
+        const int map_rpc = q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva_raw, &dpa);
+        if (map_rpc != 0 || dmrc != 0 || !q4_va_is_ext40(dva_raw)) {
+            /* If q4_dsp_map_fd_va succeeded with a non-ext40 (32-bit) VA, unmap the DSP VA FIRST
+             * before fastrpc_munmap! Never call rpcmem_free if either unmap fails (CDSP SMMU SSR guard). */
+            bool va_still_mapped = (map_rpc == 0 && dmrc == 0 && dva_raw != 0ULL);
+            int32_t q_rc = (dmrc != 0) ? dmrc : ((map_rpc != 0) ? map_rpc : -1);
+            if (va_still_mapped) {
+                int32_t urc = 0;
+                int urpc = q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+                if (urpc == 0 && urc == 0) {
+                    va_still_mapped = false;
+                } else {
+                    q_rc = (urc != 0) ? urc : urpc;
+                }
+            }
+            bool mm_still_mapped = dsp_mapped;
+            if (!va_still_mapped && mm_still_mapped) {
+                int fmrc = fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, alloc_sz);
+                if (fmrc == 0) {
+                    mm_still_mapped = false;
+                } else {
+                    q_rc = fmrc;
+                }
+            }
+            if (!va_still_mapped && !mm_still_mapped) {
+                rpcmem_free(p);
+            } else {
+                const uint64_t q_va = va_still_mapped ? (uint64_t)dva_raw : 0ULL;
+                eng->t2_chunks[chunk_idx].host_ptr   = (uint8_t *)p;
+                eng->t2_chunks[chunk_idx].dsp_addr   = q_va;
+                eng->t2_chunks[chunk_idx].dmabuf_fd  = fd;
+                eng->t2_chunks[chunk_idx].region_id  = region_id;
+                eng->t2_chunks[chunk_idx].size_bytes = alloc_sz;
+                eng->t2_chunk_is_rpcmem[chunk_idx]   = true;
+                eng->t2_chunk_dsp_mapped[chunk_idx]  = mm_still_mapped;
+                eng->t2_chunk_va_mapped[chunk_idx]   = va_still_mapped;
+                eng->t2_chunk_quarantined[chunk_idx] = true;
+                eng->hw.t2_ecache_bytes     += (uint64_t)alloc_sz;
+                eng->hw.ecache_bytes        += (uint64_t)alloc_sz;
+                eng->hw.dma_buf_t2_bytes    += (uint64_t)alloc_sz;
+                eng->hw.dma_buf_total_bytes += (uint64_t)alloc_sz;
+                eng->hw.rpcmem_total_bytes  += (uint64_t)alloc_sz;
+                eng->tot_alloc_bytes        += (uint64_t)alloc_sz;
+                if (eng->ecache) {
+                    q4_ecache_quarantine_t2_chunk(eng->ecache, chunk_idx, fd, q_va, alloc_sz,
+                                                  q_rc, q4_va_is_ext40(q_va));
+                }
+                fprintf(stderr,
+                        "[q4-npu] WARN: regrow t2_chunk[%u] failed ext40 map & unmap (fd=%d va=0x%llx va_m=%d dsp_m=%d) — quarantined, skipping rpcmem_free\n",
+                        chunk_idx, fd, (unsigned long long)dva_raw,
+                        va_still_mapped ? 1 : 0, mm_still_mapped ? 1 : 0);
+            }
             return -1;
         }
         dva       = dva_raw;
@@ -11153,6 +11257,11 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     }
                 }
                 (void)q4_ecache_attach_tier2(eng->ecache, t2_attach, eng->n_t2_chunks);
+                if (carved_d05_stg) {
+                    /* P0-1: Record full backing slab size (keep_b + stg_bytes) on base chunk 0
+                     * so emergency min_base_chunks==0 shrink/quarantine covers the entire DMA-BUF VA! */
+                    q4_ecache_set_t2_chunk_backing_size(eng->ecache, 0u, eng->t2_chunks[0].size_bytes);
+                }
                 if (carved_d05_stg && q4_ecache_attach_d05_staging(eng->ecache, &d05_stg_desc) > 0u) {
                     eng->d05_pred = q4_d05_predictor_create(eng->hw.n_layers);
                 }
@@ -12158,22 +12267,26 @@ int q4_engine_elastic_reclaim_ex(q4_engine_t *eng,
         eng->pressure_guard.sticky_floor_active = false;
     }
 
+    bool still_shrunk = false;
     if (eng->ecache) {
         q4_ecache_elastic_dmabuf_result_t dres;
         (void)q4_ecache_elastic_regrow_dmabuf(eng->ecache, 0u, &dres);
         res.t2_chunks_regrown     = dres.chunks_regrown;
         res.t2_chunks_active      = dres.chunks_active;
         res.t2_chunks_quarantined = q4_ecache_smmu_quarantine_count(eng->ecache);
-        q4_ecache_elastic_reclaim(eng->ecache);
+        still_shrunk              = (dres.chunks_active < dres.chunks_total) ||
+                                    (res.t2_chunks_quarantined > 0u) ||
+                                    q4_ecache_is_elastic_shrunk(eng->ecache);
     }
     if (eng->kv_spill) q4_kv_elastic_reclaim(eng->kv_spill);
-    if (eng->engram && eng->saved_engram_cache_mb > 0u) {
+    if (!still_shrunk && eng->engram && eng->saved_engram_cache_mb > 0u) {
         (void)q4_engram_set_cache_mb(eng->engram, eng->saved_engram_cache_mb);
         eng->saved_engram_cache_mb = 0u;
     }
-    eng->elastic_shrunk = false;
-    res.shrunk          = false;
-    res.pressure_level  = (int)Q4_MEM_PRESSURE_NONE;
+    eng->elastic_shrunk = still_shrunk;
+    res.shrunk          = still_shrunk;
+    res.pressure_level  = still_shrunk ? (int)eng->pressure_guard.last_level
+                                       : (int)Q4_MEM_PRESSURE_NONE;
     res.elapsed_ms      = (double)(q4_now_ns() - t0) * 1e-6;
     if (out) *out = res;
     return 0;

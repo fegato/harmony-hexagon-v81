@@ -1541,6 +1541,17 @@ uint64_t q4_ecache_elastic_regrow_dmabuf(q4_expert_cache_t *ec,
                                          q4_ecache_elastic_dmabuf_result_t *out);
 uint32_t q4_ecache_smmu_quarantine_count(const q4_expert_cache_t *ec);
 uint32_t q4_ecache_active_t2_chunks(const q4_expert_cache_t *ec);
+void     q4_ecache_set_t2_chunk_backing_size(q4_expert_cache_t *ec,
+                                             uint32_t chunk_idx,
+                                             size_t backing_size_bytes);
+void     q4_ecache_quarantine_t2_chunk(q4_expert_cache_t *ec,
+                                       uint32_t chunk_idx,
+                                       int32_t fd,
+                                       uint64_t dsp_va,
+                                       size_t len,
+                                       int32_t unmap_rc,
+                                       bool is_ext40);
+bool     q4_ecache_is_elastic_shrunk(const q4_expert_cache_t *ec);
 uint64_t q4_ecache_elastic_shrink(q4_expert_cache_t *ec, uint32_t *out_slots_evicted);
 void     q4_ecache_elastic_reclaim(q4_expert_cache_t *ec);
 
