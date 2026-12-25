@@ -1549,6 +1549,276 @@ static void test_mushaf_tiler_and_anchored_stitcher(void) {
             free(uni);
         }
     }
+
+    /* ---------------------------------------------------------------------
+     * 6f. Round-2 Adversarial Regression Suite (Verifier #2429 Defects 1-4):
+     *     - 6f-1: Stacked dual above-line satellites (Waqf + Shadda/Fatha)
+     *             -> 0 parent inversions, 0 overlapping bands, 30/30 merged!
+     *     - 6f-2: Asymmetric wide outer Quran verse lines below centered Surah
+     *             headers / single-pass sparse pages -> 0 horizontal clipping!
+     *     - 6f-3: Tier-2 word-overlap leading ayah rosette (no "۝١ ۝١" dup!)
+     *             & stray bare numeric page header ("٤٣" never injected!)
+     *     - 6f-4: force_tile consistency (triggered_tiling == (n_strips > 1))
+     *             & live multi-strip early cancellation via stream_cb!
+     * --------------------------------------------------------------------- */
+    {
+        /* 6f-1: 15-line 1200x1900 Mushaf with 2 STACKED above-line satellites per line
+         *       (upper Waqf 6px + gap 6px + lower Shadda/Fatha 8px + gap 6px + body 46px) */
+        const uint32_t sw = 1200u, sh = 1900u;
+        uint8_t *spage = (uint8_t *)malloc((size_t)sw * (size_t)sh * 4u);
+        CHECK(spage != NULL, "6f-1: alloc 1200x1900 stacked-satellite Mushaf page");
+        if (spage) {
+            fill_rgba_rect(spage, sw, sh, 0u, 0u, sw, sh, 248u, 245u, 238u);
+            uint32_t waqf_y0[15], body_y1_arr[15];
+            for (uint32_t i = 0u; i < 15u; i++) {
+                /* Line 0 starts near top (waqf y=24..30 inside outer 2% margin!) */
+                const uint32_t body_y0 = 50u + i * 122u;
+                const uint32_t body_y1 = body_y0 + 46u;
+                const uint32_t shadda_y0 = body_y0 - 14u; /* gap 6px, height 8px */
+                const uint32_t shadda_y1 = body_y0 - 6u;
+                const uint32_t wy0 = shadda_y0 - 12u;     /* gap 6px, height 6px */
+                const uint32_t wy1 = shadda_y0 - 6u;
+                waqf_y0[i]     = wy0;
+                body_y1_arr[i] = body_y1;
+                for (uint32_t x = 180u; x < 1020u; x += 64u) {
+                    const uint32_t wx1 = (x + 48u < 1020u) ? (x + 48u) : 1020u;
+                    fill_rgba_rect(spage, sw, sh, x, body_y0, wx1, body_y1, 22u, 22u, 24u);
+                    fill_rgba_rect(spage, sw, sh, x + 8u, shadda_y0, x + 28u, shadda_y1, 26u, 26u, 28u);
+                    fill_rgba_rect(spage, sw, sh, x + 12u, wy0, x + 32u, wy1, 28u, 28u, 30u);
+                }
+            }
+            q4_vlocr_line_band_t slines[64];
+            uint32_t snl = 0u, ssat = 0u;
+            CHECK(q4_vlocr_detect_mushaf_lines(spage, sw, sh, slines, 64u,
+                                               &snl, &ssat, NULL, NULL) == Q4_VLOCR_OK,
+                  "6f-1: detect_mushaf_lines succeeds on 15-line stacked-satellite page");
+            bool non_overlap = (snl == 15u);
+            bool encloses_all = (snl == 15u);
+            for (uint32_t i = 0u; i < snl; i++) {
+                if (i + 1u < snl && slines[i].y1 > slines[i + 1u].y0) non_overlap = false;
+                if (i < 15u && (slines[i].y0 > waqf_y0[i] + 1u || slines[i].y1 + 1u < body_y1_arr[i])) {
+                    encloses_all = false;
+                }
+            }
+            CHECK(snl == 15u && ssat == 30u && non_overlap && encloses_all,
+                  "6f-1: 15 lines, 30/30 stacked satellites merged, 0 inversions/overlaps, Line 0 Waqf kept");
+
+            q4_vlocr_mushaf_plan_t splan;
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(spage, sw, sh, 1048576u, 786432u, NULL, &splan) == Q4_VLOCR_OK &&
+                  splan.triggered_tiling && splan.n_strips == 4u && splan.n_lines == 15u,
+                  "6f-1: stacked-satellite Mushaf preprocesses cleanly into 4 non-slicing strips");
+            bool zero_cut = true;
+            for (uint32_t s = 0u; s < splan.n_strips; s++) {
+                for (uint32_t i = 0u; i < 15u; i++) {
+                    if (splan.strips[s].src_box.y0 > waqf_y0[i] && splan.strips[s].src_box.y0 < body_y1_arr[i]) {
+                        zero_cut = false;
+                    }
+                    if (splan.strips[s].src_box.y1 > waqf_y0[i] && splan.strips[s].src_box.y1 < body_y1_arr[i]) {
+                        zero_cut = false;
+                    }
+                }
+            }
+            CHECK(zero_cut, "6f-1: ZERO sliced stacked Waqf/Shadda satellites across all 4 strips");
+            q4_vlocr_mushaf_plan_free(&splan);
+            free(spage);
+        }
+
+        /* 6f-2a: Single-pass 6-line 1600x2400 page with 5 centered lines [450..1150]
+         *        + 1 full-width verse line [160..1440] (16px outer strokes) -> 0 clipping! */
+        const uint32_t aw = 1600u, ah = 2400u;
+        uint8_t *apage = (uint8_t *)malloc((size_t)aw * (size_t)ah * 4u);
+        CHECK(apage != NULL, "6f-2a: alloc 1600x2400 asymmetric single-pass Mushaf page");
+        if (apage) {
+            fill_rgba_rect(apage, aw, ah, 0u, 0u, aw, ah, 248u, 246u, 240u);
+            for (uint32_t i = 0u; i < 5u; i++) {
+                const uint32_t y0 = 180u + i * 330u;
+                fill_rgba_rect(apage, aw, ah, 450u, y0, 1150u, y0 + 70u, 22u, 22u, 24u);
+            }
+            /* Line 5: wide full-width verse [160..1440] with 16px thin strokes at outer margins */
+            fill_rgba_rect(apage, aw, ah, 450u, 1830u, 1150u, 1900u, 22u, 22u, 24u);
+            fill_rgba_rect(apage, aw, ah, 160u, 1860u, 450u,  1876u, 22u, 22u, 24u);
+            fill_rgba_rect(apage, aw, ah, 1150u, 1860u, 1440u, 1876u, 22u, 22u, 24u);
+
+            q4_vlocr_mushaf_plan_t aplan;
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(apage, aw, ah, 1048576u, 786432u, NULL, &aplan) == Q4_VLOCR_OK &&
+                  !aplan.triggered_tiling && aplan.n_strips == 1u &&
+                  aplan.strips[0].src_box.x0 <= 160u && aplan.strips[0].src_box.x1 >= 1440u,
+                  "6f-2a: single-pass tight X crop preserves 100% of outer [160..1440] 16px verse strokes");
+            q4_vlocr_mushaf_plan_free(&aplan);
+
+            /* 6f-2b: Tiled 15-line 1600x2400 Surah-header page where Strip 0 has 4 narrow centered
+             *        lines [480..1120] + 1 wide verse line [150..1450] with thin 6px outer strokes! */
+            fill_rgba_rect(apage, aw, ah, 0u, 0u, aw, ah, 248u, 246u, 240u);
+            for (uint32_t i = 0u; i < 15u; i++) {
+                const uint32_t y0 = 90u + i * 150u;
+                if (i < 4u) {
+                    fill_rgba_rect(apage, aw, ah, 480u, y0, 1120u, y0 + 54u, 22u, 22u, 24u);
+                } else if (i == 4u) {
+                    fill_rgba_rect(apage, aw, ah, 480u, y0, 1120u, y0 + 54u, 22u, 22u, 24u);
+                    fill_rgba_rect(apage, aw, ah, 150u, y0 + 24u, 480u,  y0 + 30u, 22u, 22u, 24u);
+                    fill_rgba_rect(apage, aw, ah, 1120u, y0 + 24u, 1450u, y0 + 30u, 22u, 22u, 24u);
+                } else {
+                    fill_rgba_rect(apage, aw, ah, 150u, y0, 1450u, y0 + 54u, 22u, 22u, 24u);
+                }
+            }
+            q4_vlocr_mushaf_plan_t bplan;
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(apage, aw, ah, 1048576u, 786432u, NULL, &bplan) == Q4_VLOCR_OK &&
+                  bplan.triggered_tiling && bplan.n_strips == 4u &&
+                  bplan.strips[0].src_box.x0 <= 150u && bplan.strips[0].src_box.x1 >= 1450u,
+                  "6f-2b: Surah-header Strip 0 preserves 100% of 6px-tall outer [150..1450] verse strokes");
+            q4_vlocr_mushaf_plan_free(&bplan);
+            free(apage);
+        }
+
+        /* 6f-3a: Tier-2 word-overlap leading ayah rosette must NEVER duplicate "۝١ ۝١" */
+        const char *ro_s0 =
+            "\xD8\xA8\xD9\x90\xD8\xB3\xD9\x92\xD9\x85\xD9\x90 \xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 "
+            "\xDB\x9D\xD9\xA1 "
+            "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F "
+            "\xD9\x84\xD9\x90\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 "
+            "\xD8\xB1\xD9\x8E\xD8\xA8\xD9\x91\xD9\x90 "
+            "\xD9\xB1\xD9\x84\xD9\x92\xD8\xB9\xD9\x8E\xD9\xB0\xD9\x84\xD9\x8E\xD9\x85\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E";
+        const char *ro_s1 =
+            "\xDB\x9D\xD9\xA1 "
+            "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F "
+            "\xD9\x84\xD9\x90\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 "
+            "\xD8\xB1\xD9\x8E\xD8\xA8\xD9\x91\xD9\x90 "
+            "\xD9\xB1\xD9\x84\xD9\x92\xD8\xB9\xD9\x8E\xD9\xB0\xD9\x84\xD9\x8E\xD9\x85\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E "
+            "\xDB\x9D\xD9\xA2 "
+            "\xD9\xB1\xD9\x84\xD8\xB1\xD9\x91\xD9\x8E\xD8\xAD\xD9\x92\xD9\x85\xD9\x8E\xD9\xB0\xD9\x86\xD9\x90 "
+            "\xD9\xB1\xD9\x84\xD8\xB1\xD9\x91\xD9\x8E\xD8\xAD\xD9\x90\xD9\x8A\xD9\x85\xD9\x90";
+        const char *ro_exp =
+            "\xD8\xA8\xD9\x90\xD8\xB3\xD9\x92\xD9\x85\xD9\x90 \xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 "
+            "\xDB\x9D\xD9\xA1 "
+            "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F "
+            "\xD9\x84\xD9\x90\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90 "
+            "\xD8\xB1\xD9\x8E\xD8\xA8\xD9\x91\xD9\x90 "
+            "\xD9\xB1\xD9\x84\xD9\x92\xD8\xB9\xD9\x8E\xD9\xB0\xD9\x84\xD9\x8E\xD9\x85\xD9\x90\xD9\x8A\xD9\x86\xD9\x8E "
+            "\xDB\x9D\xD9\xA2 "
+            "\xD9\xB1\xD9\x84\xD8\xB1\xD9\x91\xD9\x8E\xD8\xAD\xD9\x92\xD9\x85\xD9\x8E\xD9\xB0\xD9\x86\xD9\x90 "
+            "\xD9\xB1\xD9\x84\xD8\xB1\xD9\x91\xD9\x8E\xD8\xAD\xD9\x90\xD9\x8A\xD9\x85\xD9\x90";
+        const char *ro_arr[2] = { ro_s0, ro_s1 };
+        char *ro_out = NULL;
+        CHECK(q4_vlocr_stitch_strip_texts(ro_arr, 2u, NULL, &ro_out) == Q4_VLOCR_OK && ro_out != NULL,
+              "6f-3a: Tier-2 leading ayah rosette stitch succeeds");
+        if (ro_out) {
+            CHECK(count_substr_occurrences(ro_out, "\xDB\x9D\xD9\xA1") == 1u &&
+                  count_substr_occurrences(ro_out, "\xDB\x9D\xD9\xA2") == 1u &&
+                  strcmp(ro_out, ro_exp) == 0,
+                  "6f-3a: exact 1x ۝١ & 1x ۝٢ (ZERO duplicate rosette!) and exact byte-for-byte output");
+            free(ro_out);
+        }
+
+        /* 6f-3b: Stray bare numeric page header ("٤٣") — BOTH standalone line & inline prefix! */
+        const char *hdr_s0 =
+            "\xD9\x82\xD9\x8F\xD9\x84\xD9\x92 \xD9\x87\xD9\x8F\xD9\x88\xD9\x8E \xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x8F \xD8\xA3\xD9\x8E\xD8\xAD\xD9\x8E\xD8\xAF\xD9\x8C\n"
+            "\xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x8F \xD9\xB1\xD9\x84\xD8\xB5\xD9\x91\xD9\x8E\xD9\x85\xD9\x8E\xD8\xAF\xD9\x8F \xD9\x84\xD9\x8E\xD9\x85\xD9\x92 \xD9\x8A\xD9\x8E\xD9\x84\xD9\x90\xD8\xAF\xD9\x92 \xD9\x88\xD9\x8E\xD9\x84\xD9\x8E\xD9\x85\xD9\x92 \xD9\x8A\xD9\x8F\xD9\x88\xD9\x84\xD9\x8E\xD8\xAF\xD9\x92";
+        const char *hdr_s1_ml =
+            "\xD9\xA4\xD9\xA3\n"
+            "\xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x8F \xD9\xB1\xD9\x84\xD8\xB5\xD9\x91\xD9\x8E\xD9\x85\xD9\x8E\xD8\xAF\xD9\x8F \xD9\x84\xD9\x8E\xD9\x85\xD9\x92 \xD9\x8A\xD9\x8E\xD9\x84\xD9\x90\xD8\xAF\xD9\x92 \xD9\x88\xD9\x8E\xD9\x84\xD9\x8E\xD9\x85\xD9\x92 \xD9\x8A\xD9\x8F\xD9\x88\xD9\x84\xD9\x8E\xD8\xAF\xD9\x92\n"
+            "\xD9\x88\xD9\x8E\xD9\x84\xD9\x8E\xD9\x85\xD9\x92 \xD9\x8A\xD9\x8E\xD9\x83\xD9\x8F\xD9\x86 \xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x8F\xDB\xA5 \xD9\x83\xD9\x8F\xD9\x81\xD9\x8F\xD9\x88\xD9\x8B\xD8\xA7 \xD8\xA3\xD9\x8E\xD8\xAD\xD9\x8E\xD8\xAF\xD9\x8C";
+        const char *hdr_s1_inline =
+            "\xD9\xA4\xD9\xA3 "
+            "\xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x8F \xD9\xB1\xD9\x84\xD8\xB5\xD9\x91\xD9\x8E\xD9\x85\xD9\x8E\xD8\xAF\xD9\x8F \xD9\x84\xD9\x8E\xD9\x85\xD9\x92 \xD9\x8A\xD9\x8E\xD9\x84\xD9\x90\xD8\xAF\xD9\x92 \xD9\x88\xD9\x8E\xD9\x84\xD9\x8E\xD9\x85\xD9\x92 \xD9\x8A\xD9\x8F\xD9\x88\xD9\x84\xD9\x8E\xD8\xAF\xD9\x92 "
+            "\xD9\x88\xD9\x8E\xD9\x84\xD9\x8E\xD9\x85\xD9\x92 \xD9\x8A\xD9\x8E\xD9\x83\xD9\x8F\xD9\x86 \xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x8F\xDB\xA5 \xD9\x83\xD9\x8F\xD9\x81\xD9\x8F\xD9\x88\xD9\x8B\xD8\xA7 \xD8\xA3\xD9\x8E\xD8\xAD\xD9\x8E\xD8\xAF\xD9\x8C";
+        const char *hml_arr[2] = { hdr_s0, hdr_s1_ml };
+        const char *hin_arr[2] = { hdr_s0, hdr_s1_inline };
+        char *hml_out = NULL, *hin_out = NULL;
+        CHECK(q4_vlocr_stitch_strip_texts(hml_arr, 2u, NULL, &hml_out) == Q4_VLOCR_OK && hml_out != NULL &&
+              q4_vlocr_stitch_strip_texts(hin_arr, 2u, NULL, &hin_out) == Q4_VLOCR_OK && hin_out != NULL,
+              "6f-3b: bare numeric page header stitch (multiline + inline) succeeds");
+        if (hml_out && hin_out) {
+            CHECK(strstr(hml_out, "\xD9\xA4\xD9\xA3") == NULL &&
+                  count_nonempty_lines(hml_out) == 3u &&
+                  count_substr_occurrences(hml_out, "\xD9\xB1\xD9\x84\xD8\xB5\xD9\x91\xD9\x8E\xD9\x85\xD9\x8E\xD8\xAF\xD9\x8F") == 1u &&
+                  strstr(hin_out, "\xD9\xA4\xD9\xA3") == NULL &&
+                  count_substr_occurrences(hin_out, "\xD9\xB1\xD9\x84\xD8\xB5\xD9\x91\xD9\x8E\xD9\x85\xD9\x8E\xD8\xAF\xD9\x8F") == 1u &&
+                  strstr(hin_out, "\xD9\x83\xD9\x8F\xD9\x81\xD9\x8F\xD9\x88\xD9\x8B\xD8\xA7") != NULL,
+                  "6f-3b: stray page header ٤٣ NEVER injected (multiline & inline) and 0 duplicated words!");
+        }
+        free(hml_out);
+        free(hin_out);
+
+        /* 6f-4a: force_tile consistency on 4-line page (must split >= 2 strips!) and 1-line page */
+        const uint32_t fw = 1200u, fh = 1600u;
+        uint8_t *fpage = (uint8_t *)malloc((size_t)fw * (size_t)fh * 4u);
+        CHECK(fpage != NULL, "6f-4a: alloc 1200x1600 force_tile page");
+        if (fpage) {
+            fill_rgba_rect(fpage, fw, fh, 0u, 0u, fw, fh, 248u, 246u, 240u);
+            for (uint32_t i = 0u; i < 4u; i++) {
+                const uint32_t y0 = 160u + i * 320u;
+                fill_rgba_rect(fpage, fw, fh, 180u, y0, 1020u, y0 + 68u, 22u, 22u, 24u);
+            }
+            q4_vlocr_header_t fhdr;
+            memset(&fhdr, 0, sizeof(fhdr));
+            fhdr.img_max_pixels = 1048576u;
+            q4_vlocr_strip_opts_t fso;
+            q4_vlocr_strip_opts_for_page(&fhdr, fw, fh, true, 0u, &fso);
+            q4_vlocr_mushaf_plan_t fplan;
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(fpage, fw, fh, 1048576u, 786432u, &fso, &fplan) == Q4_VLOCR_OK &&
+                  fplan.n_lines == 4u && fplan.triggered_tiling && fplan.n_strips >= 2u,
+                  "6f-4a: force_tile on 4-line page genuinely splits >= 2 strips (triggered_tiling consistent!)");
+            q4_vlocr_mushaf_plan_free(&fplan);
+
+            /* 1-line page with force_tile=true cannot split -> triggered_tiling MUST be false! */
+            fill_rgba_rect(fpage, fw, fh, 0u, 0u, fw, fh, 248u, 246u, 240u);
+            fill_rgba_rect(fpage, fw, fh, 180u, 700u, 1020u, 780u, 22u, 22u, 24u);
+            CHECK(q4_vlocr_mushaf_preprocess_rgba(fpage, fw, fh, 1048576u, 786432u, &fso, &fplan) == Q4_VLOCR_OK &&
+                  fplan.n_lines == 1u && !fplan.triggered_tiling && fplan.n_strips == 1u,
+                  "6f-4a: force_tile on 1-line page keeps triggered_tiling == false && n_strips == 1");
+            q4_vlocr_mushaf_plan_free(&fplan);
+            free(fpage);
+        }
+
+        /* 6f-4b: Live multi-strip q4_vlocr_recognize_tiled_rgba early cancel via stream_cb */
+        char cpath[128];
+        snprintf(cpath, sizeof(cpath), "/tmp/test_vlocr_mushaf_cancel_%ld.q4vo", (long)getpid());
+        CHECK(write_synthetic_q4vo_ex(cpath, 26u, Q4_VLOCR_NUQTA_08B_GQA_MASK,
+                                      Q4_VLOCR_QT_W4_G64, true, true, 9043u) == 0,
+              "6f-4b: write 26L Uthmani Nuqta .q4vo for multi-strip cancel test");
+        q4_vlocr_opts_t copts;
+        q4_vlocr_opts_default(&copts);
+        copts.num_threads         = 2u;
+        copts.max_context_len     = 128u;
+        copts.override_min_pixels = true;
+        copts.img_min_pixels      = 64u;
+        copts.img_max_pixels      = 512u;
+        q4_vlocr_engine_t *ceng = NULL;
+        CHECK(q4_vlocr_open(cpath, &copts, &ceng) == Q4_VLOCR_OK && ceng != NULL,
+              "6f-4b: open 26L Nuqta engine for multi-strip cancel test");
+        if (ceng) {
+            const uint32_t cw = 160u, ch = 320u;
+            uint8_t *cpage = (uint8_t *)malloc((size_t)cw * (size_t)ch * 4u);
+            if (cpage) {
+                fill_rgba_rect(cpage, cw, ch, 0u, 0u, cw, ch, 246u, 244u, 238u);
+                for (uint32_t i = 0u; i < 12u; i++) {
+                    const uint32_t y0 = 16u + i * 24u;
+                    fill_rgba_rect(cpage, cw, ch, 24u, y0, 136u, y0 + 12u, 22u, 22u, 22u);
+                }
+                q4_vlocr_gen_opts_t go;
+                q4_vlocr_gen_opts_default(&go);
+                go.max_new_tokens = 6u;
+                q4_vlocr_result_t cres;
+                stream_acc_t cacc;
+                memset(&cacc, 0, sizeof(cacc));
+                cacc.all_valid_utf8 = true;
+                cacc.cancel_after   = 2u; /* abort mid-strip 0 before strips 1..N ever run! */
+                CHECK(q4_vlocr_recognize_tiled_rgba(ceng, cpage, cw, ch, NULL,
+                                                    NULL, 0u, NULL, 0u, &go,
+                                                    test_stream_cb, &cacc, &cres) == Q4_VLOCR_OK,
+                      "6f-4b: multi-strip recognize_tiled_rgba honors early stream_cb cancel");
+                CHECK(cres.stopped_by_cancel && !cres.stopped_by_eos &&
+                      cres.stats.n_strips == 1u &&
+                      cres.stats.vit_unmap_count == 1u &&
+                      cres.stats.vit_mapped_bytes == 0ULL,
+                      "6f-4b: early cancel aborts on strip 0 (n_strips==1, vit_unmap==1, 0B ViT resident!)");
+                q4_vlocr_result_free(&cres);
+                free(cpage);
+            }
+            q4_vlocr_close(ceng);
+        }
+        (void)remove(cpath);
+    }
 }
 
 int main(int argc, char **argv) {

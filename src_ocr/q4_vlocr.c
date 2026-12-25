@@ -3764,7 +3764,10 @@ static void vl_compute_tight_x_band(const uint8_t *rgba, uint32_t w, uint32_t h,
         }
     }
 
-    const float min_col_d = (sh >= 100u) ? 0.01f : (0.5f * inv_sh);
+    /* Require only a small absolute ink pixel floor per column (>= 2px for strips >= 40px,
+     * >= 1px for shorter bands) so wide outer Quran verse lines on asymmetric/Surah-header
+     * strips are NEVER clipped while isolated 1px margin dust is still ignored. */
+    const float min_col_d = ((sh >= 40u) ? 2.0f : 1.0f) * inv_sh;
     uint32_t min_x = w, max_x = 0u;
     for (uint32_t x = 0u; x < w; x++) {
         if (col_dens[x] >= min_col_d) {
@@ -3852,13 +3855,18 @@ int q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
         row_dens[y] = (float)ic * inv_iw;
     }
 
-    /* Suppress thin horizontal decorative border rules (<= max(8, h/80) px) without harming thick text bands */
-    const uint32_t max_rule_h = (height / 80u > 8u) ? (height / 80u) : 8u;
+    /* Suppress ONLY isolated thin horizontal decorative border rules (<= clamp(h/120, 6..16) px
+     * surrounded by blank paper above & below) so dense Arabic baselines are NEVER split! */
+    uint32_t max_rule_h = height / 120u;
+    if (max_rule_h < 6u) max_rule_h = 6u;
+    if (max_rule_h > 16u) max_rule_h = 16u;
     for (uint32_t y = 0u; y < height; ) {
         if (row_dens[y] > 0.85f) {
             uint32_t ye = y + 1u;
             while (ye < height && row_dens[ye] > 0.85f) ye++;
-            if ((ye - y) <= max_rule_h) {
+            const bool blank_above = (y <= 2u || row_dens[y - 2u] < 0.05f);
+            const bool blank_below = (ye + 1u >= height || row_dens[ye + 1u] < 0.05f);
+            if ((ye - y) <= max_rule_h && blank_above && blank_below) {
                 for (uint32_t k = y; k < ye; k++) row_dens[k] = 0.0f;
             }
             y = ye;
@@ -3903,6 +3911,8 @@ int q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
     typedef struct vl_raw_band {
         uint32_t y0;
         uint32_t y1;
+        uint32_t orig_y0;
+        uint32_t orig_y1;
         uint32_t merged_sat;
         bool     alive;
         bool     is_sat;
@@ -3926,17 +3936,21 @@ int q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
         } else if (smooth[y] < thr && in_b) {
             in_b = false;
             if (y - b_start >= min_raw_h && n_raw < k_max_raw) {
-                raw[n_raw].y0    = b_start;
-                raw[n_raw].y1    = y;
-                raw[n_raw].alive = true;
+                raw[n_raw].y0      = b_start;
+                raw[n_raw].y1      = y;
+                raw[n_raw].orig_y0 = b_start;
+                raw[n_raw].orig_y1 = y;
+                raw[n_raw].alive   = true;
                 n_raw++;
             }
         }
     }
     if (in_b && height - b_start >= min_raw_h && n_raw < k_max_raw) {
-        raw[n_raw].y0    = b_start;
-        raw[n_raw].y1    = height;
-        raw[n_raw].alive = true;
+        raw[n_raw].y0      = b_start;
+        raw[n_raw].y1      = height;
+        raw[n_raw].orig_y0 = b_start;
+        raw[n_raw].orig_y1 = height;
+        raw[n_raw].alive   = true;
         n_raw++;
     }
     free(smooth);
@@ -3952,8 +3966,9 @@ int q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
         return Q4_VLOCR_OK;
     }
 
-    /* Filter thin outer-frame border slivers in extreme top/bottom 3% margin when interior bands exist */
-    const uint32_t top_m = (height * 3u) / 100u;
+    /* Filter isolated outer-frame border slivers in extreme top/bottom 2% margin ONLY
+     * when detached from interior text bands (preserving stacked Waqf marks on Line 0!). */
+    const uint32_t top_m = (height * 2u) / 100u;
     const uint32_t bot_m = height - top_m;
     const uint32_t max_sliver = (height / 50u > 8u) ? (height / 50u) : 8u;
     uint32_t n_interior = 0u;
@@ -3964,10 +3979,14 @@ int q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
         }
     }
     if (n_interior > 0u) {
+        const uint32_t near_gap = (height / 120u > 10u) ? (height / 120u) : 10u;
         for (uint32_t i = 0u; i < n_raw; i++) {
             const uint32_t bh = raw[i].y1 - raw[i].y0;
             if ((raw[i].y1 <= top_m || raw[i].y0 >= bot_m) && bh <= max_sliver) {
-                raw[i].alive = false;
+                bool near_neighbor = false;
+                if (i + 1u < n_raw && raw[i + 1u].y0 <= raw[i].y1 + near_gap) near_neighbor = true;
+                if (i > 0u && raw[i].y0 <= raw[i - 1u].y1 + near_gap) near_neighbor = true;
+                if (!near_neighbor) raw[i].alive = false;
             }
         }
     }
@@ -4025,17 +4044,23 @@ int q4_vlocr_detect_mushaf_lines(const uint8_t *rgba,
             for (uint32_t p = i + 1u; p < n_raw; p++) {
                 if (raw[p].alive && !raw[p].is_sat) { next_p = (int)p; break; }
             }
-            const uint32_t gap_prev = (prev_p >= 0 && raw[i].y0 >= raw[prev_p].y1)
-                                    ? (raw[i].y0 - raw[prev_p].y1) : UINT32_MAX;
-            const uint32_t gap_next = (next_p >= 0 && raw[next_p].y0 >= raw[i].y1)
-                                    ? (raw[next_p].y0 - raw[i].y1) : UINT32_MAX;
+            /* Measure gaps strictly against unmutated original parent bounds so stacked
+             * diacritics (e.g. Waqf above Shadda/Fatha above parent line) never invert! */
+            const uint32_t gap_prev = (prev_p >= 0)
+                                    ? ((raw[i].orig_y0 >= raw[prev_p].orig_y1)
+                                       ? (raw[i].orig_y0 - raw[prev_p].orig_y1) : 0u)
+                                    : UINT32_MAX;
+            const uint32_t gap_next = (next_p >= 0)
+                                    ? ((raw[next_p].orig_y0 >= raw[i].orig_y1)
+                                       ? (raw[next_p].orig_y0 - raw[i].orig_y1) : 0u)
+                                    : UINT32_MAX;
             const uint32_t best_gap = (gap_prev < gap_next) ? gap_prev : gap_next;
             if (best_gap <= max_reach) {
                 if (gap_prev <= gap_next && prev_p >= 0) {
-                    if (raw[i].y1 > raw[prev_p].y1) raw[prev_p].y1 = raw[i].y1;
+                    if (raw[i].orig_y1 > raw[prev_p].y1) raw[prev_p].y1 = raw[i].orig_y1;
                     raw[prev_p].merged_sat++;
                 } else if (next_p >= 0) {
-                    if (raw[i].y0 < raw[next_p].y0) raw[next_p].y0 = raw[i].y0;
+                    if (raw[i].orig_y0 < raw[next_p].y0) raw[next_p].y0 = raw[i].orig_y0;
                     raw[next_p].merged_sat++;
                 }
                 total_sat_merged++;
@@ -4207,7 +4232,15 @@ static int vl_plan_mushaf_strips_on_cleaned(const uint8_t *rgba,
     bool need_tile = force_tile || (n_lines >= min_lines_tile) || (proj_diac_full < min_diac_px);
     if (n_lines < lps + 1u && !force_tile) need_tile = false;
     if (cap_strips <= 1u || n_lines <= 1u) need_tile = false;
-    if (out_triggered_tile) *out_triggered_tile = need_tile;
+
+    /* When caller forces tiling on a short multi-line page (2 <= n_lines <= lps), shrink lps
+     * so we genuinely split into >= 2 strips rather than emitting 1 strip with triggered_tiling=true! */
+    if (need_tile && force_tile && n_lines <= lps && cap_strips >= 2u) {
+        lps = (n_lines == 2u) ? 1u : ((n_lines + 2u) / 2u);
+        if (lps >= n_lines) lps = n_lines - 1u;
+        if (lps < 1u) lps = 1u;
+        if (ov_lines >= lps) ov_lines = (lps > 1u) ? (lps - 1u) : 0u;
+    }
 
     const bool do_tight_x = ((so->flags & Q4_VLOCR_TILER_NO_TIGHT_X_CROP) == 0u);
     float target_diac = (vl_f32_isfinite(so->target_diacritic_px) && so->target_diacritic_px > 0.0f)
@@ -4218,7 +4251,20 @@ static int vl_plan_mushaf_strips_on_cleaned(const uint8_t *rgba,
 
     if (!need_tile) {
         uint32_t sx0 = 0u, sx1 = w;
-        if (do_tight_x) vl_compute_tight_x_band(rgba, w, h, 0u, h, bg_u8, &sx0, &sx1);
+        if (do_tight_x) {
+            const uint32_t bx_y0 = (n_lines > 0u) ? lines[0].y0 : 0u;
+            const uint32_t bx_y1 = (n_lines > 0u && lines[n_lines - 1u].y1 > bx_y0)
+                                 ? lines[n_lines - 1u].y1 : h;
+            vl_compute_tight_x_band(rgba, w, h, bx_y0, bx_y1, bg_u8, &sx0, &sx1);
+            /* Union with per-line tight bounds so a single wide verse line is NEVER clipped */
+            for (uint32_t k = 0u; k < n_lines; k++) {
+                if (lines[k].x1 > lines[k].x0) {
+                    if (lines[k].x0 < sx0) sx0 = lines[k].x0;
+                    if (lines[k].x1 > sx1) sx1 = lines[k].x1;
+                }
+            }
+            if (sx1 > w) sx1 = w;
+        }
         const uint32_t cw = sx1 - sx0;
         uint32_t rw = cw, rh = h;
         if (q4_vlocr_smart_resize(cw, h, 32u, 65536u, eff_full_px, &rw, &rh) != Q4_VLOCR_OK) {
@@ -4235,6 +4281,7 @@ static int vl_plan_mushaf_strips_on_cleaned(const uint8_t *rgba,
         out_strips[0].line_end         = n_lines;
         out_strips[0].est_diacritic_px = med_pitch * sc * 0.32f;
         *out_n_strips = 1u;
+        if (out_triggered_tile) *out_triggered_tile = false;
         return Q4_VLOCR_OK;
     }
 
@@ -4321,12 +4368,25 @@ static int vl_plan_mushaf_strips_on_cleaned(const uint8_t *rgba,
 
         if (sy1 <= sy0) sy1 = (sy0 + 32u <= h) ? (sy0 + 32u) : h;
         uint32_t sx0 = 0u, sx1 = w;
-        if (do_tight_x) vl_compute_tight_x_band(rgba, w, h, sy0, sy1, bg_u8, &sx0, &sx1);
+        if (do_tight_x) {
+            const uint32_t bx_y0 = lines[li].y0;
+            const uint32_t bx_y1 = (lines[lj - 1u].y1 > bx_y0) ? lines[lj - 1u].y1 : sy1;
+            vl_compute_tight_x_band(rgba, w, h, bx_y0, bx_y1, bg_u8, &sx0, &sx1);
+            /* Union with per-line tight bounds over [li .. lj) so wide outer verse lines
+             * below centered Surah headers / Basmalah are NEVER horizontally clipped! */
+            for (uint32_t k = li; k < lj; k++) {
+                if (lines[k].x1 > lines[k].x0) {
+                    if (lines[k].x0 < sx0) sx0 = lines[k].x0;
+                    if (lines[k].x1 > sx1) sx1 = lines[k].x1;
+                }
+            }
+            if (sx1 > w) sx1 = w;
+        }
 
         const uint32_t cw = sx1 - sx0;
         const uint32_t ch = sy1 - sy0;
         const float ds = target_line_h / ((med_pitch > 1.0f) ? med_pitch : 1.0f);
-        const float sc_up = (ds > 1.0f) ? ds : 1.0f;
+        const float sc_up = (ds > 1.0f) ? ((ds > 4.0f) ? 4.0f : ds) : 1.0f;
         uint32_t tw = (uint32_t)lrintf((float)cw * sc_up);
         uint32_t th = (uint32_t)lrintf((float)ch * sc_up);
         if (tw < 32u) tw = 32u;
@@ -4356,6 +4416,7 @@ static int vl_plan_mushaf_strips_on_cleaned(const uint8_t *rgba,
     }
 
     *out_n_strips = n_out;
+    if (out_triggered_tile) *out_triggered_tile = (n_out > 1u);
     return Q4_VLOCR_OK;
 }
 
@@ -5092,15 +5153,43 @@ static bool vl_join_word_skels(const vl_word_vec_t *wv, size_t lo, size_t hi,
     return true;
 }
 
+static bool vl_span_has_ayah_rosette(const char *s, size_t len) {
+    if (!s || len == 0u) return false;
+    const uint8_t *p = (const uint8_t *)s;
+    for (size_t i = 0u; i < len; ) {
+        uint32_t cp = 0u;
+        const size_t adv = vl_utf8_decode_strict(p, len, i, &cp);
+        if (adv == 0u) break;
+        if (cp == 0x06DDu || cp == 0xFD3Eu || cp == 0xFD3Fu) return true;
+        i += adv;
+    }
+    return false;
+}
+
+static bool vl_is_bare_numeric_line(const char *s, size_t len, bool *out_oom) {
+    *out_oom = false;
+    if (vl_span_has_ayah_rosette(s, len)) return false;
+    vl_cp_vec_t sk;
+    if (!vl_extract_skeleton(s, len, true, &sk)) {
+        *out_oom = true;
+        return false;
+    }
+    const bool empty = (sk.len == 0u);
+    free(sk.data);
+    return empty;
+}
+
 static void vl_find_best_word_overlap(const vl_word_vec_t *acc,
                                       const vl_word_vec_t *nxt,
                                       uint32_t max_words,
                                       uint32_t min_words,
                                       float min_sim,
                                       size_t *out_wt,
-                                      size_t *out_wh) {
-    *out_wt = 0u;
-    *out_wh = 0u;
+                                      size_t *out_wh,
+                                      size_t *out_b_start) {
+    *out_wt      = 0u;
+    *out_wh      = 0u;
+    *out_b_start = 0u;
     const size_t na = acc->len;
     const size_t nb = nxt->len;
     if (na < min_words || nb < min_words) return;
@@ -5129,9 +5218,10 @@ static void vl_find_best_word_overlap(const vl_word_vec_t *acc,
             nxt->items[b_start].skel.data, nxt->items[b_start].skel.len);
         if (start_sim < 0.60f) continue;
 
-        const size_t lo_wh = (wt > (size_t)min_words + 3u) ? (wt - 3u) : (size_t)min_words;
-        size_t hi_wh = wt + 4u;
-        if (hi_wh > (size_t)max_words + 4u) hi_wh = (size_t)max_words + 4u;
+        const size_t lo_wh_raw = (wt > (size_t)min_words + 3u) ? (wt - 3u) : (size_t)min_words;
+        const size_t lo_wh = (lo_wh_raw > b_start + (size_t)min_words) ? lo_wh_raw : (b_start + (size_t)min_words);
+        size_t hi_wh = wt + b_start + 4u;
+        if (hi_wh > b_start + (size_t)max_words + 4u) hi_wh = b_start + (size_t)max_words + 4u;
         if (hi_wh > nb) hi_wh = nb;
 
         vl_cp_vec_t tail_s;
@@ -5154,7 +5244,7 @@ static void vl_find_best_word_overlap(const vl_word_vec_t *acc,
 
             vl_cp_vec_t head_s;
             size_t head_real = 0u;
-            if (!vl_join_word_skels(nxt, 0u, wh, &head_s, &head_real)) {
+            if (!vl_join_word_skels(nxt, b_start, wh, &head_s, &head_real)) {
                 free(tail_s.data);
                 return;
             }
@@ -5163,7 +5253,8 @@ static void vl_find_best_word_overlap(const vl_word_vec_t *acc,
             const float sim = vl_cp_levenshtein_sim(tail_s.data, tail_s.len, head_s.data, head_s.len);
             free(head_s.data);
             if (sim >= min_sim) {
-                const size_t min_w = (wt < wh) ? wt : wh;
+                const size_t eff_wh = wh - b_start;
+                const size_t min_w = (wt < eff_wh) ? wt : eff_wh;
                 float score = sim * 100.0f + (float)min_w * 0.25f + 5.0f * (start_sim + end_sim);
                 if (acc_has_trailing_rosette && nxt->items[wh - 1u].skel.len == 0u) {
                     score += 0.05f;
@@ -5178,8 +5269,9 @@ static void vl_find_best_word_overlap(const vl_word_vec_t *acc,
         free(tail_s.data);
     }
 
-    *out_wt = best_wt;
-    *out_wh = best_wh;
+    *out_wt      = best_wt;
+    *out_wh      = best_wh;
+    *out_b_start = (best_wt > 0u && best_wh > 0u) ? b_start : 0u;
 }
 
 static bool vl_append_word_range(vl_strbuf_t *sb, const vl_word_vec_t *wv, size_t lo, size_t hi) {
@@ -5249,7 +5341,35 @@ int q4_vlocr_stitch_strip_texts(const char *const *strip_texts,
             continue;
         }
 
-        /* Ignore standalone page-number-only footer strips (e.g. "٤٣" or "604") */
+        /* Strip leading/trailing standalone bare numeric page-number header/footer lines
+         * (e.g. "٤٣" or "604" with no Arabic text & no U+06DD rosette) so they never break
+         * Tier-1 line alignment or inject stray numbers into Quranic verses! */
+        while (nxt.len > 0u) {
+            bool oom = false;
+            const bool bare = vl_is_bare_numeric_line(nxt.items[0], nxt.lens[0], &oom);
+            if (oom) { vl_line_list_free(&nxt); vl_line_list_free(&acc); return Q4_VLOCR_ERR_OOM; }
+            if (!bare) break;
+            free(nxt.items[0]);
+            if (nxt.len > 1u) {
+                memmove(nxt.items, nxt.items + 1u, (nxt.len - 1u) * sizeof(char *));
+                memmove(nxt.lens,  nxt.lens  + 1u, (nxt.len - 1u) * sizeof(size_t));
+            }
+            nxt.len--;
+        }
+        while (nxt.len > 0u) {
+            bool oom = false;
+            const bool bare = vl_is_bare_numeric_line(nxt.items[nxt.len - 1u], nxt.lens[nxt.len - 1u], &oom);
+            if (oom) { vl_line_list_free(&nxt); vl_line_list_free(&acc); return Q4_VLOCR_ERR_OOM; }
+            if (!bare) break;
+            free(nxt.items[nxt.len - 1u]);
+            nxt.len--;
+        }
+        if (nxt.len == 0u) {
+            vl_line_list_free(&nxt);
+            continue;
+        }
+
+        /* Ignore standalone empty-skeleton strips (e.g. lone punctuation/rosette) after first strip */
         if (nxt.len == 1u) {
             vl_cp_vec_t fsk;
             if (!vl_extract_skeleton(nxt.items[0], nxt.lens[0], true, &fsk)) {
@@ -5343,17 +5463,18 @@ int q4_vlocr_stitch_strip_texts(const char *const *strip_texts,
             return Q4_VLOCR_ERR_OOM;
         }
 
-        size_t wt = 0u, wh = 0u;
+        size_t wt = 0u, wh = 0u, b_start = 0u;
         vl_find_best_word_overlap(&acc_w, &nxt_w, opt.max_overlap_words,
-                                  opt.min_overlap_words, opt.min_word_sim, &wt, &wh);
-        if (wt > 0u && wh > 0u && wt <= acc_w.len && wh <= nxt_w.len &&
+                                  opt.min_overlap_words, opt.min_word_sim,
+                                  &wt, &wh, &b_start);
+        if (wt > 0u && wh > 0u && b_start < wh && wt <= acc_w.len && wh <= nxt_w.len &&
             acc_w.items != NULL && nxt_w.items != NULL) {
             const size_t a_ov_start = acc_w.len - wt;
             const size_t cut_line   = acc_w.items[a_ov_start].line_idx;
             const size_t nxt_cut_ln = nxt_w.items[wh - 1u].line_idx;
 
             const vl_richness_t ro = vl_score_word_range_richness(&acc_w, a_ov_start, acc_w.len);
-            const vl_richness_t rn = vl_score_word_range_richness(&nxt_w, 0u, wh);
+            const vl_richness_t rn = vl_score_word_range_richness(&nxt_w, b_start, wh);
             const bool use_new_ov  = vl_prefer_new_richness(ro, rn, true);
 
             /* Build merged bridge line preserving all earlier acc lines & later nxt lines */
@@ -5364,10 +5485,26 @@ int q4_vlocr_stitch_strip_texts(const char *const *strip_texts,
                 line_first_w--;
             }
             ok = ok && vl_append_word_range(&bridge, &acc_w, line_first_w, a_ov_start);
+
+            /* Never duplicate an ayah rosette already emitted at acc_w[a_ov_start - 1]
+             * and never inject bare leading page-number tokens (e.g. "٤٣") from nxt_w[0..b_start).
+             * Only adopt a leading U+06DD ayah rosette from nxt_w[b_start - 1] if acc omitted it. */
+            const bool acc_prev_rosette = (a_ov_start > 0u &&
+                                           acc_w.items[a_ov_start - 1u].skel.len == 0u &&
+                                           vl_span_has_ayah_rosette(acc_w.items[a_ov_start - 1u].ptr,
+                                                                    acc_w.items[a_ov_start - 1u].len));
+            if (!acc_prev_rosette && b_start > 0u &&
+                vl_span_has_ayah_rosette(nxt_w.items[b_start - 1u].ptr,
+                                         nxt_w.items[b_start - 1u].len)) {
+                ok = ok && vl_append_word_range(&bridge, &nxt_w, b_start - 1u, b_start);
+            }
+
             if (use_new_ov) {
-                ok = ok && vl_append_word_range(&bridge, &nxt_w, 0u, wh);
+                ok = ok && vl_append_word_range(&bridge, &nxt_w, b_start, wh);
                 /* Preserve trailing ayah rosette from acc if nxt omitted it */
                 if (acc_w.items[acc_w.len - 1u].skel.len == 0u &&
+                    vl_span_has_ayah_rosette(acc_w.items[acc_w.len - 1u].ptr,
+                                             acc_w.items[acc_w.len - 1u].len) &&
                     nxt_w.items[wh - 1u].skel.len != 0u) {
                     ok = ok && vl_append_word_range(&bridge, &acc_w, acc_w.len - 1u, acc_w.len);
                 }
@@ -5442,6 +5579,23 @@ int q4_vlocr_stitch_strip_texts(const char *const *strip_texts,
     }
     *out_utf8 = out.data;
     return Q4_VLOCR_OK;
+}
+
+typedef struct vl_tiled_cancel_probe {
+    q4_vlocr_stream_cb inner_cb;
+    void              *inner_user;
+} vl_tiled_cancel_probe_t;
+
+static int vl_tiled_cancel_probe_cb(int32_t token_id,
+                                    const char *utf8_piece,
+                                    size_t piece_len,
+                                    void *user) {
+    (void)utf8_piece;
+    (void)piece_len;
+    vl_tiled_cancel_probe_t *p = (vl_tiled_cancel_probe_t *)user;
+    if (!p || !p->inner_cb) return 0;
+    /* Probe caller cancellation per token without streaming un-stitched overlap bytes */
+    return p->inner_cb(token_id, "", 0u, p->inner_user);
 }
 
 static bool vl_emit_utf8_stream_chunks(const char *utf8, size_t len,
@@ -5545,6 +5699,10 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
     bool all_eos = true;
     uint32_t ran_strips = 0u;
 
+    vl_tiled_cancel_probe_t cprobe;
+    cprobe.inner_cb   = stream_cb;
+    cprobe.inner_user = stream_user;
+
     for (uint32_t s = 0u; s < n_strips; s++) {
         const uint8_t *strip_rgba = NULL;
         uint32_t sw = 0u, sh = 0u;
@@ -5563,7 +5721,10 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
         rc = q4_vlocr_recognize_rgba(eng, strip_rgba, sw, sh,
                                      prefix_tokens_opt, n_prefix,
                                      suffix_tokens_opt, n_suffix,
-                                     gopts_opt, NULL, NULL, &sres);
+                                     gopts_opt,
+                                     stream_cb ? vl_tiled_cancel_probe_cb : NULL,
+                                     stream_cb ? &cprobe : NULL,
+                                     &sres);
         if (rc != Q4_VLOCR_OK) {
             q4_vlocr_result_free(&sres);
             for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
@@ -5667,8 +5828,9 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
         return rc;
     }
 
-    /* Emit deduplicated valid-UTF-8 stitched text cleanly to streaming callback */
-    if (stream_cb && final_text && final_text[0]) {
+    /* Emit deduplicated valid-UTF-8 stitched text cleanly to streaming callback
+     * (skipped if caller already canceled during strip decoding) */
+    if (stream_cb && !agg.stopped_by_cancel && final_text && final_text[0]) {
         if (vl_emit_utf8_stream_chunks(final_text, strlen(final_text), stream_cb, stream_user)) {
             agg.stopped_by_cancel = true;
             all_eos = false;
