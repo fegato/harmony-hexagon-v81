@@ -1758,6 +1758,250 @@ int main(void) {
         fails += t8_fails;
     }
 
+    /* =========================================================================
+     * Test 10: Moonshot QSA End-to-End on Hexagon v81 Sim:
+     *   T10A: TileWeave Br=64 Sparse Prefill (pos=1024, budget=64, batch_k=24 ->
+     *         >=96-pool dense/sparse split + 2-pass DDR radix sort + K2 fused KV)
+     *         vs --ref-c exactness & cycle A/B!
+     *   T10B: Batched T=1,2,3,4 Split-KV Sparse Decode (K8V4_G64 w/ v_center
+     *         + INT8_SYM -> K1 dealt HVX_VectorPair PV + K2 fused KV)
+     *         vs --ref-c exactness & T=4 vs 4xT=1 cycle A/B!
+     *   T10C: BUG-4 Q4IX (3D M-RoPE partial R=4 boundary) & BUG-6 NaN/Inf guards!
+     * ========================================================================= */
+    {
+        int t9_fails = 0;
+        const uint32_t MAX_CTX = 1280u;
+        const uint32_t MAX_BK  = 32u;
+        q4_rm_header_t qhdr; memset(&qhdr, 0, sizeof(qhdr));
+        qhdr.magic = Q4_MAGIC_RM; qhdr.version = 1u; qhdr.n_layers = 4u;
+        qhdr.hidden_size = 2048u; qhdr.rms_norm_eps = 1e-6f;
+        qhdr.qsa_attn_scale = 0.0625f; qhdr.qsa_top_k_tokens = 64u;
+        qhdr.qsa_layer_mask = (1ULL << 3);
+
+        uint8_t  *kv_k_r = (uint8_t  *)xmemalign(128u, (size_t)MAX_CTX * 512u);
+        uint8_t  *kv_v_r = (uint8_t  *)xmemalign(128u, (size_t)MAX_CTX * 512u);
+        uint16_t *kv_s_r = (uint16_t *)xmemalign(128u, (size_t)MAX_CTX * 16u * 2u);
+        uint8_t  *kv_k_f = (uint8_t  *)xmemalign(128u, (size_t)MAX_CTX * 512u);
+        uint8_t  *kv_v_f = (uint8_t  *)xmemalign(128u, (size_t)MAX_CTX * 512u);
+        uint16_t *kv_s_f = (uint16_t *)xmemalign(128u, (size_t)MAX_CTX * 16u * 2u);
+        float    *qnw    = (float    *)xmemalign(128u, 256u * sizeof(float));
+        float    *knw    = (float    *)xmemalign(128u, 256u * sizeof(float));
+        float    *iqnw   = (float    *)xmemalign(128u, 128u * sizeof(float));
+        float    *iknw   = (float    *)xmemalign(128u, 128u * sizeof(float));
+        float    *vc     = (float    *)xmemalign(128u, 512u * sizeof(float));
+        float    *pre_q  = (float    *)xmemalign(128u, (size_t)MAX_BK * 8192u * sizeof(float));
+        float    *aux    = (float    *)xmemalign(128u, (size_t)MAX_BK * 1664u * sizeof(float));
+        float    *og_r   = (float    *)xmemalign(128u, (size_t)MAX_BK * 4096u * sizeof(float));
+        float    *og_f   = (float    *)xmemalign(128u, (size_t)MAX_BK * 4096u * sizeof(float));
+        float    *og_t1  = (float    *)xmemalign(128u, 4u * 4096u * sizeof(float));
+        uint16_t *ix_b0  = (uint16_t *)xmemalign(128u, 360u * 128u * sizeof(uint16_t));
+
+        for (size_t i = 0u; i < (size_t)MAX_CTX * 512u; ++i) {
+            kv_k_r[i] = (uint8_t)((int8_t)((int)(xorsh32() % 255u) - 127));
+            kv_v_r[i] = (uint8_t)((int8_t)((int)(xorsh32() % 255u) - 127));
+        }
+        /* Realistic RMSNorm'd KV scale: 0x2400 = 1/64 -> |K|,|V| in [-2.0, +2.0] */
+        for (size_t i = 0u; i < (size_t)MAX_CTX * 16u; ++i) kv_s_r[i] = 0x2400u;
+        for (uint32_t i = 0u; i < 256u; ++i) { qnw[i] = 0.9f + 0.001f * (float)i; knw[i] = 0.85f + 0.001f * (float)i; }
+        for (uint32_t i = 0u; i < 128u; ++i) { iqnw[i] = 1.0f; iknw[i] = 1.0f; }
+        for (uint32_t i = 0u; i < 512u; ++i) vc[i] = rand_f(0.35f);
+        for (size_t i = 0u; i < (size_t)MAX_BK * 8192u; ++i) pre_q[i] = rand_f(0.5f);
+        for (size_t i = 0u; i < (size_t)MAX_BK * 1664u; ++i) aux[i]   = rand_f(0.5f);
+        for (uint32_t b = 0u; b < 360u; ++b) {
+            /* Realistic prompt-sink + sparse semantic peaks (shared top blocks + unique blocks!) */
+            float mul = (b < 8u) ? 3.5f : (((b % 19u) == 0u) ? 2.2f : 0.8f);
+            for (uint32_t d = 0u; d < 128u; ++d) {
+                float v = rand_f(0.25f * mul);
+                ix_b0[(size_t)b * 128u + d] = q4_f32_to_bf16_bits(v);
+            }
+        }
+
+        uint8_t dummy_w[128] __attribute__((aligned(128))) = { 1 };
+        q4_tensor_desc_t td9[5]; memset(td9, 0, sizeof(td9));
+        td9[0].n_dims = 1u; td9[0].dims[0] = 256u;
+        td9[1].n_dims = 1u; td9[1].dims[0] = 256u;
+        td9[2].n_dims = 1u; td9[2].dims[0] = 128u;
+        td9[3].n_dims = 1u; td9[3].dims[0] = 128u;
+        td9[4].n_dims = 1u; td9[4].dims[0] = 512u;
+
+        sess.n_workers = 4u;
+        sess.dma.udma_enabled = 0;
+
+        for (int fmt_i = 0; fmt_i < 2; fmt_i++) {
+            const uint32_t kv_fmt = (fmt_i == 0) ? Q4_KV_FMT_K8V4_G64 : Q4_KV_FMT_INT8_SYM;
+            q4_state_desc_t sr9, sf9; memset(&sr9, 0, sizeof(sr9)); memset(&sf9, 0, sizeof(sf9));
+            sr9.rm_header_vaddr = sf9.rm_header_vaddr = (uint64_t)(uintptr_t)&qhdr;
+            sr9.max_ctx_len = sf9.max_ctx_len = MAX_CTX;
+            sr9.kv_format   = sf9.kv_format   = kv_fmt;
+            sr9.qsa_k_vaddr = (uint64_t)(uintptr_t)kv_k_r; sf9.qsa_k_vaddr = (uint64_t)(uintptr_t)kv_k_f;
+            sr9.qsa_v_vaddr = (uint64_t)(uintptr_t)kv_v_r; sf9.qsa_v_vaddr = (uint64_t)(uintptr_t)kv_v_f;
+            sr9.qsa_kv_scale_vaddr = (uint64_t)(uintptr_t)kv_s_r; sf9.qsa_kv_scale_vaddr = (uint64_t)(uintptr_t)kv_s_f;
+
+            q4_engine_ctx_t cr9, cf9; memset(&cr9, 0, sizeof(cr9)); memset(&cf9, 0, sizeof(cf9));
+            if (q4_engine_init(&cr9, &sess, NULL, &sr9, NULL, MAX_BK) != Q4_OK ||
+                q4_engine_init(&cf9, &sess, NULL, &sf9, NULL, MAX_BK) != Q4_OK) {
+                t9_fails++;
+                break;
+            }
+            /* Disable EG-B9 FP16 tail on T9A/T9B comparison so ref vs fast compare identical quantized KV */
+            cr9.qsa_fp16_tail_alloc_failed = 1u;
+            cf9.qsa_fp16_tail_alloc_failed = 1u;
+            q4_engine_ctx_t *ctxs[2] = { &cr9, &cf9 };
+            for (int ci = 0; ci < 2; ci++) {
+                ctxs[ci]->layer_t[3][Q4_TID_ATTN_Q_NORM]    = (q4_tensor_view_t){ (const uint8_t *)qnw,  &td9[0], {0}, 256u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+                ctxs[ci]->layer_t[3][Q4_TID_ATTN_K_NORM]    = (q4_tensor_view_t){ (const uint8_t *)knw,  &td9[1], {0}, 256u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+                ctxs[ci]->layer_t[3][Q4_TID_INDEXER_Q_NORM] = (q4_tensor_view_t){ (const uint8_t *)iqnw, &td9[2], {0}, 128u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+                ctxs[ci]->layer_t[3][Q4_TID_INDEXER_K_NORM] = (q4_tensor_view_t){ (const uint8_t *)iknw, &td9[3], {0}, 128u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+                ctxs[ci]->layer_t[3][Q4_TID_KV_V_CENTER]    = (q4_tensor_view_t){ (const uint8_t *)vc,   &td9[4], {0}, 512u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+                ctxs[ci]->layer_t[3][Q4_TID_INDEXER_Q_PROJ] = (q4_tensor_view_t){ dummy_w, NULL, {0}, 2048u, 512u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+                ctxs[ci]->layer_t[3][Q4_TID_INDEXER_K_PROJ] = (q4_tensor_view_t){ dummy_w, NULL, {0}, 2048u, 128u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+                /* Production Arm 21b BF16-only indexer (ix_pooled==NULL) -> identical block tie-breaks! */
+                q4_qsa_idx_state_t *ix = &ctxs[ci]->qsa_idx[0];
+                ix->ix_cap_blocks = 0u; ix->ix_bf16_cap_blocks = 360u;
+                ix->ix_pooled      = NULL;
+                ix->ix_pooled_bf16 = (uint16_t *)xmemalign(128u, 360u * 128u * sizeof(uint16_t));
+                ix->owns_pooled = 1;
+            }
+
+            /* T9A: TileWeave Br=64 Sparse Prefill (batch_k=24, pos_start=1024, budget=64) */
+            if (fmt_i == 0) {
+                memcpy(kv_k_f, kv_k_r, (size_t)MAX_CTX * 512u);
+                memcpy(kv_v_f, kv_v_r, (size_t)MAX_CTX * 512u);
+                memcpy(kv_s_f, kv_s_r, (size_t)MAX_CTX * 16u * 2u);
+                for (int ci = 0; ci < 2; ci++) {
+                    q4_qsa_idx_state_t *ix = &ctxs[ci]->qsa_idx[0];
+                    memcpy(ix->ix_pooled_bf16, ix_b0, 360u * 128u * sizeof(uint16_t));
+                    ix->ix_len = 1024u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail));
+                }
+                unsigned long long t0 = hexagon_sim_read_pcycles();
+                int rcr = q4_qsa_layer_causal_batched(&cr9, 3u, pre_q, aux, 24u, 1024u, NULL, Q4_STEP_FLAG_REF_C_KERNELS, og_r, NULL);
+                unsigned long long c_ref = hexagon_sim_read_pcycles() - t0;
+                t0 = hexagon_sim_read_pcycles();
+                int rcf = q4_qsa_layer_causal_batched(&cf9, 3u, pre_q, aux, 24u, 1024u, NULL, 0u, og_f, NULL);
+                unsigned long long c_tw = hexagon_sim_read_pcycles() - t0;
+                int nn = 0;
+                double c_tw_cos = vec_cosine(og_f, og_r, 24u * 4096u, &nn);
+                int kv_diff = 0;
+                for (size_t i = 1024u * 512u; i < 1048u * 512u; ++i) if (kv_k_r[i] != kv_k_f[i]) kv_diff++;
+                for (size_t i = 1024u * 256u; i < 1048u * 256u; ++i) if (kv_v_r[i] != kv_v_f[i]) kv_diff++;
+                for (size_t i = 1024u * 16u;  i < 1048u * 16u;  ++i) if (kv_s_r[i] != kv_s_f[i]) kv_diff++;
+                int ok_9a = (rcr == Q4_OK && rcf == Q4_OK && nn == 0 && kv_diff == 0 && c_tw_cos >= 0.99999);
+                if (!ok_9a) t9_fails++;
+                printf("  [%s] T10A TileWeave Sparse Prefill (K=24, P=1024, K8V4+vc): ref=%llu tw64=%llu (%.2fx) cos=%.7f kv0=%d nan=%d\n",
+                       ok_9a ? "PASS" : "FAIL", c_ref, c_tw,
+                       (double)c_ref / (double)(c_tw ? c_tw : 1u), c_tw_cos, kv_diff, nn);
+            }
+
+            /* T9B: Batched T=1, 2, 3, 4 Split-KV Sparse Decode (pos=1024, budget=64) + T=4 vs 4xT=1 A/B */
+            const uint32_t t_list[4] = { 1u, 2u, 3u, 4u };
+            double min_t4_ref_cos = 1.0, t4_vs_t1_cos = 0.0;
+            int t4_nans = 0;
+            unsigned long long c_ser4 = 0ULL, c_t4 = 0ULL;
+            /* Measure 4x serial T=1 fast HVX (exact apples-to-apples baseline for T=4 Split-KV!) */
+            memcpy(kv_k_f, kv_k_r, (size_t)MAX_CTX * 512u);
+            memcpy(kv_v_f, kv_v_r, (size_t)MAX_CTX * 512u);
+            memcpy(kv_s_f, kv_s_r, (size_t)MAX_CTX * 16u * 2u);
+            memcpy(cf9.qsa_idx[0].ix_pooled_bf16, ix_b0, 360u * 128u * sizeof(uint16_t));
+            cf9.qsa_idx[0].ix_len = 1024u; memset(cf9.qsa_idx[0].ix_tail, 0, sizeof(cf9.qsa_idx[0].ix_tail));
+            {
+                unsigned long long t0 = hexagon_sim_read_pcycles();
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    if (q4_qsa_layer_causal_batched(&cf9, 3u, pre_q + (size_t)s * 8192u,
+                                                    aux + (size_t)s * 1664u, 1u, 1024u + s,
+                                                    NULL, 0u, og_t1 + (size_t)s * 4096u, NULL) != Q4_OK) {
+                        t9_fails++;
+                    }
+                }
+                c_ser4 = hexagon_sim_read_pcycles() - t0;
+            }
+            for (int ti = 0; ti < 4; ti++) {
+                const uint32_t tk = t_list[ti];
+                memcpy(kv_k_f, kv_k_r, (size_t)MAX_CTX * 512u);
+                memcpy(kv_v_f, kv_v_r, (size_t)MAX_CTX * 512u);
+                memcpy(kv_s_f, kv_s_r, (size_t)MAX_CTX * 16u * 2u);
+                for (int ci = 0; ci < 2; ci++) {
+                    q4_qsa_idx_state_t *ix = &ctxs[ci]->qsa_idx[0];
+                    memcpy(ix->ix_pooled_bf16, ix_b0, 360u * 128u * sizeof(uint16_t));
+                    ix->ix_len = 1024u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail));
+                }
+                int rcr = q4_qsa_layer_causal_batched(&cr9, 3u, pre_q, aux, tk, 1024u, NULL, Q4_STEP_FLAG_REF_C_KERNELS, og_r, NULL);
+                unsigned long long t0 = hexagon_sim_read_pcycles();
+                int rcf = q4_qsa_layer_causal_batched(&cf9, 3u, pre_q, aux, tk, 1024u, NULL, 0u, og_f, NULL);
+                unsigned long long c_el = hexagon_sim_read_pcycles() - t0;
+                if (tk == 4u) {
+                    c_t4 = c_el;
+                    int nn4 = 0;
+                    t4_vs_t1_cos = vec_cosine(og_f, og_t1, 4u * 4096u, &nn4);
+                    t4_nans += nn4;
+                }
+                int nn = 0;
+                double c = vec_cosine(og_f, og_r, tk * 4096u, &nn);
+                if (c < min_t4_ref_cos) min_t4_ref_cos = c;
+                t4_nans += nn;
+                if (rcr != Q4_OK || rcf != Q4_OK || nn != 0 || !(c >= 0.99998)) t9_fails++;
+            }
+            int ok_9b = (t4_nans == 0 && min_t4_ref_cos >= 0.99998 && t4_vs_t1_cos >= 0.999999);
+            if (!ok_9b) t9_fails++;
+            printf("  [%s] T10B Split-KV T=1..4 Sparse Decode (%s): ser4x1=%llu T4=%llu (%.2fx) vs_t1=%.7f vs_ref=%.7f nan=%d\n",
+                   ok_9b ? "PASS" : "FAIL",
+                   fmt_i == 0 ? "K8V4+vc" : "INT8_SYM",
+                   c_ser4, c_t4, (double)c_ser4 / (double)(c_t4 ? c_t4 : 1u),
+                   t4_vs_t1_cos, min_t4_ref_cos, t4_nans);
+
+            /* T9C: BUG-4 Q4IX (3D M-RoPE partial R=4 boundary) + BUG-6 NaN/Inf in K2 fused store */
+            if (fmt_i == 0) {
+                int32_t p3d[8 * 3];
+                for (uint32_t t = 0u; t < 8u; t++) {
+                    p3d[t * 3u + 0u] = (int32_t)(1025u + t);
+                    p3d[t * 3u + 1u] = (int32_t)(t / 4u);
+                    p3d[t * 3u + 2u] = (int32_t)(t % 4u);
+                }
+                memcpy(kv_k_f, kv_k_r, (size_t)MAX_CTX * 512u);
+                memcpy(kv_v_f, kv_v_r, (size_t)MAX_CTX * 512u);
+                memcpy(kv_s_f, kv_s_r, (size_t)MAX_CTX * 16u * 2u);
+                for (int ci = 0; ci < 2; ci++) {
+                    q4_qsa_idx_state_t *ix = &ctxs[ci]->qsa_idx[0];
+                    memcpy(ix->ix_pooled_bf16, ix_b0, 360u * 128u * sizeof(uint16_t));
+                    ix->ix_len = 1025u; memset(ix->ix_tail, 0, sizeof(ix->ix_tail));
+                    ix->ix_tail_pos3d[0] = 1024; ix->ix_tail_pos3d[1] = 0; ix->ix_tail_pos3d[2] = 0;
+                    ix->ix_tail_pos3d_valid = 1u;
+                }
+                int rcr = q4_qsa_layer_causal_batched(&cr9, 3u, pre_q, aux, 8u, 1025u, p3d, Q4_STEP_FLAG_REF_C_KERNELS, og_r, NULL);
+                int rcf = q4_qsa_layer_causal_batched(&cf9, 3u, pre_q, aux, 8u, 1025u, p3d, 0u, og_f, NULL);
+                int nn = 0;
+                double cos_mr = vec_cosine(og_f, og_r, 8u * 4096u, &nn);
+                int b4_pos = (cf9.qsa_idx[0].ix_len == 1033u && cf9.qsa_idx[0].ix_tail_pos3d_valid == 1u &&
+                              cf9.qsa_idx[0].ix_tail_pos3d[0] == p3d[7u * 3u + 0u] &&
+                              cf9.qsa_idx[0].ix_tail_pos3d[1] == p3d[7u * 3u + 1u] &&
+                              cf9.qsa_idx[0].ix_tail_pos3d[2] == p3d[7u * 3u + 2u]);
+                /* BUG-6 NaN/Inf injection into K2 fused KV store at pos=1040 -> exact 0x7E00 / 0x7C00! */
+                float sv0 = aux[10], sv1 = aux[512 + 70];
+                aux[10] = NAN; aux[512 + 70] = INFINITY;
+                (void)q4_qsa_layer_causal_batched(&cf9, 3u, pre_q, aux, 1u, 1040u, NULL, 0u, og_f, NULL);
+                aux[10] = sv0; aux[512 + 70] = sv1;
+                const uint16_t *sd_nan = kv_s_f + (size_t)1040u * 16u;
+                int bug6_ok = (sd_nan[0] == 0x7E00u && sd_nan[8u + 1u] == 0x7C00u);
+                int ok_9c = (rcr == Q4_OK && rcf == Q4_OK && nn == 0 && b4_pos && cos_mr >= 0.99999 && bug6_ok);
+                if (!ok_9c) t9_fails++;
+                printf("  [%s] T10C BUG-4 3D-MRoPE partial-blk (b4=%d cos=%.7f nan=%d) + BUG-6 K2 NaN/Inf (0x%04x/0x%04x ok=%d)\n",
+                       ok_9c ? "PASS" : "FAIL", b4_pos, cos_mr, nn,
+                       (unsigned)sd_nan[0], (unsigned)sd_nan[9], bug6_ok);
+            }
+
+            q4_engine_destroy(&cr9);
+            q4_engine_destroy(&cf9);
+        }
+
+        free(kv_k_r); free(kv_v_r); free(kv_s_r);
+        free(kv_k_f); free(kv_v_f); free(kv_s_f);
+        free(qnw); free(knw); free(iqnw); free(iknw); free(vc);
+        free(pre_q); free(aux); free(og_r); free(og_f); free(og_t1); free(ix_b0);
+
+        printf("  [%s] T10 Moonshot QSA (TileWeave Br=64 + Split-KV T=1..4 + K1/K2/K3 + BUG-4/6): fails=%d\n",
+               t9_fails == 0 ? "PASS" : "FAIL", t9_fails);
+        fails += t9_fails;
+    }
+
     if (g_udma_align_errs > 0u) {
         printf("  [FAIL] uDMA alignment errors=%lu\n", (unsigned long)g_udma_align_errs);
         fails++;
