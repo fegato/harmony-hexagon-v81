@@ -204,6 +204,17 @@ static void q4_secure_zero(void *ptr, size_t len) {
     }
 }
 
+static void q4_secure_zero_cstr(char *s) {
+    if (!s) {
+        return;
+    }
+    volatile char *p = (volatile char *)s;
+    while (*p != '\0') {
+        *p = '\0';
+        p++;
+    }
+}
+
 static uint16_t q4_rd16_le(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
@@ -1237,12 +1248,30 @@ static int q4_index_add_features(q4_notes_mem_t *mem,
     return Q4_NOTES_OK;
 }
 
+static void q4_slot_slices(const q4_notes_mem_t *mem,
+                           const q4_note_slot_t *s,
+                           const uint8_t **out_subj,
+                           const uint8_t **out_body,
+                           const uint8_t **out_tags) {
+    size_t total = (size_t)s->subj_len + (size_t)s->body_len + (size_t)s->tags_len;
+    if (!mem->text_buf || total == 0u) {
+        *out_subj = NULL;
+        *out_body = NULL;
+        *out_tags = NULL;
+        return;
+    }
+    const uint8_t *base = mem->text_buf + s->text_off;
+    *out_subj = (s->subj_len > 0u) ? base : NULL;
+    *out_body = (s->body_len > 0u) ? (base + s->subj_len) : NULL;
+    *out_tags = (s->tags_len > 0u) ? (base + s->subj_len + s->body_len) : NULL;
+}
+
 static void q4_index_remove_slot(q4_notes_mem_t *mem, uint32_t slot_idx) {
     const q4_note_slot_t *s = &mem->slots[slot_idx];
-    const uint8_t *base = mem->text_buf + s->text_off;
-    const uint8_t *subj = base;
-    const uint8_t *body = subj + s->subj_len;
-    const uint8_t *tags = body + s->body_len;
+    const uint8_t *subj = NULL;
+    const uint8_t *body = NULL;
+    const uint8_t *tags = NULL;
+    q4_slot_slices(mem, s, &subj, &body, &tags);
 
     q4_idx_features_t f;
     q4_extract_index_features(subj, s->subj_len, body, s->body_len, tags, s->tags_len, &f);
@@ -1320,11 +1349,14 @@ static int q4_rebuild_index(q4_notes_mem_t *mem,
         if ((s->doc_len_flags & Q4_SLOT_FLAG_ALIVE) == 0u) {
             continue;
         }
-        const uint8_t *base = mem->text_buf + s->text_off;
+        const uint8_t *subj = NULL;
+        const uint8_t *body = NULL;
+        const uint8_t *tags = NULL;
+        q4_slot_slices(mem, s, &subj, &body, &tags);
         q4_idx_features_t f;
-        q4_extract_index_features(base, s->subj_len,
-                                  base + s->subj_len, s->body_len,
-                                  base + s->subj_len + s->body_len, s->tags_len,
+        q4_extract_index_features(subj, s->subj_len,
+                                  body, s->body_len,
+                                  tags, s->tags_len,
                                   &f);
         int rc = q4_index_add_features(mem, i, &f);
         if (rc != Q4_NOTES_OK) {
@@ -1366,6 +1398,11 @@ static int q4_compact_text_arena(q4_notes_mem_t *mem) {
         }
     }
     if (live_bytes == 0u) {
+        for (uint32_t i = 0u; i < mem->slots_used; i++) {
+            if ((mem->slots[i].doc_len_flags & Q4_SLOT_FLAG_ALIVE) != 0u) {
+                mem->slots[i].text_off = 0u;
+            }
+        }
         if (mem->text_buf) {
             q4_secure_zero(mem->text_buf, mem->text_cap);
             free(mem->text_buf);
@@ -1390,9 +1427,11 @@ static int q4_compact_text_arena(q4_notes_mem_t *mem) {
         size_t total = (size_t)s->subj_len + (size_t)s->body_len + (size_t)s->tags_len;
         if (total > 0u) {
             memcpy(nbuf + off, mem->text_buf + s->text_off, total);
+            s->text_off = (uint32_t)off;
+            off += total;
+        } else {
+            s->text_off = 0u;
         }
-        s->text_off = (uint32_t)off;
-        off += total;
     }
     if (mem->text_buf) {
         q4_secure_zero(mem->text_buf, mem->text_cap);
@@ -1412,7 +1451,7 @@ static int q4_arena_append(q4_notes_mem_t *mem,
                            uint32_t *out_off) {
     size_t total = slen + blen + tlen;
     if (total == 0u) {
-        *out_off = (uint32_t)mem->text_used;
+        *out_off = 0u;
         return Q4_NOTES_OK;
     }
     if (mem->dead_text_bytes > 65536u && mem->dead_text_bytes * 2u >= mem->text_used) {
@@ -1480,7 +1519,7 @@ static uint32_t q4_find_by_norm_subject(const q4_notes_mem_t *mem,
         if ((s->doc_len_flags & Q4_SLOT_FLAG_ALIVE) == 0u) {
             continue;
         }
-        if (s->subject_hash != f->subj_hash || s->subj_len == 0u) {
+        if (s->subject_hash != f->subj_hash || s->subj_len == 0u || !mem->text_buf) {
             continue;
         }
         char cand_norm[512];
@@ -1663,12 +1702,15 @@ static int q4_compact_journal_locked(q4_notes_mem_t *mem) {
         if ((s->doc_len_flags & Q4_SLOT_FLAG_ALIVE) == 0u) {
             continue;
         }
-        const char *base = (const char *)(mem->text_buf + s->text_off);
+        const uint8_t *subj = NULL;
+        const uint8_t *body = NULL;
+        const uint8_t *tags = NULL;
+        q4_slot_slices(mem, s, &subj, &body, &tags);
         size_t written = 0u;
         rc = q4_journal_write_record_fd(tfd, Q4_OP_PUT, s->id, s->rev_seq, s->updated_sec,
-                                        base, s->subj_len,
-                                        base + s->subj_len, s->body_len,
-                                        base + s->subj_len + s->body_len, s->tags_len,
+                                        (const char *)subj, s->subj_len,
+                                        (const char *)body, s->body_len,
+                                        (const char *)tags, s->tags_len,
                                         &written);
         if (rc == Q4_NOTES_OK) {
             new_size += (uint64_t)written;
@@ -2691,15 +2733,18 @@ static double q4_score_candidate(const q4_notes_mem_t *mem,
         memset(tri_tf, 0, qf->n_tri * sizeof(double));
     }
 
-    const uint8_t *base = mem->text_buf + s->text_off;
-    if (s->subj_len > 0u) {
-        q4_accum_field_tf(base, s->subj_len, 2.0, qf, uni_tf, bi_tf, tri_tf);
+    const uint8_t *subj = NULL;
+    const uint8_t *body = NULL;
+    const uint8_t *tags = NULL;
+    q4_slot_slices(mem, s, &subj, &body, &tags);
+    if (subj) {
+        q4_accum_field_tf(subj, s->subj_len, 2.0, qf, uni_tf, bi_tf, tri_tf);
     }
-    if (s->body_len > 0u) {
-        q4_accum_field_tf(base + s->subj_len, s->body_len, 1.0, qf, uni_tf, bi_tf, tri_tf);
+    if (body) {
+        q4_accum_field_tf(body, s->body_len, 1.0, qf, uni_tf, bi_tf, tri_tf);
     }
-    if (s->tags_len > 0u) {
-        q4_accum_field_tf(base + s->subj_len + s->body_len, s->tags_len, 1.5, qf, uni_tf, bi_tf, tri_tf);
+    if (tags) {
+        q4_accum_field_tf(tags, s->tags_len, 1.5, qf, uni_tf, bi_tf, tri_tf);
     }
 
     double k1 = (double)mem->opts.bm25_k1;
@@ -2728,9 +2773,9 @@ static double q4_score_candidate(const q4_notes_mem_t *mem,
     }
 
     /* Exact subject / key match boost */
-    if (s->subj_len > 0u && qf->norm_query_len > 0u) {
+    if (subj && s->subj_len > 0u && qf->norm_query_len > 0u) {
         char norm_subj[512];
-        size_t nslen = q4_notes_normalize_utf8((const char *)base, s->subj_len,
+        size_t nslen = q4_notes_normalize_utf8((const char *)subj, s->subj_len,
                                                norm_subj, sizeof(norm_subj));
         if (nslen > 0u) {
             if (nslen == qf->norm_query_len &&
@@ -2963,7 +3008,10 @@ static int q4_copy_slot_locked(const q4_notes_mem_t *mem,
                                uint32_t slot_idx,
                                q4_note_copy_t *out) {
     const q4_note_slot_t *s = &mem->slots[slot_idx];
-    const uint8_t *base = mem->text_buf + s->text_off;
+    const uint8_t *s_subj = NULL;
+    const uint8_t *s_body = NULL;
+    const uint8_t *s_tags = NULL;
+    q4_slot_slices(mem, s, &s_subj, &s_body, &s_tags);
 
     char *subj = (char *)malloc((size_t)s->subj_len + 1u);
     char *body = (char *)malloc((size_t)s->body_len + 1u);
@@ -2974,16 +3022,16 @@ static int q4_copy_slot_locked(const q4_notes_mem_t *mem,
         free(tags);
         return Q4_NOTES_ERR_NOMEM;
     }
-    if (s->subj_len > 0u) {
-        memcpy(subj, base, s->subj_len);
+    if (s_subj && s->subj_len > 0u) {
+        memcpy(subj, s_subj, s->subj_len);
     }
     subj[s->subj_len] = '\0';
-    if (s->body_len > 0u) {
-        memcpy(body, base + s->subj_len, s->body_len);
+    if (s_body && s->body_len > 0u) {
+        memcpy(body, s_body, s->body_len);
     }
     body[s->body_len] = '\0';
-    if (s->tags_len > 0u) {
-        memcpy(tags, base + s->subj_len + s->body_len, s->tags_len);
+    if (s_tags && s->tags_len > 0u) {
+        memcpy(tags, s_tags, s->tags_len);
     }
     tags[s->tags_len] = '\0';
 
@@ -3018,15 +3066,15 @@ void q4_notes_free_copy(q4_note_copy_t *note) {
         return;
     }
     if (note->subject) {
-        q4_secure_zero(note->subject, strlen(note->subject));
+        q4_secure_zero_cstr(note->subject);
         free(note->subject);
     }
     if (note->body) {
-        q4_secure_zero(note->body, strlen(note->body));
+        q4_secure_zero_cstr(note->body);
         free(note->body);
     }
     if (note->tags) {
-        q4_secure_zero(note->tags, strlen(note->tags));
+        q4_secure_zero_cstr(note->tags);
         free(note->tags);
     }
     memset(note, 0, sizeof(*note));

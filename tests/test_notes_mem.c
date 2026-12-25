@@ -362,6 +362,57 @@ static void test_crud_and_scrubbing_erase(void) {
 
     q4_notes_close(mem);
     (void)unlink(path);
+
+    /* Regression: edit non-empty & 2 KiB notes to ("","","") + compact + get + put + compact + erase */
+    char epath[256];
+    make_tmp_path(epath, sizeof(epath), "empty_compact");
+    q4_notes_opts_t eopts;
+    q4_notes_default_opts(&eopts);
+    eopts.sync_on_write = false;
+    q4_notes_mem_t *em = q4_notes_open(epath, &eopts);
+    CHECK(em != NULL, "Empty-compact regression: open journal");
+    uint64_t eid1 = 0u, eid2 = 0u, eid_small = 0u;
+    CHECK(q4_notes_put(em, "foo", "bar", "baz", &eid1) == Q4_NOTES_OK, "Empty-compact: put small");
+    CHECK(q4_notes_edit(em, eid1, "", "", "") == Q4_NOTES_OK, "Empty-compact: edit to empty");
+    CHECK(q4_notes_compact(em) == Q4_NOTES_OK, "Empty-compact: compact when live_bytes==0");
+    q4_note_copy_t ecp;
+    CHECK(q4_notes_get(em, eid1, &ecp) == Q4_NOTES_OK, "Empty-compact: get empty note after compact");
+    if (ecp.subject && ecp.body && ecp.tags) {
+        CHECK(ecp.subject[0] == '\0' && ecp.body[0] == '\0' && ecp.tags[0] == '\0',
+              "Empty-compact: empty fields preserved");
+        q4_notes_free_copy(&ecp);
+    }
+    char big_body[2049];
+    memset(big_body, 'A', 2048u);
+    big_body[2048] = '\0';
+    CHECK(q4_notes_put(em, "big_note", big_body, "big", &eid2) == Q4_NOTES_OK, "Empty-compact: put 2KiB");
+    CHECK(q4_notes_edit(em, eid2, "", "", "") == Q4_NOTES_OK, "Empty-compact: edit 2KiB to empty");
+    CHECK(q4_notes_compact(em) == Q4_NOTES_OK, "Empty-compact: compact after 2KiB->empty");
+    CHECK(q4_notes_put(em, "x", "y", "", &eid_small) == Q4_NOTES_OK, "Empty-compact: put tiny note");
+    CHECK(q4_notes_get(em, eid2, &ecp) == Q4_NOTES_OK, "Empty-compact: get empty 2KiB slot after small arena alloc");
+    if (ecp.subject && ecp.body && ecp.tags) {
+        CHECK(ecp.subject[0] == '\0' && ecp.body[0] == '\0' && ecp.tags[0] == '\0',
+              "Empty-compact: empty 2KiB slot fields valid");
+        q4_notes_free_copy(&ecp);
+    }
+    q4_notes_hit_t ehits[4];
+    size_t ecnt = 0u;
+    CHECK(q4_notes_query(em, "x", 4u, ehits, &ecnt) == Q4_NOTES_OK && ecnt == 1u && ehits[0].id == eid_small,
+          "Empty-compact: query skips empty notes cleanly");
+    CHECK(q4_notes_compact(em) == Q4_NOTES_OK, "Empty-compact: compact mixed empty + live");
+    CHECK(q4_notes_erase(em, eid1) == Q4_NOTES_OK, "Empty-compact: erase empty slot 1");
+    CHECK(q4_notes_erase(em, eid2) == Q4_NOTES_OK, "Empty-compact: erase empty slot 2");
+    q4_notes_close(em);
+    em = q4_notes_open(epath, &eopts);
+    CHECK(em != NULL, "Empty-compact: reopen journal");
+    CHECK(q4_notes_get(em, eid_small, &ecp) == Q4_NOTES_OK, "Empty-compact: surviving note intact after reopen");
+    if (ecp.subject && ecp.body) {
+        CHECK(strcmp(ecp.subject, "x") == 0 && strcmp(ecp.body, "y") == 0,
+              "Empty-compact: surviving note text exact");
+        q4_notes_free_copy(&ecp);
+    }
+    q4_notes_close(em);
+    (void)unlink(epath);
 }
 
 /* =========================================================================
