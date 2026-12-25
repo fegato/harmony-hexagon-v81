@@ -37,6 +37,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_ocr_charlm.c"
     "${SCRIPT_DIR}/q4_ocr_engine.c"
     "${SCRIPT_DIR}/q4_ocr_pdf.c"
+    "${SCRIPT_DIR}/q4_vlocr.c"
 )
 
 COMMON_FLAGS=(-std=c11 -Wall -Wextra -Werror "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" "-I${ROOT_DIR}/dsp_img")
@@ -62,11 +63,14 @@ case "${MODE}" in
         done
         "${CC}" "${CFLAGS[@]}" -c "${SCRIPT_DIR}/q4_ocr_cli.c" -o "${OBJ_DIR}/q4_ocr_cli.c.o"
         "${CC}" "${CFLAGS[@]}" -c "${SCRIPT_DIR}/test_ocr_unit.c" -o "${OBJ_DIR}/test_ocr_unit.c.o"
+        "${CC}" "${CFLAGS[@]}" -c "${SCRIPT_DIR}/test_vlocr_unit.c" -o "${OBJ_DIR}/test_vlocr_unit.c.o"
         "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/q4_ocr_cli.c.o" \
             -o "${BUILD_DIR}/q4-ocr-cpu" -pthread -lm -ldl
         "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/test_ocr_unit.c.o" \
             -o "${BUILD_DIR}/test_ocr_unit" -pthread -lm -ldl
-        ls -lh "${BUILD_DIR}/q4-ocr-cpu" "${BUILD_DIR}/test_ocr_unit"
+        "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/test_vlocr_unit.c.o" \
+            -o "${BUILD_DIR}/test_vlocr_unit" -pthread -lm -ldl
+        ls -lh "${BUILD_DIR}/q4-ocr-cpu" "${BUILD_DIR}/test_ocr_unit" "${BUILD_DIR}/test_vlocr_unit"
         ;;
 
     android)
