@@ -21,6 +21,7 @@
 #define _GNU_SOURCE
 #include "q4_runtime.h"
 #include "q4_v8_orchestrator.h"
+#include "q4_v8_endpoints.h"
 #include "adpf_hint.h"
 #include "agent_pool.h"
 #include "visual_cache.h"
@@ -1864,8 +1865,8 @@ static int http_format_cors_hdrs(char *out, size_t cap, bool include_methods) {
         return snprintf(out, cap,
                         "Access-Control-Allow-Origin: %s\r\n"
                         "Vary: Origin\r\n"
-                        "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority, X-Harmony-V8-Reflex, X-Harmony-Auto-Effort\r\n"
-                        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+                        "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Harmony-Agent-Id, X-Harmony-Priority, X-Harmony-V8-Reflex, X-Harmony-Auto-Effort, X-Harmony-Use-Notes, X-Harmony-Noise-Gate\r\n"
+                        "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n",
                         g_tls_cors_origin);
     }
     return snprintf(out, cap,
@@ -1966,6 +1967,7 @@ struct q4_http_server {
     q4_agent_pool_t      *agent_pool; /* #1431: multi-slot Q4State pool & P0-preempting scheduler */
     q4_visual_cache_t    *vis_cache;  /* #1469: bounded content-hashed LRU Q4V1 embedding cache */
     q4_v8_orchestrator_t *v8_orch;    /* Harmony V8 live fast-path & effort/radix orchestrator */
+    q4_v8_endpoints_t    *v8_ep;      /* Harmony V8 live Tajweed, Notes & Salient Noise Gate */
     q4_http_config_t cfg;
     char             host_copy[128];
     char             model_copy[128];
@@ -2930,7 +2932,130 @@ typedef struct http_v8_hdr_opts {
     bool reflex_hdr_val;
     bool has_auto_effort_hdr;
     bool auto_effort_hdr_val;
+    bool has_use_notes_hdr;
+    bool use_notes_hdr_val;
+    bool has_noise_gate_hdr;
+    bool noise_gate_hdr_val;
 } http_v8_hdr_opts_t;
+
+static void http_apply_v8_prefill_noise_gate(q4_v8_endpoints_t *ep,
+                                             const http_v8_hdr_opts_t *v8_hdr,
+                                             chat_req_t *req) {
+    if (!req) return;
+    if (!q4_v8_ep_is_noise_gate_active(ep,
+                                       v8_hdr && v8_hdr->has_noise_gate_hdr,
+                                       v8_hdr && v8_hdr->noise_gate_hdr_val)) {
+        return;
+    }
+    for (size_t i = 0u; i < req->n_msgs; i++) {
+        if (req->msgs[i].content) {
+            size_t clen = strlen(req->msgs[i].content);
+            char *comp = NULL;
+            if (q4_v8_ep_compact_noise_for_prefill(ep, req->msgs[i].content, clen,
+                                                   &comp, NULL, NULL, NULL) == 1 && comp) {
+                free(req->msgs[i].content);
+                req->msgs[i].content = comp;
+            }
+        }
+        for (size_t j = 0u; j < req->msgs[i].n_parts; j++) {
+            if (req->msgs[i].parts[j].kind == Q4_PART_TEXT &&
+                req->msgs[i].parts[j].text_or_uri) {
+                size_t plen = strlen(req->msgs[i].parts[j].text_or_uri);
+                char *comp = NULL;
+                if (q4_v8_ep_compact_noise_for_prefill(ep, req->msgs[i].parts[j].text_or_uri,
+                                                       plen, &comp, NULL, NULL, NULL) == 1 && comp) {
+                    free(req->msgs[i].parts[j].text_or_uri);
+                    req->msgs[i].parts[j].text_or_uri = comp;
+                }
+            }
+        }
+    }
+}
+
+static void http_apply_v8_auto_notes_inject(q4_v8_endpoints_t *ep,
+                                            const http_v8_hdr_opts_t *v8_hdr,
+                                            chat_req_t *req) {
+    if (!ep || !req || req->n_msgs == 0u) return;
+    if (!q4_v8_ep_is_auto_notes_active(ep,
+                                       v8_hdr && v8_hdr->has_use_notes_hdr,
+                                       v8_hdr && v8_hdr->use_notes_hdr_val)) {
+        return;
+    }
+    const owned_msg_t *last_u = NULL;
+    for (size_t i = 0u; i < req->n_msgs; i++) {
+        if (req->msgs[i].role && strcmp(req->msgs[i].role, "user") == 0) {
+            last_u = &req->msgs[i];
+        }
+    }
+    if (!last_u) return;
+
+    sbuf_t qbuf = {0};
+    const char *qtxt = NULL;
+    size_t qlen = 0u;
+    if (last_u->content && last_u->content[0]) {
+        qtxt = last_u->content;
+        qlen = strlen(qtxt);
+    } else if (last_u->n_parts > 0u) {
+        for (size_t j = 0u; j < last_u->n_parts; j++) {
+            if (last_u->parts[j].kind == Q4_PART_TEXT && last_u->parts[j].text_or_uri) {
+                if (qbuf.len > 0u) sbuf_append(&qbuf, "\n", 1u);
+                sbuf_puts(&qbuf, last_u->parts[j].text_or_uri);
+            }
+        }
+        qtxt = qbuf.data;
+        qlen = qbuf.len;
+    }
+    if (!qtxt || qlen == 0u) {
+        sbuf_free(&qbuf);
+        return;
+    }
+
+    char *nblk = NULL;
+    size_t nblk_len = 0u;
+    int irc = q4_v8_ep_build_notes_prompt_block(ep, qtxt, qlen, 0u, 0u, &nblk, &nblk_len);
+    sbuf_free(&qbuf);
+    if (irc != 1 || !nblk || nblk_len == 0u) {
+        free(nblk);
+        return;
+    }
+
+    if (req->msgs[0].role && strcmp(req->msgs[0].role, "system") == 0) {
+        const char *old = req->msgs[0].content ? req->msgs[0].content : "";
+        size_t olen = strlen(old);
+        size_t sep  = (olen > 0u) ? 2u : 0u;
+        char *comb = (char *)malloc(olen + sep + nblk_len + 1u);
+        if (comb) {
+            if (olen > 0u) {
+                memcpy(comb, old, olen);
+                comb[olen]      = '\n';
+                comb[olen + 1u] = '\n';
+            }
+            memcpy(comb + olen + sep, nblk, nblk_len + 1u);
+            free(req->msgs[0].content);
+            req->msgs[0].content = comb;
+        }
+        free(nblk);
+        return;
+    }
+
+    owned_msg_t *nm = (owned_msg_t *)realloc(req->msgs, (req->n_msgs + 1u) * sizeof(owned_msg_t));
+    if (!nm) {
+        free(nblk);
+        return;
+    }
+    char *srole = strdup("system");
+    if (!srole) {
+        req->msgs = nm;
+        free(nblk);
+        return;
+    }
+    req->msgs = nm;
+    memmove(&req->msgs[1], &req->msgs[0], req->n_msgs * sizeof(owned_msg_t));
+    memset(&req->msgs[0], 0, sizeof(owned_msg_t));
+    req->msgs[0].role    = srole;
+    req->msgs[0].content = nblk;
+    req->n_msgs++;
+}
 
 static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size_t blen,
                            http_api_proto_t proto,
@@ -2956,6 +3081,10 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         chat_req_free(&req);
         return;
     }
+
+    /* Harmony V8 Opt-In Prefill Noise Gate (#208) & Bilingual Notes Auto-Injection (#204) */
+    http_apply_v8_prefill_noise_gate(srv->v8_ep, v8_hdr, &req);
+    http_apply_v8_auto_notes_inject(srv->v8_ep, v8_hdr, &req);
 
     /* Harmony V8 Orchestrator: Stage A (Tier-0 Reflex <1ms, 0 NPU cycles) & Stage B (Auto Effort) */
     if (srv->v8_orch) {
@@ -4881,8 +5010,12 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             free(buf); close(fd); return;
         }
     }
+    const char *query_str = "";
     char *q = strchr(path, '?');
-    if (q) *q = '\0';
+    if (q) {
+        *q = '\0';
+        query_str = q + 1;
+    }
 
     /* Validate Host (DNS-rebinding defense) and Origin (CORS allowlist) BEFORE auth & body! */
     char cors_origin[256];
@@ -5016,6 +5149,38 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                 } else if (strcmp(av, "0") == 0 || strcasecmp(av, "false") == 0 || strcasecmp(av, "off") == 0) {
                     v8_hdr.has_auto_effort_hdr = true;
                     v8_hdr.auto_effort_hdr_val = false;
+                }
+            } else if (llen >= 20u && strncasecmp(h, "X-Harmony-Use-Notes:", 20) == 0) {
+                const char *v = h + 20;
+                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+                char nv[16];
+                size_t vl = (size_t)(line_end - v);
+                while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
+                if (vl >= sizeof(nv)) vl = sizeof(nv) - 1u;
+                memcpy(nv, v, vl);
+                nv[vl] = '\0';
+                if (strcmp(nv, "1") == 0 || strcasecmp(nv, "true") == 0 || strcasecmp(nv, "on") == 0) {
+                    v8_hdr.has_use_notes_hdr = true;
+                    v8_hdr.use_notes_hdr_val = true;
+                } else if (strcmp(nv, "0") == 0 || strcasecmp(nv, "false") == 0 || strcasecmp(nv, "off") == 0) {
+                    v8_hdr.has_use_notes_hdr = true;
+                    v8_hdr.use_notes_hdr_val = false;
+                }
+            } else if (llen >= 21u && strncasecmp(h, "X-Harmony-Noise-Gate:", 21) == 0) {
+                const char *v = h + 21;
+                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+                char gv[16];
+                size_t vl = (size_t)(line_end - v);
+                while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
+                if (vl >= sizeof(gv)) vl = sizeof(gv) - 1u;
+                memcpy(gv, v, vl);
+                gv[vl] = '\0';
+                if (strcmp(gv, "1") == 0 || strcasecmp(gv, "true") == 0 || strcasecmp(gv, "on") == 0) {
+                    v8_hdr.has_noise_gate_hdr = true;
+                    v8_hdr.noise_gate_hdr_val = true;
+                } else if (strcmp(gv, "0") == 0 || strcasecmp(gv, "false") == 0 || strcasecmp(gv, "off") == 0) {
+                    v8_hdr.has_noise_gate_hdr = true;
+                    v8_hdr.noise_gate_hdr_val = false;
                 }
             }
             if (!nl) break;
@@ -5413,14 +5578,75 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         send_http_resp(fd, (erc == 0) ? 200 : 500, (erc == 0) ? "OK" : "Internal Server Error",
                        "application/json", ejson, (en > 0) ? (size_t)en : 0u);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/harmony/v8-status") == 0) {
-        char v8json[4096];
-        int vn = q4_v8_orchestrator_format_status_json(srv->v8_orch, v8json, sizeof(v8json));
+        char base_v8[4096];
+        char v8json[6144];
+        int bn = q4_v8_orchestrator_format_status_json(srv->v8_orch, base_v8, sizeof(base_v8));
+        int vn = q4_v8_endpoints_merge_status_json(
+            srv->v8_ep, (bn > 0) ? base_v8 : NULL, v8json, sizeof(v8json));
         if (vn > 0) {
-            send_http_resp(fd, 200, "OK", "application/json", v8json, (size_t)vn);
+            send_http_resp(fd, 200, "OK", "application/json; charset=utf-8", v8json, (size_t)vn);
+        } else if (bn > 0) {
+            send_http_resp(fd, 200, "OK", "application/json; charset=utf-8", base_v8, (size_t)bn);
         } else {
             const char *fb = "{\"status\":\"ok\",\"version\":\"v8\"}";
-            send_http_resp(fd, 200, "OK", "application/json", fb, strlen(fb));
+            send_http_resp(fd, 200, "OK", "application/json; charset=utf-8", fb, strlen(fb));
         }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/harmony/quran/tajweed") == 0) {
+        q4_v8_ep_resp_t eresp;
+        (void)q4_v8_ep_handle_quran_tajweed(srv->v8_ep, body, have_body, &eresp);
+        send_http_resp(fd, eresp.http_status ? eresp.http_status : 500,
+                       eresp.status_text ? eresp.status_text : "Internal Server Error",
+                       "application/json; charset=utf-8",
+                       eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
+        q4_v8_ep_resp_free(&eresp);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/harmony/notes/query") == 0) {
+        q4_v8_ep_resp_t eresp;
+        (void)q4_v8_ep_handle_notes_query(srv->v8_ep, body, have_body, &eresp);
+        send_http_resp(fd, eresp.http_status ? eresp.http_status : 500,
+                       eresp.status_text ? eresp.status_text : "Internal Server Error",
+                       "application/json; charset=utf-8",
+                       eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
+        q4_v8_ep_resp_free(&eresp);
+    } else if (strcmp(path, "/v1/harmony/notes") == 0 ||
+               (strncmp(path, "/v1/harmony/notes/", 18) == 0 && path[18] != '\0' &&
+                strcmp(path, "/v1/harmony/notes/query") != 0)) {
+        char path_id_qs[264];
+        const char *eff_qs = query_str;
+        if (strncmp(path, "/v1/harmony/notes/", 18) == 0 && path[18] != '\0' &&
+            (!eff_qs || !eff_qs[0])) {
+            snprintf(path_id_qs, sizeof(path_id_qs), "id=%s", path + 18);
+            eff_qs = path_id_qs;
+        }
+        q4_v8_ep_resp_t eresp;
+        memset(&eresp, 0, sizeof(eresp));
+        if (strcmp(method, "GET") == 0) {
+            (void)q4_v8_ep_handle_notes_get(srv->v8_ep, eff_qs, &eresp);
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/harmony/notes") == 0) {
+            (void)q4_v8_ep_handle_notes_post(srv->v8_ep, body, have_body, &eresp);
+        } else if (strcmp(method, "PUT") == 0) {
+            (void)q4_v8_ep_handle_notes_put(srv->v8_ep, eff_qs, body, have_body, &eresp);
+        } else if (strcmp(method, "DELETE") == 0) {
+            (void)q4_v8_ep_handle_notes_delete(srv->v8_ep, eff_qs, body, have_body, &eresp);
+        } else {
+            const char *ma = "{\"error\":{\"message\":\"Method not allowed\",\"type\":\"invalid_request_error\"}}";
+            send_http_resp(fd, 405, "Method Not Allowed", "application/json; charset=utf-8", ma, strlen(ma));
+            eresp.http_status = -1;
+        }
+        if (eresp.http_status >= 0) {
+            send_http_resp(fd, eresp.http_status ? eresp.http_status : 500,
+                           eresp.status_text ? eresp.status_text : "Internal Server Error",
+                           "application/json; charset=utf-8",
+                           eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
+            q4_v8_ep_resp_free(&eresp);
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/harmony/salient/scan") == 0) {
+        q4_v8_ep_resp_t eresp;
+        (void)q4_v8_ep_handle_salient_scan(srv->v8_ep, body, have_body, &eresp);
+        send_http_resp(fd, eresp.http_status ? eresp.http_status : 500,
+                       eresp.status_text ? eresp.status_text : "Internal Server Error",
+                       "application/json; charset=utf-8",
+                       eresp.body ? eresp.body : "{}", eresp.body ? eresp.body_len : 2u);
+        q4_v8_ep_resp_free(&eresp);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/v1/agents") == 0) {
         char ajson[8192];
         int an = q4_agent_pool_format_json(srv->agent_pool, ajson, sizeof(ajson));
@@ -5709,6 +5935,12 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
         q4_v8_orch_cfg_apply_env(&v8cfg);
         srv->v8_orch = q4_v8_orchestrator_create(&v8cfg);
     }
+    {
+        q4_v8_ep_cfg_t epcfg;
+        q4_v8_ep_cfg_default(&epcfg);
+        q4_v8_ep_cfg_apply_env(&epcfg);
+        srv->v8_ep = q4_v8_endpoints_create(&epcfg);
+    }
     return srv;
 }
 
@@ -5747,6 +5979,19 @@ q4_v8_orchestrator_t *q4_http_v8_orchestrator(q4_http_server_t *srv) {
 int q4_http_v8_set_config(q4_http_server_t *srv, const q4_v8_orch_cfg_t *cfg) {
     if (!srv || !srv->v8_orch || !cfg) return -1;
     return q4_v8_orchestrator_set_config(srv->v8_orch, cfg);
+}
+
+q4_v8_endpoints_t *q4_http_v8_endpoints(q4_http_server_t *srv) {
+    return srv ? srv->v8_ep : NULL;
+}
+
+int q4_http_v8_endpoints_init(q4_http_server_t *srv, const q4_v8_ep_cfg_t *cfg) {
+    if (!srv || !cfg) return -1;
+    if (!srv->v8_ep) {
+        srv->v8_ep = q4_v8_endpoints_create(cfg);
+        return srv->v8_ep ? 0 : -1;
+    }
+    return q4_v8_endpoints_set_config(srv->v8_ep, cfg);
 }
 
 int q4_http_serve_blocking(q4_http_server_t *srv) {
@@ -6194,6 +6439,8 @@ void q4_http_destroy(q4_http_server_t *srv) {
     if (srv->listen_fd >= 0) close(srv->listen_fd);
     if (srv->wake_pipe[0] >= 0) close(srv->wake_pipe[0]);
     if (srv->wake_pipe[1] >= 0) close(srv->wake_pipe[1]);
+    q4_v8_endpoints_destroy(srv->v8_ep);
+    srv->v8_ep = NULL;
     q4_v8_orchestrator_destroy(srv->v8_orch);
     srv->v8_orch = NULL;
     q4_visual_cache_destroy(srv->vis_cache);
