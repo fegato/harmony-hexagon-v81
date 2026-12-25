@@ -1400,8 +1400,6 @@ static int run_ming_s3_sequence(q4_img_ming_dit_t *d,
         if (ming_io_wait(&d->io) == Q4_IMG_OK && inflight_fcid >= 0) {
             d->ram_cache[inflight_fcid].loaded = true;
         }
-        io_inflight   = false;
-        inflight_fcid = -1;
     }
 
     /* Download X_io ONCE from persistent T1 buffer after full block sequence */

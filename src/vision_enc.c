@@ -425,8 +425,10 @@ static bool inf_zlib_decode(const uint8_t *src, size_t src_len,
                 br.bits >>= 8; br.nbits -= 8; blen--;
             }
             if (br.pos + blen > br.len) return false;
-            memcpy(dst + op, br.src + br.pos, blen);
-            op += blen; br.pos += blen;
+            if (blen > 0u) {
+                memcpy(dst + op, br.src + br.pos, blen);
+                op += blen; br.pos += blen;
+            }
         } else if (btype == 1u || btype == 2u) {
             inf_huff_t lit, dist;
             uint8_t lens[288 + 32];
@@ -728,16 +730,18 @@ static int decode_png(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
                 have_trns = true;
             }
         } else if (memcmp(tp, "IDAT", 4) == 0) {
-            if (idat_len + clen > Q4_VIS_MAX_FILE_BYTES) { free(idat); return -1; }
-            if (idat_len + clen > idat_cap) {
-                size_t nc = idat_cap ? idat_cap * 2u : 4096u;
-                while (nc < idat_len + clen) nc *= 2u;
-                uint8_t *ni = (uint8_t *)realloc(idat, nc);
-                if (!ni) { free(idat); return -1; }
-                idat = ni; idat_cap = nc;
+            if (clen > 0u) {
+                if (idat_len + clen > Q4_VIS_MAX_FILE_BYTES) { free(idat); return -1; }
+                if (idat_len + clen > idat_cap) {
+                    size_t nc = idat_cap ? idat_cap * 2u : 4096u;
+                    while (nc < idat_len + clen) nc *= 2u;
+                    uint8_t *ni = (uint8_t *)realloc(idat, nc);
+                    if (!ni) { free(idat); return -1; }
+                    idat = ni; idat_cap = nc;
+                }
+                memcpy(idat + idat_len, buf + pos, clen);
+                idat_len += clen;
             }
-            memcpy(idat + idat_len, buf + pos, clen);
-            idat_len += clen;
         } else if (memcmp(tp, "IEND", 4) == 0) {
             break;
         }
@@ -1408,8 +1412,11 @@ static int decode_jpeg(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
                                 if (t > 11 || br.err) { ok = false; break; }
                                 int diff = jpg_extend(jpg_get_bits(&br, t), t);
                                 if (br.err) { ok = false; break; }
-                                comp[c].dc += diff;
-                                cb[0] = (int16_t)(comp[c].dc * (1 << Al));
+                                int64_t next_dc = (int64_t)comp[c].dc + (int64_t)diff;
+                                if (next_dc < -32768) next_dc = -32768;
+                                else if (next_dc > 32767) next_dc = 32767;
+                                comp[c].dc = (int)next_dc;
+                                cb[0] = (int16_t)((uint32_t)comp[c].dc << Al);
                             } else {
                                 int bit = jpg_get_bits(&br, 1);
                                 if (br.err) { ok = false; break; }
@@ -1473,8 +1480,11 @@ static int decode_jpeg(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
                                             if (t > 11 || br.err) { ok = false; break; }
                                             int diff = jpg_extend(jpg_get_bits(&br, t), t);
                                             if (br.err) { ok = false; break; }
-                                            comp[c].dc += diff;
-                                            cb[0] = (int16_t)(comp[c].dc * (1 << Al));
+                                            int64_t next_dc = (int64_t)comp[c].dc + (int64_t)diff;
+                                            if (next_dc < -32768) next_dc = -32768;
+                                            else if (next_dc > 32767) next_dc = 32767;
+                                            comp[c].dc = (int)next_dc;
+                                            cb[0] = (int16_t)((uint32_t)comp[c].dc << Al);
                                         } else {
                                             int bit = jpg_get_bits(&br, 1);
                                             if (br.err) { ok = false; break; }
@@ -1874,7 +1884,7 @@ int q4_vis_decode_file(const char *path, q4_vis_image_t *out) {
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
     long sz = ftell(f);
     if (sz <= 0 || (uint64_t)sz > Q4_VIS_MAX_FILE_BYTES) { fclose(f); return -1; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
     uint8_t *buf = (uint8_t *)malloc((size_t)sz);
     if (!buf) { fclose(f); return -1; }
     if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { vis_fadvise_dontneed(fileno(f)); free(buf); fclose(f); return -1; }
@@ -4513,9 +4523,16 @@ int q4_vis_load_q4ve(const char *path, q4_vis_emb_t *out) {
     if (fread(&h, 1, sizeof(h), f) != sizeof(h)) { fclose(f); return -1; }
     if (h.magic != Q4_VIS_EMB_MAGIC || h.n_tokens == 0u || h.out_dim == 0u ||
         (h.dtype != Q4_VDT_F32 && h.dtype != Q4_VDT_F16)) { fclose(f); return -1; }
-    size_t elem_sz = (h.dtype == Q4_VDT_F32) ? 4u : 2u;
-    uint64_t need = (uint64_t)h.n_tokens * (uint64_t)h.out_dim * elem_sz;
-    if (h.data_bytes != need || need > (256ULL * 1024ULL * 1024ULL)) { fclose(f); return -1; }
+    const uint64_t max_bytes = 256ULL * 1024ULL * 1024ULL;
+    const uint64_t elem_sz   = (h.dtype == Q4_VDT_F32) ? 4ULL : 2ULL;
+    const uint64_t max_elems = max_bytes / 4ULL; /* also bounds F16->F32 unpack <= 256 MiB */
+    if ((uint64_t)h.n_tokens > max_elems ||
+        (uint64_t)h.out_dim > (max_elems / (uint64_t)h.n_tokens)) {
+        fclose(f); return -1;
+    }
+    const uint64_t ne_u64 = (uint64_t)h.n_tokens * (uint64_t)h.out_dim;
+    const uint64_t need   = ne_u64 * elem_sz;
+    if (need == 0ULL || h.data_bytes != need || need > max_bytes) { fclose(f); return -1; }
     uint8_t *raw = (uint8_t *)malloc((size_t)need);
     if (!raw) { fclose(f); return -1; }
     if (fread(raw, 1, (size_t)need, f) != (size_t)need) { vis_fadvise_dontneed(fileno(f)); free(raw); fclose(f); return -1; }

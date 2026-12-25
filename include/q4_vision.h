@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * q4_vision.h - Standalone C11 ABI & binary container specification for
  *               Qwen4-35B-A3B native multimodal vision tower (.q4v, "Q4V1").

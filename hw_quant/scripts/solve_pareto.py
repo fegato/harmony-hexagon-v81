@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Exact Pareto Knapsack Solver for Q4-RM11-HVX (Profiles A, B, C) vs GSQ-RCO IQ3_XXS.
 Inputs (all REAL captured Qwen4-35B-A3B data):
   - hw_quant/calib/expert_stats_40x256.npz (Unsloth imatrix: 121.9M expert activations)

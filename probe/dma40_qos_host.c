@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * dma40_qos_host.c — Android aarch64 standalone probe for SM8850 Hexagon v81:
  *   1. FastRPC low-latency QoS RTT (DSPRPC_CONTROL_LATENCY: DISABLE / PM_QOS / ADAPTIVE_QOS / RPC_POLL_QOS)

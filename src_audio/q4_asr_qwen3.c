@@ -148,6 +148,7 @@ static size_t parse_json_str_token(const char *p, const char *end, char *dst, si
 
 static int asr_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, q4_asr_vocab_t *out) {
     memset(out, 0, sizeof(*out));
+    if (vocab_size > 1048576u) return Q4_AUD_ERR_FORMAT;
     if (!buf || len == 0u || vocab_size == 0u) return Q4_AUD_OK;
 
     out->pieces = (char **)calloc(vocab_size, sizeof(char *));
@@ -787,6 +788,12 @@ int q4_asr_open(const char *q4aud_path, bool verify_sha256, int n_threads,
     if (emb && emb->n_dims >= 2u) {
         c->vocab_size = emb->dims[0];
         c->dec_hidden = emb->dims[1];
+    }
+    if (c->vocab_size > 1048576u || c->enc_layers > 256u || c->dec_layers > 256u ||
+        c->n_fft > 65536u || c->n_mel_bins > 4096u || c->hop_length > 65536u) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "q4_asr_open: invalid model dimensions");
+        q4_asr_close(ctx);
+        return Q4_AUD_ERR_FORMAT;
     }
     if (c->dec_heads == 0u) c->dec_heads = 1u;
     if (c->dec_kv_heads == 0u || c->dec_kv_heads > c->dec_heads) c->dec_kv_heads = c->dec_heads;

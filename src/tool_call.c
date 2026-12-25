@@ -59,7 +59,7 @@ static void sb_clear(sb_t *b) {
 
 static void sb_reserve(sb_t *b, size_t extra) {
     if (b->oom) return;
-    if (b->len + extra + 1 <= b->cap) return;
+    if (b->data && b->len + extra + 1 <= b->cap) return;
     size_t nc = b->cap ? b->cap * 2 : 128;
     while (nc < b->len + extra + 1) {
         if (nc > (SIZE_MAX >> 1)) { b->oom = true; return; }
@@ -74,7 +74,7 @@ static void sb_reserve(sb_t *b, size_t extra) {
 static void sb_append(sb_t *b, const char *s, size_t len) {
     if (!s || len == 0 || b->oom) return;
     sb_reserve(b, len);
-    if (b->oom) return;
+    if (b->oom || !b->data) return;
     memcpy(b->data + b->len, s, len);
     b->len += len;
     b->data[b->len] = '\0';

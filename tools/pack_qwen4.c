@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * pack_qwen4.c - Ultra-fast multi-threaded lossless offline repacker for Qwen4-35B-A3B GGUF -> .q4rm
  *

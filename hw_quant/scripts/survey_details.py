@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 import json, os, urllib.request
 
 OUT = r"hw_quant\survey"

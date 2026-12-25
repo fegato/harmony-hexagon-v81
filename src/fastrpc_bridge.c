@@ -285,6 +285,22 @@ const char *q4_qtype_name(uint16_t qt) {
         case Q4_QT_ENGRAM_P4K_I8:       return "ENGRAM_P4K_I8";
         case Q4_QT_ENGRAM_P4K_Q4_LLOYD: return "ENGRAM_P4K_Q4_LLOYD";
         case Q4_QT_ENGRAM_P4K_Q4_SYM:   return "ENGRAM_P4K_Q4_SYM";
+        case Q4_QT_HVX_FITQ2_FQ0P5:     return "HVX_FITQ2_FQ0P5";
+        case Q4_QT_HVX_FITQ2_FQ0P75:    return "HVX_FITQ2_FQ0P75";
+        case Q4_QT_HVX_FITQ2_FQ1:       return "HVX_FITQ2_FQ1";
+        case Q4_QT_HVX_FITQ2_FQ1P25:    return "HVX_FITQ2_FQ1P25";
+        case Q4_QT_HVX_FITQ2_FQ1P5:     return "HVX_FITQ2_FQ1P5";
+        case Q4_QT_HVX_FITQ2_FQ1P75:    return "HVX_FITQ2_FQ1P75";
+        case Q4_QT_HVX_FITQ2_FQ2:       return "HVX_FITQ2_FQ2";
+        case Q4_QT_HVX_FITQ2_FQ2P5:     return "HVX_FITQ2_FQ2P5";
+        case Q4_QT_HVX_FITQ2_FQ3:       return "HVX_FITQ2_FQ3";
+        case Q4_QT_HVX_FITQ2_FQ3P5:     return "HVX_FITQ2_FQ3P5";
+        case Q4_QT_HVX_FITQ2_FQ4:       return "HVX_FITQ2_FQ4";
+        case Q4_QT_HVX_FITQ2_FQ4P5:     return "HVX_FITQ2_FQ4P5";
+        case Q4_QT_HVX_FITQ2_FQ5:       return "HVX_FITQ2_FQ5";
+        case Q4_QT_HVX_FITQ2_FQ5P5:     return "HVX_FITQ2_FQ5P5";
+        case Q4_QT_HVX_FITQ2_FQ6:       return "HVX_FITQ2_FQ6";
+        case Q4_QT_HVX_FITQ2_PLAIN8:    return "HVX_FITQ2_PLAIN8";
         default:                       return "UNKNOWN";
     }
 }
@@ -300,6 +316,7 @@ const char *q4_layout_name(uint8_t layout) {
         case Q4_LAYOUT_HVX_TRELLIS32: return "HVX_TRELLIS32";
         case Q4_LAYOUT_HVX_FITQ32:    return "HVX_FITQ32";
         case Q4_LAYOUT_HVX_P12:       return "HVX_P12";
+        case Q4_LAYOUT_HVX_FITQ2_32:  return "HVX_FITQ2_32";
         default:                      return "UNKNOWN";
     }
 }
@@ -13071,7 +13088,6 @@ int q4_dsp_sync_export_state(const q4_dsp_sync_env_t *env,
             uint8_t *dk = kbuf + p; p += (size_t)msl * (size_t)kb;
             uint8_t *dv = kbuf + p; p += (size_t)msl * (size_t)vb;
             uint8_t *ds = (sb > 0ULL) ? (kbuf + p) : NULL;
-            if (sb > 0ULL) p += (size_t)msl * (size_t)sb;
             if (kvp_export_layer_planar(env, Q4_QSA_LAYERS, msl, rc, kb, vb, sb,
                                         mk, mv, (sb > 0ULL) ? ms : NULL,
                                         dk, dv, ds) != 0) {
@@ -13305,7 +13321,6 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
             const uint8_t *sk = state->kv_data + p; p += (size_t)msl * (size_t)kb;
             const uint8_t *sv = state->kv_data + p; p += (size_t)msl * (size_t)vb;
             const uint8_t *ss = (sb > 0ULL) ? (state->kv_data + p) : NULL;
-            if (sb > 0ULL) p += (size_t)msl * (size_t)sb;
             if (kvp_import_layer_planar(env, Q4_QSA_LAYERS, msl, rc, kb, vb, sb,
                                         sk, sv, ss,
                                         mk, mv, (sb > 0ULL) ? ms : NULL) != 0) {
@@ -17348,7 +17363,6 @@ static int tp_live_embed_init(void *vctx, uint32_t tok_off, uint32_t k_len, floa
             q4_engram_read_token_embd(eng->engram, c->tokens + tok_off, k_len, emb_tmp, NULL) != 0) {
             return -1;
         }
-        has_emb = true;
     }
 
     if (eng->vis_active && eng->vis_emb_rows) {
@@ -21061,7 +21075,7 @@ int q4_frspec_load_q4vp(const char *path, q4_frspec_vocab_t *out) {
     long fsz_l = ftell(f);
     if (fsz_l < (long)sizeof(q4vp_file_hdr_t)) { fclose(f); return -1; }
     const uint64_t fsz = (uint64_t)fsz_l;
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
 
     q4vp_file_hdr_t h;
     if (fread(&h, 1, sizeof(h), f) != sizeof(h)) { fclose(f); return -1; }

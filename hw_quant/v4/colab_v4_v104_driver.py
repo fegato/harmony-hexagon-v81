@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """
 colab_v4_v104_driver.py — Resumable Morrowmake/fitq v1.0.4 Quantization Driver
 for Harmony V4 (`Qwen4-35B-A3B` on Redmagic 11 Pro SM8850 Hexagon v81).

@@ -3732,7 +3732,6 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
                 }
             }
             (void)q4_agent_pool_release_turn(srv->agent_pool, slot_id, keep_hot);
-            turn_held = false;
         }
         if (srv->eng) q4_engine_touch_activity(srv->eng);
         q4_adpf_hint_end_work(srv->adpf);
@@ -4173,10 +4172,11 @@ static bool ct_api_key_eq(const char *got, size_t got_len, const char *expected,
 static bool check_bearer_auth(const char *hdr_start, const char *hdr_end, const char *expected_key) {
     /* #442/#1469: When no --api-key is configured, accept any optional Authorization/x-api-key header. */
     if (!expected_key || !expected_key[0]) return true;
+    if (!hdr_start || !hdr_end || hdr_end < hdr_start) return false;
     const size_t elen = strlen(expected_key);
     const char *h = hdr_start;
     while (h < hdr_end) {
-        const char *nl = strstr(h, "\r\n");
+        const char *nl = (const char *)memmem(h, (size_t)(hdr_end - h), "\r\n", 2u);
         const char *line_end = (nl && nl <= hdr_end) ? nl : hdr_end;
         const size_t llen = (size_t)(line_end - h);
         if (llen >= 14u && strncasecmp(h, "Authorization:", 14) == 0) {

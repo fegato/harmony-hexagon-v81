@@ -484,14 +484,21 @@ int q4_reflex_open(const char *q4rf_path,
         h->data_off < Q4_RF_HEADER_BYTES ||
         h->data_off > h->total_file_bytes ||
         h->num_layers == 0u || h->num_layers > Q4_RF_MAX_LAYERS ||
-        h->hidden_size == 0u || h->intermediate_size == 0u ||
-        h->vocab_size == 0u || h->pruned_vocab_size == 0u ||
+        h->hidden_size == 0u || h->hidden_size > 16384u ||
+        h->intermediate_size == 0u || h->intermediate_size > 65536u ||
+        h->vocab_size == 0u || h->vocab_size > 1048576u ||
+        h->pruned_vocab_size == 0u ||
         h->pruned_vocab_size > h->vocab_size ||
+        h->max_context_len > 131072u ||
         h->tensor_count == 0u || h->tensor_count > Q4_RF_MAX_TENSORS ||
-        h->gqa_q_heads == 0u || h->gqa_kv_heads == 0u || h->gqa_head_dim == 0u ||
+        h->gqa_q_heads == 0u || h->gqa_q_heads > 256u ||
+        h->gqa_kv_heads == 0u || h->gqa_kv_heads > h->gqa_q_heads ||
+        h->gqa_head_dim == 0u || h->gqa_head_dim > 512u ||
         (h->gqa_q_heads % h->gqa_kv_heads) != 0u ||
-        h->gdn_k_heads == 0u || h->gdn_v_heads == 0u ||
-        h->gdn_k_dim == 0u || h->gdn_v_dim == 0u || h->gdn_v_dim > 256u ||
+        h->gdn_k_heads == 0u || h->gdn_k_heads > 256u ||
+        h->gdn_v_heads == 0u || h->gdn_v_heads > 256u ||
+        h->gdn_k_dim == 0u || h->gdn_k_dim > 256u ||
+        h->gdn_v_dim == 0u || h->gdn_v_dim > 256u ||
         (h->gdn_v_heads % h->gdn_k_heads) != 0u ||
         h->gdn_conv_kernel == 0u || h->gdn_conv_kernel > 8u) {
         snprintf(eng->last_err, sizeof(eng->last_err), "invalid Q4RF dimensions or file bounds");

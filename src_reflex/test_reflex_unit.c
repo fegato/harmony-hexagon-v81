@@ -1204,10 +1204,22 @@ static void test_q4rf_integrity_hybrid_parity_zeromalloc_and_pacer(void) {
         fp = fopen(p_bad, "wb"); fwrite(mut, 1u, fsz, fp); fclose(fp);
         int rc_oob = q4_reflex_open(p_bad, NULL, &eb, err, sizeof(err));
 
+        /* Extreme dimensions (4 GiB vocab_size + 32-bit HK*DK wrap) with VALID header CRC32 (#136) */
+        memcpy(mut, orig, fsz);
+        q4_rf_header_t bad_dim;
+        memcpy(&bad_dim, mut, sizeof(bad_dim));
+        bad_dim.vocab_size  = 0x40000000u;
+        bad_dim.gdn_k_heads = 0x10000000u;
+        bad_dim.gdn_v_heads = 0x10000000u;
+        bad_dim.header_crc32 = q4_rf_crc32(0u, &bad_dim, offsetof(q4_rf_header_t, header_crc32));
+        memcpy(mut, &bad_dim, sizeof(bad_dim));
+        fp = fopen(p_bad, "wb"); fwrite(mut, 1u, fsz, fp); fclose(fp);
+        int rc_dim = q4_reflex_open(p_bad, NULL, &eb, err, sizeof(err));
+
         CHECK(rc_mag == Q4_RF_ERR_FORMAT && rc_crc == Q4_RF_ERR_CRC32 &&
               rc_sha == Q4_RF_ERR_SHA256 && rc_trc == Q4_RF_ERR_FORMAT &&
-              rc_oob == Q4_RF_ERR_FORMAT && eb == NULL,
-              "Q4RF fail-closed integrity guards (bad magic, header CRC32, payload SHA-256, trunc, OOB)");
+              rc_oob == Q4_RF_ERR_FORMAT && rc_dim == Q4_RF_ERR_FORMAT && eb == NULL,
+              "Q4RF fail-closed integrity guards (bad magic, header CRC32, payload SHA-256, trunc, OOB, extreme dims)");
         free(orig); free(mut);
         unlink(p_bad);
     }
