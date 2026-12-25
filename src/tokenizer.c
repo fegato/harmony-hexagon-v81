@@ -1325,7 +1325,7 @@ int q4_resolve_thinking_controls(bool has_en, bool en,
     }
     /* has_en && en == true */
     if (!has_ef) {
-        *out_ef = Q4_THINK_HIGH; /* Official THINKING_MAPPING: (true, None) -> "high" */
+        *out_ef = (default_ef != Q4_THINK_OFF) ? default_ef : Q4_THINK_HIGH;
         return 0;
     }
     if (ef == Q4_THINK_OFF) {
@@ -1819,10 +1819,16 @@ void q4_think_stream_init(q4_think_stream_t *st,
     st->tok_think_close = tok ? tok->think_close_id : Q4_TOK_THINK_CLOSE;
     st->tok_tool_open   = tok ? tok->tool_open_id   : (int32_t)Q4_TOK_TOOL_CALL_START;
     st->tok_tool_close  = tok ? tok->tool_close_id  : (int32_t)Q4_TOK_TOOL_CALL_END;
-    st->tok_seen        = 0u;
-    st->emit_tool_tags  = true;
+    st->tok_seen                 = 0u;
+    st->emit_tool_tags           = true;
+    st->auto_close_think_on_tool = false;
     q4_utf8_stream_init(&st->utf8_think);
     q4_utf8_stream_init(&st->utf8_content);
+}
+
+void q4_think_stream_set_auto_close_on_tool(q4_think_stream_t *st, bool enable) {
+    if (!st) return;
+    st->auto_close_think_on_tool = enable;
 }
 
 int q4_think_stream_push(q4_think_stream_t *st,
@@ -1862,6 +1868,18 @@ int q4_think_stream_push(q4_think_stream_t *st,
     if (q4_tok_is_stop(tok, token_id)) return 0;
 
     if (token_id < 0 || (uint32_t)token_id >= tok->vocab_size) return 0;
+
+    /* BUG-5 (QwenLM/Qwen4#26 Shape T): When opt-in auto_close_think_on_tool is enabled,
+     * a real special control token 248058 (<tool_call>) inside <think> cleanly closes <think>
+     * and dispatches <tool_call> as content (kind=2) so <function=...> never leaks into
+     * reasoning_content. Quoted prose "<tool_call>" uses regular BPE tokens, never 248058.
+     * Default auto_close_think_on_tool=false preserves strict vllm#58147 drop semantics. */
+    if (st->in_think && st->auto_close_think_on_tool && st->emit_tool_tags &&
+        st->tok_tool_open >= 0 && token_id == st->tok_tool_open) {
+        st->utf8_think.len = 0u;
+        st->in_think = false;
+        st->seen_close = true;
+    }
 
     /* Preserve Q4_TOK_TOOL_CALL_START (248058) and Q4_TOK_TOOL_CALL_END (248059)
      * strictly OUTSIDE <think>; drop inside <think> to defeat vllm#58147! */

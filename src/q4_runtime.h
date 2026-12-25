@@ -885,6 +885,7 @@ typedef struct q4_think_stream {
     int32_t  tok_tool_close;
     uint32_t tok_seen;
     bool     emit_tool_tags;
+    bool     auto_close_think_on_tool; /* BUG-5 (Qwen4#26 Shape T): opt-in auto-close <think> on real 248058 */
     q4_utf8_stream_t utf8_think;
     q4_utf8_stream_t utf8_content;
 } q4_think_stream_t;
@@ -989,7 +990,8 @@ typedef enum q4_tool_evt_kind {
     Q4_TEVT_NORMAL_TEXT = 0, /* Safe normal assistant content text */
     Q4_TEVT_CALL_OPEN   = 1, /* Function resolved; text holds initial "{" (or full args if buffered) */
     Q4_TEVT_ARGS_DELTA  = 2, /* Incremental JSON fragment for arguments of call_index */
-    Q4_TEVT_CALL_DONE   = 3  /* Call call_index finished (recorded in detector calls[]) */
+    Q4_TEVT_CALL_DONE   = 3, /* Call call_index finished (recorded in detector calls[]) */
+    Q4_TEVT_CALL_CLOSE  = 4  /* Aborted/re-opened streaming call closed cleanly (valid SSE JSON, not recorded) */
 } q4_tool_evt_kind_t;
 
 typedef struct q4_tool_evt {
@@ -1013,6 +1015,7 @@ typedef struct q4_tool_detector_cfg {
     q4_tool_evt_cb_t     on_evt;
     void                *on_evt_user;
     uint32_t             max_duplicate_calls; /* #1630 EG-A8: 0 -> default 2 (stop on repeat identical name+args); UINT32_MAX = off */
+    uint32_t             max_cross_turn_duplicates; /* BUG-7 (Qwen4#34): 0 -> default 2 when prior turns seeded; UINT32_MAX = off */
 } q4_tool_detector_cfg_t;
 
 typedef struct q4_tool_detector q4_tool_detector_t;
@@ -1022,6 +1025,14 @@ q4_tool_detector_t  *q4_tool_detector_create(const q4_tool_detector_cfg_t *cfg);
 void                 q4_tool_detector_destroy(q4_tool_detector_t *det);
 void                 q4_tool_detector_seed_prefill(q4_tool_detector_t *det,
                                                    const char *forced_tool_name);
+int                  q4_tool_detector_seed_prior_call(q4_tool_detector_t *det,
+                                                      const char *name,
+                                                      const char *arguments_json);
+int                  q4_tool_detector_seed_history(q4_tool_detector_t *det,
+                                                   const q4_chat_msg_ex_t *msgs,
+                                                   size_t n_msgs,
+                                                   size_t max_prior_turns);
+size_t               q4_tool_detector_prior_sig_count(const q4_tool_detector_t *det);
 bool                 q4_tool_detector_push_token(q4_tool_detector_t *det,
                                                  int32_t token_id,
                                                  int stream_kind,
@@ -1101,6 +1112,8 @@ size_t          q4_utf8_stream_flush(q4_utf8_stream_t *st,
 void            q4_think_stream_init(q4_think_stream_t *st,
                                      const q4_tokenizer_t *tok,
                                      q4_think_effort_t effort);
+void            q4_think_stream_set_auto_close_on_tool(q4_think_stream_t *st,
+                                                       bool enable);
 int             q4_think_stream_push(q4_think_stream_t *st,
                                      const q4_tokenizer_t *tok,
                                      int32_t token_id,
@@ -4011,6 +4024,17 @@ int          q4_tree_extract_winning_path_ex(const q4_spec_tree_t *tree,
                                              q4_tree_is_stop_fn is_stop_fn,
                                              void *is_stop_user,
                                              q4_tree_win_path_t *out);
+int          q4_tree_extract_winning_path_ex2(const q4_spec_tree_t *tree,
+                                              const int32_t *target_argmax,
+                                              uint32_t max_draft_accept,
+                                              bool in_think,
+                                              bool think_eos_ban,
+                                              int32_t think_close_id,
+                                              const int32_t *think_ban_ids,
+                                              size_t n_think_ban,
+                                              q4_tree_is_stop_fn is_stop_fn,
+                                              void *is_stop_user,
+                                              q4_tree_win_path_t *out);
 int          q4_tree_extract_winning_path_logits(const q4_spec_tree_t *tree,
                                                  const float *target_logits,
                                                  uint32_t vocab,
@@ -4603,7 +4627,11 @@ typedef struct q4_gen_params {
     uint32_t             think_soft_landing_window; /* default 32: smooth </think> landing window */
     /* #1701 D4b (DMTP): MTP T1 confidence gate for dual-anchor DFlash2 (default 0.65f) */
     float                dmtp_conf_min;
+    /* BUG-7 (Qwen4#34): opt-in post-think / non-thinking runaway loop guard (0=off, recommended=8) */
+    uint32_t             post_think_loop_guard;
 } q4_gen_params_t;
+
+#define Q4_POST_THINK_LOOP_GUARD_RECOMMENDED 8u
 
 #define Q4_DMTP_DEFAULT_CONF_MIN 0.65f
 bool q4_dmtp_should_dual_anchor(float mtp_p1,
@@ -4826,8 +4854,10 @@ void      q4_spec_auto_choose_cost(const q4_hw_info_t *hw,
                                    uint32_t *out_draft_n);
 /* #255: adaptive SAM cap (explicit >0 honored; else def 6 chained when hit<92%, 4 if <75%) */
 uint32_t  q4_sam_adaptive_cap(uint32_t explicit_max_k, bool chained, double cache_hit_pct);
-/* #281: true iff trailing gen_toks[0..n_gen-1] ends with >= min_repeats consecutive copies of a 4..32-tok span */
+/* #281 + BUG-7: true iff trailing gen_toks[0..n_gen-1] ends with >= min_repeats consecutive copies of a 4..64-tok span */
 bool      q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_t min_repeats);
+/* BUG-7 (Qwen4#34): post-think / non-thinking runaway loop detector (4..64 periodic cycles + 32-gram stagnation) */
+bool      q4_post_think_loop_triggered(const int32_t *post_toks, size_t n_post, uint32_t min_repeats);
 
 /* #245: auto-select dma40 on TRELLIS32 FNT-i8 packs unless --tier2-mode explicit */
 q4_tier2_mode_t q4_select_default_tier2_mode(bool explicit_mode, q4_tier2_mode_t requested,

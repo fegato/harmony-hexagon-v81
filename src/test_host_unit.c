@@ -6106,7 +6106,10 @@ static void test_v47_video_and_tools(void) {
               q4_resolve_thinking_controls(true, false, true, Q4_THINK_LOW, Q4_THINK_HIGH, &ef) != 0 &&
               q4_resolve_thinking_controls(true, false, true, Q4_THINK_HIGH, Q4_THINK_HIGH, &ef) != 0 &&
               q4_resolve_thinking_controls(true, false, true, Q4_THINK_XHIGH, Q4_THINK_HIGH, &ef) != 0 &&
-              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_LOW, &ef) == 0 && ef == Q4_THINK_HIGH &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_OFF, &ef) == 0 && ef == Q4_THINK_HIGH &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_LOW, &ef) == 0 && ef == Q4_THINK_LOW &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_HIGH, &ef) == 0 && ef == Q4_THINK_HIGH &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_XHIGH, &ef) == 0 && ef == Q4_THINK_XHIGH &&
               q4_resolve_thinking_controls(true, true, true, Q4_THINK_OFF, Q4_THINK_HIGH, &ef) != 0 &&
               q4_resolve_thinking_controls(true, true, true, Q4_THINK_LOW, Q4_THINK_HIGH, &ef) == 0 && ef == Q4_THINK_LOW &&
               q4_resolve_thinking_controls(true, true, true, Q4_THINK_HIGH, Q4_THINK_LOW, &ef) == 0 && ef == Q4_THINK_HIGH &&
@@ -31944,6 +31947,545 @@ static void test_v325_1752_dfly2_mb_embd_fetch(void) {
     free(ref_f32);
 }
 
+typedef struct v302_sse_cap {
+    uint32_t open_count;
+    uint32_t close_count;
+    uint32_t done_count;
+    uint32_t open_idx[8];
+    uint32_t close_idx[8];
+    uint32_t close_before_second_open;
+    char     per_call_json[4][1024];
+    size_t   per_call_len[4];
+} v302_sse_cap_t;
+
+static void v302_sse_evt_cb(void *user, const q4_tool_evt_t *ev) {
+    v302_sse_cap_t *c = (v302_sse_cap_t *)user;
+    if (ev->kind == Q4_TEVT_CALL_OPEN) {
+        if (c->open_count < 8u) c->open_idx[c->open_count] = ev->call_index;
+        c->open_count++;
+    } else if (ev->kind == Q4_TEVT_CALL_CLOSE) {
+        if (c->close_count < 8u) c->close_idx[c->close_count] = ev->call_index;
+        if (c->open_count == 1u) c->close_before_second_open++;
+        c->close_count++;
+    } else if (ev->kind == Q4_TEVT_CALL_DONE) {
+        c->done_count++;
+    }
+    if ((ev->kind == Q4_TEVT_CALL_OPEN || ev->kind == Q4_TEVT_ARGS_DELTA) &&
+        ev->call_index < 4u && ev->text && ev->text_len > 0u) {
+        size_t cur = c->per_call_len[ev->call_index];
+        size_t cap = sizeof(c->per_call_json[0]) - 1u;
+        size_t cp = (cur + ev->text_len <= cap) ? ev->text_len : (cap - cur);
+        if (cp > 0u) {
+            memcpy(c->per_call_json[ev->call_index] + cur, ev->text, cp);
+            cur += cp;
+            c->per_call_json[ev->call_index][cur] = '\0';
+            c->per_call_len[ev->call_index] = cur;
+        }
+    }
+}
+
+static bool v302_tree_stop_cb(void *user, int32_t tid) {
+    (void)user;
+    return tid == (int32_t)Q4_TOK_IM_END;
+}
+
+static void test_v302_qwen4_ecosystem_bugs(void) {
+    printf("[test] v302 Qwen4 / Agent-Venus Ecosystem Bug Fixes (BUG-1, BUG-2, BUG-3, BUG-5, BUG-7)\n");
+
+    /* ---- BUG-1 [P0]: Agent-Venus-35BA3B (enable_thinking=true, effort=None) preserves default_ef ---- */
+    {
+        q4_think_effort_t ef = Q4_THINK_OFF;
+        CHECK(q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_XHIGH, &ef) == 0 && ef == Q4_THINK_XHIGH &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_HIGH,  &ef) == 0 && ef == Q4_THINK_HIGH &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_LOW,   &ef) == 0 && ef == Q4_THINK_LOW &&
+              q4_resolve_thinking_controls(true, true, false, Q4_THINK_OFF, Q4_THINK_OFF,   &ef) == 0 && ef == Q4_THINK_HIGH,
+              "BUG-1 q4_resolve_thinking_controls preserves xhigh/high/low default_ef when (enable_thinking=true, effort=None)");
+
+        q4_http_config_t hc_venus;
+        memset(&hc_venus, 0, sizeof(hc_venus));
+        hc_venus.host          = "127.0.0.1";
+        hc_venus.default_think = Q4_THINK_XHIGH;
+        hc_venus.default_spec  = Q4_SPEC_OFF;
+        const char *j_en = "{\"enable_thinking\":true,\"messages\":[{\"role\":\"user\",\"content\":\"solve\"}]}";
+        q4_http_chat_controls_t ctrl;
+        CHECK(q4_http_parse_chat_controls(j_en, strlen(j_en), &hc_venus, &ctrl) == 0 &&
+              !ctrl.parse_error && ctrl.think_effort == Q4_THINK_XHIGH,
+              "BUG-1 HTTP enable_thinking=true with --think xhigh preserves Q4_THINK_XHIGH (Agent-Venus-35BA3B)");
+
+        q4_tokenizer_t *tok = q4_tok_create_dummy(Q4_VOCAB_SIZE);
+        if (tok) {
+            q4_chat_msg_ex_t m[1];
+            memset(m, 0, sizeof(m));
+            m[0].role = "user"; m[0].content = "hi";
+            q4_chat_encode_opts_t eo;
+            q4_chat_encode_opts_default(&eo);
+            eo.reasoning_effort     = Q4_THINK_XHIGH;
+            eo.has_enable_thinking  = true;
+            eo.enable_thinking      = true;
+            eo.has_reasoning_effort = false;
+            int32_t *ids = NULL;
+            int32_t n = q4_tok_encode_chat_ex(tok, m, 1u, &eo, &ids);
+            char dec[512] = {0};
+            if (n > 0 && ids) (void)q4_tok_decode(tok, ids, (size_t)n, false, dec, sizeof(dec));
+            CHECK(n > 0 && strstr(dec, "Reasoning effort is set to xhigh.") != NULL,
+                  "BUG-1 q4_tok_encode_chat_ex renders 'Reasoning effort is set to xhigh.' when (enable_thinking=true, default=xhigh)");
+            free(ids);
+            q4_tok_free(tok);
+        }
+    }
+
+    const char *gw_sc =
+        "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}}}}}";
+    const char *wf_sc =
+        "{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}}}}}";
+    q4_tool_def_t gw_def = { gw_sc, "get_weather" };
+    q4_tool_def_t wf_def = { wf_sc, "write_file" };
+
+    /* ---- BUG-2 [P1]: HF Qwen4 PR #197 text mode + tag header + live nested 248058 close ---- */
+    {
+        /* 2a. Literal prose <tool_call> without <function=...> does NOT halt normal_text or set incomplete */
+        const char *prose1 = "Wrap calls in <tool_call> tags. More text follows cleanly!";
+        char *norm1 = NULL;
+        q4_tool_call_item_t *c1 = NULL;
+        size_t nc1 = 0u;
+        CHECK(q4_tool_detector_parse_full(&gw_def, 1u, prose1, strlen(prose1), &norm1, &c1, &nc1) == 0 &&
+              nc1 == 0u && norm1 && strcmp(norm1, prose1) == 0,
+              "BUG-2a parse_full preserves literal prose <tool_call> and trailing text intact");
+        free(norm1);
+        q4_tool_calls_free(c1, nc1);
+
+        /* 2a chunked 1-byte at a time + EOF right after <tool_call> */
+        q4_tool_detector_cfg_t tcfg;
+        q4_tool_detector_cfg_default(&tcfg);
+        tcfg.tools = &gw_def; tcfg.n_tools = 1u;
+        tcfg.token_id_anchored = false; tcfg.stream_args = false;
+        q4_tool_detector_t *d2a = q4_tool_detector_create(&tcfg);
+        for (size_t i = 0u; prose1[i]; i++) q4_tool_detector_push_text(d2a, &prose1[i], 1u);
+        q4_tool_detector_finish(d2a, false);
+        bool ok_2a_stream = (!q4_tool_detector_incomplete(d2a) &&
+                             q4_tool_detector_call_count(d2a) == 0u &&
+                             strcmp(q4_tool_detector_normal_text(d2a, NULL), prose1) == 0);
+        q4_tool_detector_destroy(d2a);
+
+        const char *prose_eof = "Trailing <tool_call>";
+        q4_tool_detector_t *d2a_eof = q4_tool_detector_create(&tcfg);
+        q4_tool_detector_push_text(d2a_eof, prose_eof, strlen(prose_eof));
+        q4_tool_detector_finish(d2a_eof, false);
+        bool ok_2a_eof = (!q4_tool_detector_incomplete(d2a_eof) &&
+                          q4_tool_detector_call_count(d2a_eof) == 0u &&
+                          strcmp(q4_tool_detector_normal_text(d2a_eof, NULL), prose_eof) == 0);
+        q4_tool_detector_destroy(d2a_eof);
+
+        /* Real truncated tool call in text mode STILL marks incomplete=true without leaking XML */
+        const char *trunc_real = "Wait <tool_call>\n<function=get_weather>\n<parameter=city>\nPar";
+        q4_tool_detector_t *d2a_tr = q4_tool_detector_create(&tcfg);
+        q4_tool_detector_push_text(d2a_tr, trunc_real, strlen(trunc_real));
+        q4_tool_detector_finish(d2a_tr, false);
+        bool ok_2a_tr = (q4_tool_detector_incomplete(d2a_tr) &&
+                         q4_tool_detector_call_count(d2a_tr) == 0u &&
+                         strcmp(q4_tool_detector_normal_text(d2a_tr, NULL), "Wait ") == 0);
+        q4_tool_detector_destroy(d2a_tr);
+        CHECK(ok_2a_stream && ok_2a_eof && ok_2a_tr,
+              "BUG-2a 1-byte chunked prose <tool_call>, trailing <tool_call> EOF, and real truncated-call incomplete guard");
+
+        /* 2b. Unclosed prose <tool_call> before a real tool call does NOT capture across & drop real call */
+        const char *b2_prose =
+            "Use <tool_call> syntax to invoke tools.\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+        char *n2b = NULL;
+        q4_tool_call_item_t *c2b = NULL;
+        size_t nc2b = 0u;
+        int rc2b = q4_tool_detector_parse_full(&gw_def, 1u, b2_prose, strlen(b2_prose), &n2b, &c2b, &nc2b);
+        bool ok_2b1 = (rc2b == 0 && nc2b == 1u &&
+                       n2b && strcmp(n2b, "Use <tool_call> syntax to invoke tools.\n") == 0 &&
+                       strcmp(c2b[0].name, "get_weather") == 0 &&
+                       strcmp(c2b[0].arguments_json, "{\"city\": \"Tokyo\"}") == 0);
+        free(n2b);
+        q4_tool_calls_free(c2b, nc2b);
+
+        /* 2b variant 2: unclosed prose <tool_call>\n<function=demo>\n<parameter=x>\n1\n before real call */
+        const char *b2_unclosed =
+            "Draft:\n<tool_call>\n<function=demo>\n<parameter=x>\n1\n\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nOsaka\n</parameter>\n</function>\n</tool_call>";
+        q4_tool_detector_t *d2b = q4_tool_detector_create(&tcfg);
+        q4_tool_detector_push_text(d2b, b2_unclosed, strlen(b2_unclosed));
+        q4_tool_detector_finish(d2b, false);
+        bool ok_2b2 = (!q4_tool_detector_incomplete(d2b) &&
+                       q4_tool_detector_call_count(d2b) == 1u &&
+                       strcmp(q4_tool_detector_call(d2b, 0u)->name, "get_weather") == 0 &&
+                       strcmp(q4_tool_detector_call(d2b, 0u)->arguments_json, "{\"city\": \"Osaka\"}") == 0);
+        q4_tool_detector_destroy(d2b);
+        CHECK(ok_2b1 && ok_2b2,
+              "BUG-2b unclosed prose <tool_call> before real tool call recovers real call without cross-capture");
+
+        /* 2c. Reject embedded '\n' and '>' inside unclosed <function=...> / <parameter=...> names */
+        const char *bad_fn_nl = "<tool_call>\n<function=get_weather\nextra>\n</function>\n</tool_call>";
+        const char *bad_fn_gt = "<tool_call>\n<function=get_weather> bad>\n</function>\n</tool_call>";
+        const char *bad_pm_nl = "<tool_call>\n<function=get_weather>\n<parameter=city\nline2>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+        const char *bad_pm_gt = "<tool_call>\n<function=get_weather>\n<parameter=city> extra>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+        char *nb = NULL; q4_tool_call_item_t *cb_it = NULL; size_t ncb = 0u;
+        bool ok_2c = true;
+        if (q4_tool_detector_parse_full(NULL, 0u, bad_fn_nl, strlen(bad_fn_nl), &nb, &cb_it, &ncb) != 0 || ncb != 0u) ok_2c = false;
+        free(nb); q4_tool_calls_free(cb_it, ncb); nb = NULL; cb_it = NULL; ncb = 0u;
+        if (q4_tool_detector_parse_full(NULL, 0u, bad_fn_gt, strlen(bad_fn_gt), &nb, &cb_it, &ncb) != 0 || ncb != 0u) ok_2c = false;
+        free(nb); q4_tool_calls_free(cb_it, ncb); nb = NULL; cb_it = NULL; ncb = 0u;
+        /* Malformed parameter header must NOT accept "city\nline2" or "city> extra" as keys */
+        if (q4_tool_detector_parse_full(&gw_def, 1u, bad_pm_nl, strlen(bad_pm_nl), &nb, &cb_it, &ncb) != 0 ||
+            (ncb == 1u && strcmp(cb_it[0].arguments_json, "{}") != 0)) ok_2c = false;
+        free(nb); q4_tool_calls_free(cb_it, ncb); nb = NULL; cb_it = NULL; ncb = 0u;
+        if (q4_tool_detector_parse_full(&gw_def, 1u, bad_pm_gt, strlen(bad_pm_gt), &nb, &cb_it, &ncb) != 0 ||
+            (ncb == 1u && strcmp(cb_it[0].arguments_json, "{}") != 0)) ok_2c = false;
+        free(nb); q4_tool_calls_free(cb_it, ncb);
+
+        /* Also verify live streaming FSM_EXPECT_FUNC / FSM_EXPECT_PARAM rejects embedded '\n' and '>' */
+        q4_tool_detector_cfg_t sc2c;
+        q4_tool_detector_cfg_default(&sc2c);
+        sc2c.token_id_anchored = true; sc2c.stream_args = true;
+        q4_tool_detector_t *ds2c = q4_tool_detector_create(&sc2c);
+        (void)q4_tool_detector_push_token(ds2c, sc2c.tok_tool_open, 2, "<tool_call>", 11u);
+        const char *s_bad_fn = "\n<function=foo\nbar>\n</function>\n";
+        (void)q4_tool_detector_push_token(ds2c, 10, 2, s_bad_fn, strlen(s_bad_fn));
+        (void)q4_tool_detector_push_token(ds2c, sc2c.tok_tool_close, 2, "</tool_call>", 12u);
+        q4_tool_detector_finish(ds2c, false);
+        if (q4_tool_detector_call_count(ds2c) != 0u) ok_2c = false;
+        q4_tool_detector_destroy(ds2c);
+        CHECK(ok_2c, "BUG-2c rejects embedded '\\n' and '>' inside unclosed <function=...> and <parameter=...> names");
+
+        /* 2d. Live token-ID second 248058 while cur_call_opened && !cur_call_buffered emits Q4_TEVT_CALL_CLOSE & valid JSON */
+        q4_tool_detector_cfg_t sc2d;
+        q4_tool_detector_cfg_default(&sc2d);
+        sc2d.tools = &wf_def; sc2d.n_tools = 1u;
+        sc2d.token_id_anchored = true; sc2d.stream_args = true;
+        v302_sse_cap_t cap2d; memset(&cap2d, 0, sizeof(cap2d));
+        sc2d.on_evt = v302_sse_evt_cb; sc2d.on_evt_user = &cap2d;
+        q4_tool_detector_t *d2d = q4_tool_detector_create(&sc2d);
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_open, 2, "<tool_call>", 11u);
+        const char *ab_b1 = "\n<function=write_file>\n<parameter=path>\na.txt";
+        for (size_t i = 0u; ab_b1[i]; i++) (void)q4_tool_detector_push_token(d2d, 10, 2, &ab_b1[i], 1u);
+        /* Nested 248058 re-open while call 0 is mid-string -> must close call 0 JSON + emit Q4_TEVT_CALL_CLOSE */
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_open, 2, "<tool_call>", 11u);
+        const char *ab_b2 = "\n<function=write_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n";
+        for (size_t i = 0u; ab_b2[i]; i++) (void)q4_tool_detector_push_token(d2d, 10, 2, &ab_b2[i], 1u);
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_close, 2, "</tool_call>", 12u);
+        q4_tool_detector_finish(d2d, false);
+        bool ok_2d_str = (cap2d.open_count == 2u && cap2d.close_count == 1u &&
+                          cap2d.close_idx[0] == 0u && cap2d.close_before_second_open == 1u &&
+                          cap2d.done_count == 1u && q4_tool_detector_call_count(d2d) == 1u &&
+                          strcmp(cap2d.per_call_json[0], "{\"path\": \"a.txt\"}") == 0 &&
+                          strcmp(cap2d.per_call_json[1], "{\"path\": \"b.txt\"}") == 0);
+        q4_tool_detector_destroy(d2d);
+
+        /* Also test nested 248058 mid-FSM_BUF_TYPED_VAL closes cleanly as {"days": null} */
+        sc2d.tools = &gw_def;
+        memset(&cap2d, 0, sizeof(cap2d));
+        d2d = q4_tool_detector_create(&sc2d);
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_open, 2, "<tool_call>", 11u);
+        const char *ab_t1 = "\n<function=get_weather>\n<parameter=days>\n4";
+        (void)q4_tool_detector_push_token(d2d, 10, 2, ab_t1, strlen(ab_t1));
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_open, 2, "<tool_call>", 11u);
+        const char *ab_t2 = "\n<function=get_weather>\n<parameter=city>\nCairo\n</parameter>\n</function>\n";
+        (void)q4_tool_detector_push_token(d2d, 10, 2, ab_t2, strlen(ab_t2));
+        (void)q4_tool_detector_push_token(d2d, sc2d.tok_tool_close, 2, "</tool_call>", 12u);
+        q4_tool_detector_finish(d2d, false);
+        bool ok_2d_typ = (cap2d.open_count == 2u && cap2d.close_count == 1u &&
+                          cap2d.close_idx[0] == 0u &&
+                          strcmp(cap2d.per_call_json[0], "{\"days\": null}") == 0 &&
+                          strcmp(cap2d.per_call_json[1], "{\"city\": \"Cairo\"}") == 0);
+        q4_tool_detector_destroy(d2d);
+        CHECK(ok_2d_str && ok_2d_typ,
+              "BUG-2d nested 248058 emits closing JSON delta + Q4_TEVT_CALL_CLOSE before re-opening (string & typed)");
+    }
+
+    /* ---- BUG-3 [P1]: vllm#73537 embedded </parameter> / </function> / <tool_call> in string args ---- */
+    {
+        struct {
+            const char *label;
+            const char *xml;
+            const char *expected_json;
+        } cases[5] = {
+            {
+                "3A full nested tool_call inside content",
+                "<tool_call>\n<function=write_file>\n<parameter=path>\ndoc.md\n</parameter>\n"
+                "<parameter=content>\nExample:\n<tool_call>\n<function=get_weather>\n"
+                "<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>\nEnd.\n</parameter>\n"
+                "</function>\n</tool_call>",
+                "{\"path\": \"doc.md\", \"content\": \"Example:\\n<tool_call>\\n<function=get_weather>\\n"
+                "<parameter=city>\\nTokyo\\n</parameter>\\n</function>\\n</tool_call>\\nEnd.\"}"
+            },
+            {
+                "3B embedded function block followed by next param",
+                "<tool_call>\n<function=write_file>\n<parameter=content>\nDemo:\n<function=get_weather>\n"
+                "<parameter=city>\nTokyo\n</parameter>\n</function>\nAfter.\n</parameter>\n"
+                "<parameter=mode>\noverwrite\n</parameter>\n</function>\n</tool_call>",
+                "{\"content\": \"Demo:\\n<function=get_weather>\\n<parameter=city>\\nTokyo\\n"
+                "</parameter>\\n</function>\\nAfter.\", \"mode\": \"overwrite\"}"
+            },
+            {
+                "3C embedded multi-param function block followed by next param",
+                "<tool_call>\n<function=write_file>\n<parameter=content>\n<function=get_weather>\n"
+                "<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n3\n</parameter>\n"
+                "</function>\n</parameter>\n<parameter=mode>\nstrict\n</parameter>\n</function>\n</tool_call>",
+                "{\"content\": \"<function=get_weather>\\n<parameter=city>\\nTokyo\\n</parameter>\\n"
+                "<parameter=days>\\n3\\n</parameter>\\n</function>\", \"mode\": \"strict\"}"
+            },
+            {
+                "3D bare closing </parameter></function></tool_call> inside string",
+                "<tool_call>\n<function=write_file>\n<parameter=content>\nClose with:\n"
+                "</parameter>\n</function>\n</tool_call>\nTail text.\n</parameter>\n</function>\n</tool_call>",
+                "{\"content\": \"Close with:\\n</parameter>\\n</function>\\n</tool_call>\\nTail text.\"}"
+            },
+            {
+                "3E unbalanced <function=demo> inside string does not swallow next param",
+                "<tool_call>\n<function=write_file>\n<parameter=content>\nTag:\n<function=demo>\nhere\n</parameter>\n"
+                "<parameter=mode>\nfast\n</parameter>\n</function>\n</tool_call>",
+                "{\"content\": \"Tag:\\n<function=demo>\\nhere\", \"mode\": \"fast\"}"
+            }
+        };
+
+        bool all_bug3_ok = true;
+        for (size_t ci = 0u; ci < 5u; ci++) {
+            /* Mode 1: Non-streaming text parse_full */
+            char *nm = NULL; q4_tool_call_item_t *it = NULL; size_t ni = 0u;
+            bool m1 = (q4_tool_detector_parse_full(&wf_def, 1u, cases[ci].xml, strlen(cases[ci].xml),
+                                                   &nm, &it, &ni) == 0 &&
+                       ni == 1u && strcmp(it[0].name, "write_file") == 0 &&
+                       strcmp(it[0].arguments_json, cases[ci].expected_json) == 0);
+            free(nm); q4_tool_calls_free(it, ni);
+
+            /* Mode 2: Live token-ID 1-byte streaming (stream_args=true) */
+            q4_tool_detector_cfg_t sc;
+            q4_tool_detector_cfg_default(&sc);
+            sc.tools = &wf_def; sc.n_tools = 1u;
+            sc.token_id_anchored = true; sc.stream_args = true;
+            v302_sse_cap_t cap3; memset(&cap3, 0, sizeof(cap3));
+            sc.on_evt = v302_sse_evt_cb; sc.on_evt_user = &cap3;
+            q4_tool_detector_t *ds = q4_tool_detector_create(&sc);
+            const char *body = cases[ci].xml + 11u;
+            size_t blen = strlen(cases[ci].xml) - 11u - 12u;
+            (void)q4_tool_detector_push_token(ds, sc.tok_tool_open, 2, "<tool_call>", 11u);
+            for (size_t off = 0u; off < blen; off++) {
+                (void)q4_tool_detector_push_token(ds, 100, 2, body + off, 1u);
+            }
+            (void)q4_tool_detector_push_token(ds, sc.tok_tool_close, 2, "</tool_call>", 12u);
+            q4_tool_detector_finish(ds, false);
+            bool m2 = (q4_tool_detector_call_count(ds) == 1u &&
+                       strcmp(q4_tool_detector_call(ds, 0u)->arguments_json, cases[ci].expected_json) == 0 &&
+                       strcmp(cap3.per_call_json[0], cases[ci].expected_json) == 0);
+            q4_tool_detector_destroy(ds);
+
+            /* Mode 3: Live token-ID single-chunk buffered (stream_args=false) */
+            sc.stream_args = false; sc.on_evt = NULL; sc.on_evt_user = NULL;
+            q4_tool_detector_t *db = q4_tool_detector_create(&sc);
+            (void)q4_tool_detector_push_token(db, sc.tok_tool_open, 2, "<tool_call>", 11u);
+            (void)q4_tool_detector_push_token(db, 100, 2, body, blen);
+            (void)q4_tool_detector_push_token(db, sc.tok_tool_close, 2, "</tool_call>", 12u);
+            q4_tool_detector_finish(db, false);
+            bool m3 = (q4_tool_detector_call_count(db) == 1u &&
+                       strcmp(q4_tool_detector_call(db, 0u)->arguments_json, cases[ci].expected_json) == 0);
+            q4_tool_detector_destroy(db);
+
+            if (!m1 || !m2 || !m3) {
+                fprintf(stderr, "  [BUG-3 FAIL] %s: text=%d stream1B=%d tokBuf=%d\n",
+                        cases[ci].label, (int)m1, (int)m2, (int)m3);
+                all_bug3_ok = false;
+            }
+        }
+        CHECK(all_bug3_ok,
+              "BUG-3 (vllm#73537) embedded </parameter>/</function>/<tool_call> & unbalanced <function=> match bit-for-bit across text, 1B-stream & buffered modes");
+    }
+
+    /* ---- BUG-5 [P1]: QwenLM/Qwen4#26 Shape T (real 248058 inside <think>) ---- */
+    {
+        q4_tokenizer_t *tok = q4_tok_create_dummy(Q4_VOCAB_SIZE);
+        CHECK(tok != NULL, "BUG-5 created full-vocab tokenizer");
+        if (tok) {
+            /* 5a. Prose "<tool_call>" with allow_special=false uses regular BPE bytes, never 248058 */
+            int32_t prose_ids[32], spec_ids[8];
+            int32_t np = q4_tok_encode(tok, "<tool_call>", 11u, false, prose_ids, 32);
+            int32_t ns = q4_tok_encode(tok, "<tool_call>", 11u, true,  spec_ids,  8);
+            bool prose_has_248058 = false;
+            for (int32_t i = 0; i < np; i++) {
+                if (prose_ids[i] == (int32_t)Q4_TOK_TOOL_CALL_START) prose_has_248058 = true;
+            }
+            CHECK(np > 1 && !prose_has_248058 && ns == 1 && spec_ids[0] == (int32_t)Q4_TOK_TOOL_CALL_START,
+                  "BUG-5 prose '<tool_call>' encodes as ordinary tokens (never 248058); special encodes as 248058");
+
+            /* 5b. Tree greedy verify rewrites 248058 inside <think> to </think>, allows 248058 outside <think> */
+            q4_spec_tree_t tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.k_nodes = 3u;
+            tr.tokens[0] = 65;                           tr.parent_idx[0] = 0xFFu; tr.depth[0] = 0u; tr.slot_idx[0] = 0xFFu;
+            tr.tokens[1] = (int32_t)Q4_TOK_THINK_CLOSE;  tr.parent_idx[1] = 0u;    tr.depth[1] = 1u; tr.slot_idx[1] = 0u;
+            tr.tokens[2] = (int32_t)Q4_TOK_TOOL_CALL_START; tr.parent_idx[2] = 1u; tr.depth[2] = 2u; tr.slot_idx[2] = 1u;
+            const int32_t targ[3] = {
+                (int32_t)Q4_TOK_TOOL_CALL_START, /* inside <think> -> rewritten to </think> -> matches node 1! */
+                (int32_t)Q4_TOK_TOOL_CALL_START, /* now OUTSIDE <think> -> preserved -> matches node 2! */
+                70                               /* bonus token after <tool_call> */
+            };
+            const int32_t tool_bans[2] = { (int32_t)Q4_TOK_TOOL_CALL_START, (int32_t)Q4_TOK_TOOL_CALL_END };
+            q4_tree_win_path_t wp;
+            int wrc = q4_tree_extract_winning_path_ex2(&tr, targ, 2u, true, true,
+                                                       (int32_t)Q4_TOK_THINK_CLOSE,
+                                                       tool_bans, 2u,
+                                                       v302_tree_stop_cb, NULL, &wp);
+            CHECK(wrc == 0 && wp.n_accepted == 2u &&
+                  wp.accepted_toks[0] == (int32_t)Q4_TOK_THINK_CLOSE &&
+                  wp.accepted_toks[1] == (int32_t)Q4_TOK_TOOL_CALL_START &&
+                  wp.next_tok == 70,
+                  "BUG-5 q4_tree_extract_winning_path_ex2 rewrites 248058-></think> inside <think> and preserves 248058 after </think>");
+
+            /* 5c. q4_think_stream auto_close_think_on_tool=true recovers Shape T cleanly without breaking prose */
+            q4_think_stream_t ts;
+            q4_think_stream_init(&ts, tok, Q4_THINK_HIGH);
+            q4_think_stream_set_auto_close_on_tool(&ts, true);
+            q4_tool_detector_cfg_t dcfg;
+            q4_tool_detector_cfg_default(&dcfg);
+            dcfg.tools = &gw_def; dcfg.n_tools = 1u;
+            dcfg.token_id_anchored = true; dcfg.stream_args = true;
+            q4_tool_detector_t *det = q4_tool_detector_create(&dcfg);
+
+            char r_acc[256] = {0}; size_t r_len = 0u;
+            const char *think_prose = "Note <tool_call> syntax. ";
+            for (size_t i = 0u; think_prose[i]; i++) {
+                char ob[32]; size_t ol = 0u;
+                int k = q4_think_stream_push(&ts, tok, (int32_t)(uint8_t)think_prose[i], ob, sizeof(ob), &ol);
+                if (k == 1 && ol > 0u) { memcpy(r_acc + r_len, ob, ol); r_len += ol; r_acc[r_len] = '\0'; }
+                (void)q4_tool_detector_push_token(det, (int32_t)(uint8_t)think_prose[i], k, ob, ol);
+            }
+            bool still_thinking_after_prose = ts.in_think;
+
+            /* Now model emits Shape T real special token 248058 WITHOUT prior </think> */
+            char ob[64]; size_t ol = 0u;
+            int k_open = q4_think_stream_push(&ts, tok, (int32_t)Q4_TOK_TOOL_CALL_START, ob, sizeof(ob), &ol);
+            (void)q4_tool_detector_push_token(det, (int32_t)Q4_TOK_TOOL_CALL_START, k_open, ob, ol);
+            const char *tbody = "\n<function=get_weather>\n<parameter=city>\nRiyadh\n</parameter>\n</function>\n";
+            for (size_t i = 0u; tbody[i]; i++) {
+                int k = q4_think_stream_push(&ts, tok, (int32_t)(uint8_t)tbody[i], ob, sizeof(ob), &ol);
+                if (k == 1 && ol > 0u && r_len + ol < sizeof(r_acc) - 1u) {
+                    memcpy(r_acc + r_len, ob, ol); r_len += ol; r_acc[r_len] = '\0';
+                }
+                (void)q4_tool_detector_push_token(det, (int32_t)(uint8_t)tbody[i], k, ob, ol);
+            }
+            int k_close = q4_think_stream_push(&ts, tok, (int32_t)Q4_TOK_TOOL_CALL_END, ob, sizeof(ob), &ol);
+            (void)q4_tool_detector_push_token(det, (int32_t)Q4_TOK_TOOL_CALL_END, k_close, ob, ol);
+            q4_tool_detector_finish(det, false);
+
+            CHECK(still_thinking_after_prose && !ts.in_think && ts.seen_close &&
+                  k_open == 2 && k_close == 2 &&
+                  strcmp(r_acc, think_prose) == 0 && strstr(r_acc, "<function=") == NULL &&
+                  q4_tool_detector_call_count(det) == 1u &&
+                  strcmp(q4_tool_detector_call(det, 0u)->name, "get_weather") == 0 &&
+                  strcmp(q4_tool_detector_call(det, 0u)->arguments_json, "{\"city\": \"Riyadh\"}") == 0,
+                  "BUG-5 Shape T: prose <tool_call> stays in reasoning while real 248058 auto-closes <think> & parses tool_calls cleanly");
+            q4_tool_detector_destroy(det);
+            q4_tok_free(tok);
+        }
+    }
+
+    /* ---- BUG-7 [P2]: QwenLM/Qwen4#34 post-think loop guard (4..64 + 32-gram) & cross-turn tool dedup ---- */
+    {
+        /* 7a. Default gp.loop_guard == 0 and gp.post_think_loop_guard == 0 preserved */
+        q4_gen_params_t gp;
+        q4_gen_params_default(&gp);
+        CHECK(gp.loop_guard == 0u && gp.post_think_loop_guard == 0u &&
+              Q4_POST_THINK_LOOP_GUARD_RECOMMENDED == 8u,
+              "BUG-7 default loop_guard=0 and post_think_loop_guard=0 preserved");
+
+        /* 7b. Extended 4..64 period loop guard catches 48-token repeating post-think sentence */
+        int32_t s48[48 * 4];
+        for (int r = 0; r < 4; r++) {
+            for (int k = 0; k < 48; k++) s48[r * 48 + k] = 1000 + k;
+        }
+        CHECK(!q4_loop_guard_triggered(s48, 48u * 3u, 4u) &&
+              q4_loop_guard_triggered(s48, 48u * 4u, 4u) &&
+              q4_post_think_loop_triggered(s48, 48u * 4u, 4u),
+              "BUG-7 loop_guard & post_think_loop_triggered catch 48-token repeating sentence loops");
+
+        /* 7c. Non-overlapping 32-gram >= 4 stagnation catches slightly-mutated paragraph loops without false-positive on 3x */
+        int32_t stag[260];
+        size_t slen = 0u;
+        for (int rep = 0; rep < 4; rep++) {
+            for (int k = 0; k < 32; k++) stag[slen++] = 500 + k;
+            if (rep < 3) {
+                stag[slen++] = 9000 + rep; /* varying separator token defeats exact periodic match */
+                stag[slen++] = 9100 + rep;
+            }
+        }
+        CHECK(!q4_post_think_loop_triggered(stag, 102u, 8u) &&
+              q4_post_think_loop_triggered(stag, slen, 8u),
+              "BUG-7 q4_post_think_loop_triggered catches 4x 32-gram stagnation with varying separators (0 false positive at 3x)");
+
+        /* 7d. Cross-turn duplicate tool call detection (QwenLM/Qwen4#34 / HF Disc #167) */
+        q4_tool_call_msg_t prev_tc[1] = {
+            { "call_prev_1", "get_weather", "{\"city\":\"Tokyo\",\"days\":3}" }
+        };
+        q4_chat_msg_ex_t hist_msgs[3];
+        memset(hist_msgs, 0, sizeof(hist_msgs));
+        hist_msgs[0].role = "user"; hist_msgs[0].content = "Weather?";
+        hist_msgs[1].role = "assistant"; hist_msgs[1].tool_calls = prev_tc; hist_msgs[1].n_tool_calls = 1u;
+        hist_msgs[2].role = "tool"; hist_msgs[2].tool_call_id = "call_prev_1"; hist_msgs[2].content = "21C";
+
+        q4_tool_detector_cfg_t xcfg;
+        q4_tool_detector_cfg_default(&xcfg);
+        xcfg.tools = &gw_def; xcfg.n_tools = 1u;
+        xcfg.token_id_anchored = true; xcfg.stream_args = true;
+        v302_sse_cap_t xcap; memset(&xcap, 0, sizeof(xcap));
+        xcfg.on_evt = v302_sse_evt_cb; xcfg.on_evt_user = &xcap;
+        q4_tool_detector_t *xd = q4_tool_detector_create(&xcfg);
+        int seeded = q4_tool_detector_seed_history(xd, hist_msgs, 3u, 4u);
+        /* Re-issuing identical call with reordered keys in live SSE streaming mode -> suppressed with 0 OPEN leak! */
+        const char *echo_body = "\n<function=get_weather>\n<parameter=days>\n3\n</parameter>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n";
+        bool k_o = q4_tool_detector_push_token(xd, xcfg.tok_tool_open, 2, "<tool_call>", 11u);
+        bool k_b = q4_tool_detector_push_token(xd, 10, 2, echo_body, strlen(echo_body));
+        bool k_c = q4_tool_detector_push_token(xd, xcfg.tok_tool_close, 2, "</tool_call>", 12u);
+        q4_tool_detector_finish(xd, false);
+        bool ok_cross_dup = (seeded == 1 && q4_tool_detector_prior_sig_count(xd) == 1u &&
+                             k_o && k_b && !k_c &&
+                             xcap.open_count == 0u &&
+                             q4_tool_detector_call_count(xd) == 0u &&
+                             q4_tool_detector_dup_suppressed_count(xd) == 1u &&
+                             q4_tool_detector_stopped_dup_loop(xd));
+        q4_tool_detector_destroy(xd);
+
+        /* Distinct args in new turn (city=Paris) -> allowed cleanly with 0 false positives! */
+        memset(&xcap, 0, sizeof(xcap));
+        xd = q4_tool_detector_create(&xcfg);
+        (void)q4_tool_detector_seed_history(xd, hist_msgs, 3u, 4u);
+        const char *new_body = "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n";
+        bool ok_new = q4_tool_detector_push_token(xd, xcfg.tok_tool_open, 2, "<tool_call>", 11u) &&
+                      q4_tool_detector_push_token(xd, 10, 2, new_body, strlen(new_body)) &&
+                      q4_tool_detector_push_token(xd, xcfg.tok_tool_close, 2, "</tool_call>", 12u);
+        q4_tool_detector_finish(xd, false);
+        bool ok_cross_distinct = (ok_new && !q4_tool_detector_stopped_dup_loop(xd) &&
+                                  q4_tool_detector_call_count(xd) == 1u &&
+                                  xcap.open_count == 1u && xcap.done_count == 1u);
+        q4_tool_detector_destroy(xd);
+
+        /* Cross-turn period-2 cycle [A, B] in prior turn + [A, B] in current turn with max_cross_turn_duplicates=3 */
+        xcfg.token_id_anchored = false; xcfg.stream_args = false;
+        xcfg.on_evt = NULL; xcfg.on_evt_user = NULL;
+        xcfg.max_cross_turn_duplicates = 3u;
+        xd = q4_tool_detector_create(&xcfg);
+        (void)q4_tool_detector_seed_prior_call(xd, "get_weather", "{\"city\":\"Tokyo\"}");
+        (void)q4_tool_detector_seed_prior_call(xd, "get_weather", "{\"city\":\"Paris\"}");
+        const char *ca = "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+        const char *cb = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        q4_tool_detector_push_text(xd, ca, strlen(ca));
+        bool after_a = (!q4_tool_detector_stopped_dup_loop(xd) && q4_tool_detector_call_count(xd) == 1u);
+        q4_tool_detector_push_text(xd, cb, strlen(cb));
+        q4_tool_detector_finish(xd, false);
+        bool ok_cross_cyc = (after_a && q4_tool_detector_stopped_dup_loop(xd) &&
+                             q4_tool_detector_call_count(xd) == 1u &&
+                             q4_tool_detector_dup_suppressed_count(xd) == 1u);
+        q4_tool_detector_destroy(xd);
+
+        CHECK(ok_cross_dup && ok_cross_distinct && ok_cross_cyc,
+              "BUG-7 cross-turn tool dedup suppresses reordered echoes with 0 SSE leak, passes distinct calls & catches cross-turn [A,B,A,B]");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -32037,6 +32579,7 @@ int main(void) {
     test_v323_1718_eg_b10_b11();
     test_v324_1744_eg_b5_dfly2();
     test_v325_1752_dfly2_mb_embd_fetch();
+    test_v302_qwen4_ecosystem_bugs();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
