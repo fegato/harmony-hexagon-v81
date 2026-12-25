@@ -86,18 +86,36 @@ static int decode_cli_image(const uint8_t *file_bytes,
 
     if (!file_bytes || file_len == 0u || !cfg) return Q4_OCR_ERR_ARG;
 
-    /* 1. PNG */
+    /* 1. Explicit raw headerless .rgba (--rgba-size WxH or --width/--height) MUST win
+     * before magic sniffing so parchment #FFD8xx or ASCII "RGBA" top-left pixels are
+     * never misclassified as JPEG or headered RGBA! */
+    if (cfg->rgba_width > 0u && cfg->rgba_height > 0u) {
+        uint64_t need = 0ULL;
+        if (!q4_vlocr_validate_rgba_dims((int64_t)cfg->rgba_width, (int64_t)cfg->rgba_height,
+                                         (int64_t)file_len, 8192u, &need)) {
+            return Q4_OCR_ERR_FORMAT;
+        }
+        uint8_t *buf = (uint8_t *)malloc((size_t)need);
+        if (!buf) return Q4_OCR_ERR_OOM;
+        memcpy(buf, file_bytes, (size_t)need);
+        *out_rgba = buf;
+        *out_w    = cfg->rgba_width;
+        *out_h    = cfg->rgba_height;
+        return Q4_OCR_OK;
+    }
+
+    /* 2. PNG */
     if (file_len >= 8u && memcmp(file_bytes, k_png_sig, 8u) == 0) {
         return q4_ocr_decode_png_mem(file_bytes, file_len, out_rgba, out_w, out_h);
     }
 
-    /* 2. JPEG */
+    /* 3. JPEG */
     if (file_len >= 4u && file_bytes[0] == 0xFFu && file_bytes[1] == 0xD8u) {
         *out_is_jpeg = true;
         return q4_ocr_decode_jpeg_mem(file_bytes, file_len, out_rgba, out_w, out_h);
     }
 
-    /* 3. Self-describing "RGBA" headered file: "RGBA" + u32_le w + u32_le h + raw RGBA bytes */
+    /* 4. Self-describing "RGBA" headered file: "RGBA" + u32_le w + u32_le h + raw RGBA bytes */
     if (file_len >= 12u && memcmp(file_bytes, "RGBA", 4u) == 0) {
         const uint32_t rw = cli_rd_u32_le(file_bytes + 4u);
         const uint32_t rh = cli_rd_u32_le(file_bytes + 8u);
@@ -113,22 +131,6 @@ static int decode_cli_image(const uint8_t *file_bytes,
             return Q4_OCR_OK;
         }
         return Q4_OCR_ERR_FORMAT;
-    }
-
-    /* 4. Raw headerless .rgba with explicit --rgba-size WxH or --width/--height */
-    if (cfg->rgba_width > 0u && cfg->rgba_height > 0u) {
-        uint64_t need = 0ULL;
-        if (!q4_vlocr_validate_rgba_dims((int64_t)cfg->rgba_width, (int64_t)cfg->rgba_height,
-                                         (int64_t)file_len, 8192u, &need)) {
-            return Q4_OCR_ERR_FORMAT;
-        }
-        uint8_t *buf = (uint8_t *)malloc((size_t)need);
-        if (!buf) return Q4_OCR_ERR_OOM;
-        memcpy(buf, file_bytes, (size_t)need);
-        *out_rgba = buf;
-        *out_w    = cfg->rgba_width;
-        *out_h    = cfg->rgba_height;
-        return Q4_OCR_OK;
     }
 
     return Q4_OCR_ERR_FORMAT;
@@ -160,6 +162,9 @@ static int run_vlocr_cli(const q4_ocr_cli_cfg_t *cfg,
 
     q4_vlocr_header_t hdr;
     q4_vlocr_get_header(eng, &hdr);
+    if (cfg->max_pixels > 0u) {
+        hdr.img_max_pixels = cfg->max_pixels;
+    }
     q4_vlocr_stats_t open_st;
     q4_vlocr_get_stats(eng, &open_st);
 

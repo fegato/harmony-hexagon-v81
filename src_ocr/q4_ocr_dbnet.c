@@ -418,6 +418,10 @@ int q4_ocr_db_boxes_from_map_ex(const float *prob,
     }
     free(skews);
     free(vis); free(q); free(pts); free(hul);
+    if (nb == 0u) {
+        free(boxes);
+        boxes = NULL;
+    }
     *out_boxes   = boxes;
     *out_n_boxes = nb;
     return Q4_OCR_OK;

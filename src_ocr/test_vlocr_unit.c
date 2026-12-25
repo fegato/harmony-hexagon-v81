@@ -20,10 +20,13 @@
 #include "q4_vlocr.h"
 #include "test_vlocr_builder.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -1886,6 +1889,647 @@ static void test_mushaf_tiler_and_anchored_stitcher(void) {
     }
 }
 
+/* =========================================================================
+ * Test 7: Community Audit Hardening (#209 PR203-1..7 & #200 PR185-1)
+ * ========================================================================= */
+
+static int write_synthetic_q4vo_json_vocab(const char *path, uint32_t seed) {
+    /* Write a standard 24L synthetic .q4vo, then rewrite its Q4VT token table so EVERY
+     * token decodes to a valid grounded JSON block (allowing max_new_tokens=1 to emit
+     * authentic grounded JSON on every Mushaf strip!). */
+    if (write_synthetic_q4vo_ex(path, 24u, Q4_VLOCR_OVISOCR3_GQA_MASK,
+                                Q4_VLOCR_QT_W4_G64, true, false, seed) != 0) {
+        return -1;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    fseek(fp, 0, SEEK_END);
+    const long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz <= (long)Q4_VLOCR_HEADER_BYTES) { fclose(fp); return -1; }
+    uint8_t *orig = (uint8_t *)malloc((size_t)fsz);
+    if (!orig || fread(orig, 1u, (size_t)fsz, fp) != (size_t)fsz) {
+        free(orig); fclose(fp); return -1;
+    }
+    fclose(fp);
+
+    q4_vlocr_header_t hdr;
+    memcpy(&hdr, orig, sizeof(hdr));
+    const uint32_t V = hdr.vocab_size;
+
+    const char *jblk =
+        "[{\"bbox\":[100,200,900,800],\"type\":\"text\",\"text\":"
+        "\"\xD8\xA8\xD9\x90\xD8\xB3\xD9\x92\xD9\x85\xD9\x90 \xD9\xB1\xD9\x84\xD9\x84\xD9\x91\xD9\x8E\xD9\x87\xD9\x90\"}]";
+    const size_t jlen = strlen(jblk);
+
+    syn_buf_t tok_tbl = { NULL, 0u, 0u };
+    const uint32_t magic_t = Q4_VLOCR_TOK_MAGIC;
+    sb_append(&tok_tbl, &magic_t, 4u);
+    sb_append(&tok_tbl, &V, 4u);
+    for (uint32_t i = 0u; i <= V; i++) {
+        const uint32_t off = (uint32_t)((size_t)i * jlen);
+        sb_append(&tok_tbl, &off, 4u);
+    }
+    for (uint32_t i = 0u; i < V; i++) {
+        sb_append(&tok_tbl, jblk, jlen);
+    }
+
+    /* Rebuild file with updated tok_table (shifted offsets if vit_data_off grows) */
+    syn_buf_t fbuf = { NULL, 0u, 0u };
+    sb_append(&fbuf, orig, (size_t)hdr.tok_table_off);
+    hdr.tok_table_bytes = tok_tbl.len;
+    sb_append(&fbuf, tok_tbl.data, tok_tbl.len);
+    sb_pad_to(&fbuf, Q4_VLOCR_PAGE_ALIGN);
+    const uint64_t new_vit_off = (uint64_t)fbuf.len;
+    const int64_t  delta       = (int64_t)new_vit_off - (int64_t)hdr.vit_data_off;
+    const size_t   payload_len = (size_t)(hdr.total_file_bytes - hdr.vit_data_off);
+    sb_append(&fbuf, orig + hdr.vit_data_off, payload_len);
+
+    q4_vlocr_tensor_desc_t *vd = (q4_vlocr_tensor_desc_t *)(fbuf.data + hdr.vit_dir_off);
+    for (uint32_t i = 0u; i < hdr.vit_tensor_count; i++) {
+        vd[i].file_offset = (uint64_t)((int64_t)vd[i].file_offset + delta);
+    }
+    q4_vlocr_tensor_desc_t *ld = (q4_vlocr_tensor_desc_t *)(fbuf.data + hdr.llm_dir_off);
+    for (uint32_t i = 0u; i < hdr.llm_tensor_count; i++) {
+        ld[i].file_offset = (uint64_t)((int64_t)ld[i].file_offset + delta);
+    }
+
+    hdr.vit_data_off     = new_vit_off;
+    hdr.llm_data_off     = (uint64_t)((int64_t)hdr.llm_data_off + delta);
+    hdr.total_file_bytes = (uint64_t)fbuf.len;
+    hdr.dir_crc32        = q4_vlocr_crc32(fbuf.data + hdr.vit_dir_off,
+                                          (size_t)(hdr.vit_data_off - hdr.vit_dir_off));
+    q4_ocr_sha256(fbuf.data + hdr.vit_data_off,
+                  (size_t)(hdr.total_file_bytes - hdr.vit_data_off),
+                  hdr.payload_sha256);
+    hdr.header_crc32 = q4_vlocr_crc32(&hdr, offsetof(q4_vlocr_header_t, header_crc32));
+    memcpy(fbuf.data, &hdr, sizeof(hdr));
+
+    FILE *wf = fopen(path, "wb");
+    int wrc = -1;
+    if (wf) {
+        if (fwrite(fbuf.data, 1u, fbuf.len, wf) == fbuf.len) wrc = 0;
+        if (fclose(wf) != 0) wrc = -1;
+    }
+    free(tok_tbl.data);
+    free(fbuf.data);
+    free(orig);
+    return wrc;
+}
+
+static int write_synthetic_q4vo_kv_oom_bomb(const char *path) {
+    /* 1-layer GQA pack (~4.5 MiB on disk) whose FP32 KV cache at max_context_len=32768
+     * (32 kv_heads * 1024 head_dim) demands 2 * 32768 * 32 * 1024 * 4 = 8.59 GiB! */
+    const uint32_t VD = 1u, VH = 64u, VNH = 4u, VHD = 16u, VFFN = 64u;
+    const uint32_t VP = 4u, VG = 4u, VMI = VH * 4u, VMH = VH * 4u;
+    const uint32_t H = 64u, I = 64u, V = 64u;
+    const uint32_t NQ = 32u, NKV = 32u, HD = 1024u;
+    const uint32_t PK = 3u * VP * VP;
+
+    syn_tentry_t vit[32];
+    syn_tentry_t llm[16];
+    memset(vit, 0, sizeof(vit));
+    memset(llm, 0, sizeof(llm));
+    uint32_t nv = 0u, nl = 0u, rng = 4242u;
+
+#define ADD_BOMB_T(arr, cnt, role, lid, qt, r, c) do { \
+    arr[cnt].role_id  = (role); \
+    arr[cnt].layer_id = (lid); \
+    arr[cnt].qtype    = (qt); \
+    arr[cnt].rows     = (r); \
+    arr[cnt].cols     = (c); \
+    arr[cnt].bytes    = (size_t)q4_vlocr_tensor_expected_bytes((qt), (r), (c)); \
+    arr[cnt].payload  = (uint8_t *)calloc(1u, arr[cnt].bytes); \
+    if (!arr[cnt].payload) goto fail; \
+    (cnt)++; \
+} while (0)
+
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_PATCH_W, -1, Q4_VLOCR_QT_F32,  VH, PK);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_PATCH_B, -1, Q4_VLOCR_QT_F32,  VH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_POS_W,   -1, Q4_VLOCR_QT_F16,  VG * VG, VH);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_NORM1_W,  0, Q4_VLOCR_QT_F32,  VH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_NORM1_B,  0, Q4_VLOCR_QT_F32,  VH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_QKV_W,    0, Q4_VLOCR_QT_Q8_0, 3u * VH, VH);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_QKV_B,    0, Q4_VLOCR_QT_F32,  3u * VH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_PROJ_W,   0, Q4_VLOCR_QT_Q8_0, VH, VH);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_PROJ_B,   0, Q4_VLOCR_QT_F32,  VH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_NORM2_W,  0, Q4_VLOCR_QT_F32,  VH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_NORM2_B,  0, Q4_VLOCR_QT_F32,  VH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_FC1_W,    0, Q4_VLOCR_QT_Q8_0, VFFN, VH);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_FC1_B,    0, Q4_VLOCR_QT_F32,  VFFN, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_FC2_W,    0, Q4_VLOCR_QT_Q8_0, VH, VFFN);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_FC2_B,    0, Q4_VLOCR_QT_F32,  VH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_M_NORM_W, -1, Q4_VLOCR_QT_F32, VH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_M_NORM_B, -1, Q4_VLOCR_QT_F32, VH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_M_FC1_W,  -1, Q4_VLOCR_QT_Q8_0, VMH, VMI);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_M_FC1_B,  -1, Q4_VLOCR_QT_F32,  VMH, 1u);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_M_FC2_W,  -1, Q4_VLOCR_QT_Q8_0, H, VMH);
+    ADD_BOMB_T(vit, nv, Q4_VLOCR_ROLE_VIT_M_FC2_B,  -1, Q4_VLOCR_QT_F32,  H, 1u);
+
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_TOKEN_EMBD,  -1, Q4_VLOCR_QT_W4_G64, V, H);
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_OUTPUT_NORM, -1, Q4_VLOCR_QT_F32,    H, 1u);
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_ATTN_NORM,    0, Q4_VLOCR_QT_F32,    H, 1u);
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_FFN_NORM,     0, Q4_VLOCR_QT_F32,    H, 1u);
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_FFN_GATE,     0, Q4_VLOCR_QT_W4_G64, I, H);
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_FFN_UP,       0, Q4_VLOCR_QT_W4_G64, I, H);
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_FFN_DOWN,     0, Q4_VLOCR_QT_W4_G64, H, I);
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_GQA_Q,        0, Q4_VLOCR_QT_W4_G64, NQ * HD, H);
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_GQA_K,        0, Q4_VLOCR_QT_W4_G64, NKV * HD, H);
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_GQA_V,        0, Q4_VLOCR_QT_W4_G64, NKV * HD, H);
+    ADD_BOMB_T(llm, nl, Q4_VLOCR_ROLE_LLM_GQA_O,        0, Q4_VLOCR_QT_W4_G64, H, NQ * HD);
+#undef ADD_BOMB_T
+    (void)rng;
+
+    syn_buf_t fbuf = { NULL, 0u, 0u };
+    q4_vlocr_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic        = Q4_VLOCR_MAGIC;
+    hdr.version      = Q4_VLOCR_VERSION;
+    hdr.header_bytes = Q4_VLOCR_HEADER_BYTES;
+    hdr.flags        = Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256 |
+                       Q4_VLOCR_FLAG_HAS_DIR_CRC32 |
+                       Q4_VLOCR_FLAG_TIED_EMBED |
+                       Q4_VLOCR_FLAG_VIT_PATCH_SUMMED;
+    hdr.tensor_align           = Q4_VLOCR_TENSOR_ALIGN;
+    hdr.page_align             = Q4_VLOCR_PAGE_ALIGN;
+    hdr.vit_depth              = VD;
+    hdr.vit_hidden_size        = VH;
+    hdr.vit_num_heads          = VNH;
+    hdr.vit_head_dim           = VHD;
+    hdr.vit_intermediate_size  = VFFN;
+    hdr.vit_in_channels        = 3u;
+    hdr.vit_patch_size         = VP;
+    hdr.vit_temporal_patch     = 2u;
+    hdr.vit_spatial_merge      = 2u;
+    hdr.vit_pos_grid_size      = VG;
+    hdr.vit_num_pos_embed      = VG * VG;
+    hdr.vit_out_hidden_size    = H;
+    hdr.vit_norm_eps           = 1e-6f;
+    hdr.vit_rope_theta         = 10000.0f;
+    hdr.vit_image_mean[0] = hdr.vit_image_mean[1] = hdr.vit_image_mean[2] = 0.5f;
+    hdr.vit_image_std[0]  = hdr.vit_image_std[1]  = hdr.vit_image_std[2]  = 0.5f;
+    hdr.img_min_pixels         = 64u;
+    hdr.img_max_pixels         = 4096u;
+    hdr.vit_merger_hidden_size = VMH;
+    hdr.llm_num_layers         = 1u;
+    hdr.llm_hidden_size        = H;
+    hdr.llm_intermediate_size  = I;
+    hdr.vocab_size             = V;
+    hdr.pruned_vocab_size      = V;
+    hdr.max_context_len        = 32768u;
+    hdr.gqa_q_heads            = NQ;
+    hdr.gqa_kv_heads           = NKV;
+    hdr.gqa_head_dim           = HD;
+    hdr.rope_rot_dim           = 8u;
+    hdr.llm_rope_theta         = 10000000.0f;
+    hdr.llm_rms_norm_eps       = 1e-6f;
+    hdr.mrope_section[0]       = 2u;
+    hdr.mrope_section[1]       = 1u;
+    hdr.mrope_section[2]       = 1u;
+    hdr.gdn_k_heads            = 4u;
+    hdr.gdn_v_heads            = 4u;
+    hdr.gdn_k_dim              = 16u;
+    hdr.gdn_v_dim              = 16u;
+    hdr.gdn_conv_kernel        = 4u;
+    hdr.full_attn_interval     = 1u;
+    hdr.gqa_layer_mask         = 1ULL;
+    hdr.vit_tensor_count       = nv;
+    hdr.llm_tensor_count       = nl;
+
+    q4_vlocr_tensor_desc_t vdescs[32];
+    q4_vlocr_tensor_desc_t ldescs[16];
+    memset(vdescs, 0, sizeof(vdescs));
+    memset(ldescs, 0, sizeof(ldescs));
+
+    sb_append(&fbuf, &hdr, sizeof(hdr));
+    hdr.vit_dir_off   = fbuf.len;
+    hdr.vit_dir_bytes = (uint64_t)nv * sizeof(q4_vlocr_tensor_desc_t);
+    sb_append(&fbuf, vdescs, (size_t)hdr.vit_dir_bytes);
+    sb_pad_to(&fbuf, Q4_VLOCR_TENSOR_ALIGN);
+    hdr.llm_dir_off   = fbuf.len;
+    hdr.llm_dir_bytes = (uint64_t)nl * sizeof(q4_vlocr_tensor_desc_t);
+    sb_append(&fbuf, ldescs, (size_t)hdr.llm_dir_bytes);
+    sb_pad_to(&fbuf, Q4_VLOCR_PAGE_ALIGN);
+    hdr.vit_data_off = fbuf.len;
+
+    for (uint32_t i = 0u; i < nv; i++) {
+        sb_pad_to(&fbuf, Q4_VLOCR_TENSOR_ALIGN);
+        vdescs[i].role_id     = vit[i].role_id;
+        vdescs[i].layer_id    = vit[i].layer_id;
+        vdescs[i].qtype       = vit[i].qtype;
+        vdescs[i].rows        = vit[i].rows;
+        vdescs[i].cols        = vit[i].cols;
+        vdescs[i].file_offset = fbuf.len;
+        vdescs[i].byte_size   = vit[i].bytes;
+        sb_append(&fbuf, vit[i].payload, vit[i].bytes);
+    }
+    sb_pad_to(&fbuf, Q4_VLOCR_PAGE_ALIGN);
+    hdr.vit_data_bytes = fbuf.len - hdr.vit_data_off;
+    hdr.llm_data_off   = fbuf.len;
+
+    for (uint32_t i = 0u; i < nl; i++) {
+        sb_pad_to(&fbuf, Q4_VLOCR_TENSOR_ALIGN);
+        ldescs[i].role_id     = llm[i].role_id;
+        ldescs[i].layer_id    = llm[i].layer_id;
+        ldescs[i].qtype       = llm[i].qtype;
+        ldescs[i].rows        = llm[i].rows;
+        ldescs[i].cols        = llm[i].cols;
+        ldescs[i].file_offset = fbuf.len;
+        ldescs[i].byte_size   = llm[i].bytes;
+        sb_append(&fbuf, llm[i].payload, llm[i].bytes);
+    }
+    hdr.llm_data_bytes   = fbuf.len - hdr.llm_data_off;
+    hdr.total_file_bytes = fbuf.len;
+
+    memcpy(fbuf.data + hdr.vit_dir_off, vdescs, (size_t)hdr.vit_dir_bytes);
+    memcpy(fbuf.data + hdr.llm_dir_off, ldescs, (size_t)hdr.llm_dir_bytes);
+    hdr.dir_crc32 = q4_vlocr_crc32(fbuf.data + hdr.vit_dir_off,
+                                   (size_t)(hdr.vit_data_off - hdr.vit_dir_off));
+    q4_ocr_sha256(fbuf.data + hdr.vit_data_off,
+                  (size_t)(hdr.total_file_bytes - hdr.vit_data_off),
+                  hdr.payload_sha256);
+    hdr.header_crc32 = q4_vlocr_crc32(&hdr, offsetof(q4_vlocr_header_t, header_crc32));
+    memcpy(fbuf.data, &hdr, sizeof(hdr));
+
+    FILE *fp = fopen(path, "wb");
+    int wrc = -1;
+    if (fp) {
+        if (fwrite(fbuf.data, 1u, fbuf.len, fp) == fbuf.len) wrc = 0;
+        if (fclose(fp) != 0) wrc = -1;
+    }
+    free(fbuf.data);
+    for (uint32_t i = 0u; i < nv; i++) free(vit[i].payload);
+    for (uint32_t i = 0u; i < nl; i++) free(llm[i].payload);
+    return wrc;
+
+fail:
+    for (uint32_t i = 0u; i < nv; i++) free(vit[i].payload);
+    for (uint32_t i = 0u; i < nl; i++) free(llm[i].payload);
+    return -1;
+}
+
+static void test_community_209_200_vlocr_hardening(const char *argv0) {
+    printf("[vlocr-test] 7. Community Hardening (#209 PR203-1..7 & #200 PR185-1)...\n");
+
+    const long pid = (long)getpid();
+    char base_p[160], bypass_p[160], fifo_p[160], sym_vo[160], sym_wq[160], wq_p[160];
+    snprintf(base_p,   sizeof(base_p),   "/tmp/test_vlocr_c209_base_%ld.q4vo",   pid);
+    snprintf(bypass_p, sizeof(bypass_p), "/tmp/test_vlocr_c209_nosha_%ld.q4vo",  pid);
+    snprintf(fifo_p,   sizeof(fifo_p),   "/tmp/test_vlocr_c209_fifo_%ld.q4vo",   pid);
+    snprintf(sym_vo,   sizeof(sym_vo),   "/tmp/test_vlocr_c209_symvo_%ld.q4vo",  pid);
+    snprintf(sym_wq,   sizeof(sym_wq),   "/tmp/test_vlocr_c209_symwq_%ld.q4ocr", pid);
+    snprintf(wq_p,     sizeof(wq_p),     "/tmp/test_vlocr_c209_wq_%ld.q4ocr",    pid);
+
+    CHECK(write_synthetic_q4vo_ex(base_p, 24u, Q4_VLOCR_OVISOCR3_GQA_MASK,
+                                  Q4_VLOCR_QT_W4_G64, true, false, 20901u) == 0,
+          "7.0 write base synthetic .q4vo");
+
+    /* 7.1 [PR203-1] / #200 [PR185-1]: Fail-closed SHA-256 bypass attempt */
+    {
+        FILE *fp = fopen(base_p, "rb");
+        CHECK(fp != NULL, "7.1 open base .q4vo");
+        if (fp) {
+            fseek(fp, 0, SEEK_END);
+            const long sz = ftell(fp);
+            fseek(fp, 0, SEEK_SET);
+            uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+            if (buf && fread(buf, 1u, (size_t)sz, fp) == (size_t)sz) {
+                q4_vlocr_header_t h;
+                memcpy(&h, buf, sizeof(h));
+                /* Attacker clears Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256, tampers LLM weight,
+                 * and updates only non-cryptographic header_crc32! */
+                h.flags &= ~Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256;
+                buf[h.llm_data_off] ^= 0xA5u;
+                h.header_crc32 = q4_vlocr_crc32(&h, offsetof(q4_vlocr_header_t, header_crc32));
+                memcpy(buf, &h, sizeof(h));
+
+                FILE *wf = fopen(bypass_p, "wb");
+                if (wf) {
+                    (void)fwrite(buf, 1u, (size_t)sz, wf);
+                    fclose(wf);
+                }
+
+                q4_vlocr_opts_t opts;
+                q4_vlocr_opts_default(&opts); /* verify_sha256 == true by default! */
+                q4_vlocr_engine_t *eng = NULL;
+                int rc = q4_vlocr_open(bypass_p, &opts, &eng);
+                CHECK(rc == Q4_VLOCR_ERR_INTEGRITY && eng == NULL,
+                      "7.1 [PR203-1/#200] fail-closed Q4_VLOCR_ERR_INTEGRITY when SHA-256 flag stripped");
+                q4_vlocr_close(eng);
+
+                /* Explicit verify_sha256=false still allowed when caller opts out */
+                opts.verify_sha256 = false;
+                rc = q4_vlocr_open(bypass_p, &opts, &eng);
+                CHECK(rc == Q4_VLOCR_OK && eng != NULL,
+                      "7.1 [PR203-1] explicit verify_sha256=false opt-out remains functional");
+                q4_vlocr_close(eng);
+            }
+            free(buf);
+            fclose(fp);
+        }
+        (void)remove(bypass_p);
+    }
+
+    /* 7.2 [PR203-3]: FIFO non-blocking rejection & O_NOFOLLOW in q4_vlocr_probe_file_magic */
+    {
+        (void)remove(fifo_p);
+        if (mkfifo(fifo_p, 0600) == 0) {
+            q4_vlocr_container_kind_t k = Q4_VLOCR_CONTAINER_VLOCR;
+            int prc = q4_vlocr_probe_file_magic(fifo_p, &k);
+            q4_vlocr_engine_t *eng = NULL;
+            int orc = q4_vlocr_open(fifo_p, NULL, &eng);
+            CHECK(prc == Q4_VLOCR_ERR_FORMAT && k == Q4_VLOCR_CONTAINER_UNKNOWN &&
+                  orc == Q4_VLOCR_ERR_FORMAT && eng == NULL,
+                  "7.2 [PR203-3] FIFO rejected immediately (O_NONBLOCK, 0 hang) in probe_file_magic & open");
+            (void)remove(fifo_p);
+        }
+
+        /* Write minimal Q4OCR001 magic file & symlink both Q4VO and Q4OCR001 */
+        FILE *wf = fopen(wq_p, "wb");
+        if (wf) {
+            (void)fwrite("Q4OCR001", 1u, 8u, wf);
+            fclose(wf);
+        }
+        (void)remove(sym_vo);
+        (void)remove(sym_wq);
+        if (symlink(base_p, sym_vo) == 0 && symlink(wq_p, sym_wq) == 0) {
+            q4_vlocr_container_kind_t k1 = Q4_VLOCR_CONTAINER_VLOCR;
+            q4_vlocr_container_kind_t k2 = Q4_VLOCR_CONTAINER_WARAQA;
+            int rc1 = q4_vlocr_probe_file_magic(sym_vo, &k1);
+            int rc2 = q4_vlocr_probe_file_magic(sym_wq, &k2);
+            CHECK(rc1 == Q4_VLOCR_ERR_IO && k1 == Q4_VLOCR_CONTAINER_UNKNOWN &&
+                  rc2 == Q4_VLOCR_ERR_IO && k2 == Q4_VLOCR_CONTAINER_UNKNOWN,
+                  "7.2 [PR203-3] O_NOFOLLOW rejects symlinks to both Q4VO and Q4OCR001 in probe_file_magic");
+        }
+        (void)remove(sym_vo);
+        (void)remove(sym_wq);
+        (void)remove(wq_p);
+    }
+
+    /* 7.3 [PR203-4]: Multi-array JSON parsing AND Mushaf tiled grounded JSON merge + Y remap */
+    {
+        const char *two_arrays =
+            "[{\"bbox\":[50,100,950,350],\"type\":\"text\",\"text\":\"Strip0\"}]\n"
+            "[{\"bbox\":[50,600,950,900],\"type\":\"text\",\"text\":\"Strip1\"}]";
+        q4_vlocr_doc_t mdoc;
+        CHECK(q4_vlocr_parse_grounded_output(two_arrays, 1000u, 2000u, &mdoc) == Q4_OCR_OK &&
+              mdoc.n_blocks == 2u &&
+              strcmp(mdoc.blocks[0].plain_text, "Strip0") == 0 &&
+              strcmp(mdoc.blocks[1].plain_text, "Strip1") == 0,
+              "7.3a [PR203-4] vlocr_try_parse_json_blocks parses consecutive JSON arrays without dropping strips 1..N-1");
+        q4_vlocr_doc_free(&mdoc);
+
+        char jmodel[160], jpdf[160];
+        snprintf(jmodel, sizeof(jmodel), "/tmp/test_vlocr_c209_jblk_%ld.q4vo", pid);
+        snprintf(jpdf,   sizeof(jpdf),   "/tmp/test_vlocr_c209_jblk_%ld.pdf",  pid);
+        CHECK(write_synthetic_q4vo_json_vocab(jmodel, 20904u) == 0,
+              "7.3b write grounded-JSON-vocab synthetic .q4vo");
+
+        q4_vlocr_opts_t jopts;
+        q4_vlocr_opts_default(&jopts);
+        jopts.num_threads         = 2u;
+        jopts.max_context_len     = 128u;
+        jopts.override_min_pixels = true;
+        jopts.img_min_pixels      = 64u;
+        jopts.img_max_pixels      = 512u;
+        q4_vlocr_engine_t *jeng = NULL;
+        CHECK(q4_vlocr_open(jmodel, &jopts, &jeng) == Q4_VLOCR_OK && jeng != NULL,
+              "7.3b open grounded-JSON-vocab engine");
+        if (jeng) {
+            const uint32_t tw = 16u, th = 48u;
+            uint8_t tall[16u * 48u * 4u];
+            memset(tall, 255, sizeof(tall));
+            for (uint32_t y = 4u; y < 12u; y++)
+                memset(tall + (size_t)y * tw * 4u, 25, (size_t)tw * 4u);
+            for (uint32_t y = 32u; y < 40u; y++)
+                memset(tall + (size_t)y * tw * 4u, 25, (size_t)tw * 4u);
+
+            q4_vlocr_strip_opts_t so;
+            q4_vlocr_strip_opts_default(&so);
+            so.max_strip_height = 24u;
+            so.overlap_px       = 4u;
+            so.valley_search_px = 6u;
+
+            q4_vlocr_gen_opts_t go;
+            q4_vlocr_gen_opts_default(&go);
+            go.max_new_tokens = 1u; /* emits exactly 1 valid grounded JSON array per strip */
+            const int32_t pref[1] = { 58 };
+            const int32_t suff[1] = { 1 };
+            q4_vlocr_result_t tres;
+            CHECK(q4_vlocr_recognize_tiled_rgba(jeng, tall, tw, th, &so,
+                                                pref, 1u, suff, 1u, &go,
+                                                NULL, NULL, &tres) == Q4_VLOCR_OK &&
+                  tres.stats.n_strips == 2u && tres.text != NULL,
+                  "7.3b tiled recognize succeeds across 2 strips in grounded JSON mode");
+            if (tres.text) {
+                /* Must be ONE merged valid JSON array containing BOTH strips with remapped Y! */
+                CHECK(tres.text[0] == '[' && strstr(tres.text, "]\n[") == NULL,
+                      "7.3b [PR203-4] merged tiled JSON is a single valid JSON array");
+                q4_vlocr_doc_t tdoc;
+                CHECK(q4_vlocr_parse_grounded_output(tres.text, tw, th, &tdoc) == Q4_OCR_OK &&
+                      tdoc.n_blocks == 2u,
+                      "7.3b [PR203-4] both strip 0 and strip 1 grounded blocks preserved");
+                if (tdoc.n_blocks == 2u) {
+                    /* Strip 0 covers top half (y0=0, y1~22..26): remapped y1 < 500;
+                     * Strip 1 covers bottom half (y0~20..24, y1=48): remapped y0 > 450 & y1 > 800! */
+                    CHECK(tdoc.blocks[0].bbox_norm[1] < 200.0f &&
+                          tdoc.blocks[0].bbox_norm[3] < 500.0f &&
+                          tdoc.blocks[1].bbox_norm[1] > 450.0f &&
+                          tdoc.blocks[1].bbox_norm[3] > 800.0f,
+                          "7.3b [PR203-4] per-strip Y bboxes accurately remapped to full-page [0, 1000)");
+                }
+                q4_vlocr_doc_free(&tdoc);
+
+                char *rjson = q4_vlocr_format_result_json(jeng, &tres, tw, th, 1.0);
+                CHECK(rjson != NULL &&
+                      count_substr_occurrences(rjson, "\"bbox_norm\":[") == 2u,
+                      "7.3b [PR203-4] formatted result JSON keeps ALL strips in blocks[]/lines[]");
+                free(rjson);
+
+                CHECK(q4_vlocr_export_searchable_pdf(tres.text, tall, sizeof(tall),
+                                                     (int)tw, (int)th, jpdf) == Q4_OCR_OK,
+                      "7.3b [PR203-4] Searchable PDF export succeeds on merged multi-strip JSON");
+                (void)remove(jpdf);
+            }
+            q4_vlocr_result_free(&tres);
+            q4_vlocr_close(jeng);
+        }
+        (void)remove(jmodel);
+    }
+
+    /* 7.4 [PR203-6]: Header pixel bounds, multi-GB LLM KV OOM bomb & ViT scratch/token cap */
+    {
+        FILE *fp = fopen(base_p, "rb");
+        if (fp) {
+            fseek(fp, 0, SEEK_END);
+            const uint64_t fsz = (uint64_t)ftell(fp);
+            fseek(fp, 0, SEEK_SET);
+            q4_vlocr_header_t h;
+            if (fread(&h, 1u, sizeof(h), fp) == sizeof(h)) {
+                q4_vlocr_header_t h1 = h;
+                h1.img_min_pixels = (32u * 1024u * 1024u) + 1u;
+                h1.header_crc32   = q4_vlocr_crc32(&h1, offsetof(q4_vlocr_header_t, header_crc32));
+                q4_vlocr_header_t h2 = h;
+                h2.img_max_pixels = (32u * 1024u * 1024u) + 1u;
+                h2.header_crc32   = q4_vlocr_crc32(&h2, offsetof(q4_vlocr_header_t, header_crc32));
+                q4_vlocr_header_t h3 = h;
+                h3.img_min_pixels = 8192u;
+                h3.img_max_pixels = 4096u;
+                h3.header_crc32   = q4_vlocr_crc32(&h3, offsetof(q4_vlocr_header_t, header_crc32));
+                CHECK(q4_vlocr_validate_header(&h1, fsz) == Q4_VLOCR_ERR_FORMAT &&
+                      q4_vlocr_validate_header(&h2, fsz) == Q4_VLOCR_ERR_FORMAT &&
+                      q4_vlocr_validate_header(&h3, fsz) == Q4_VLOCR_ERR_FORMAT,
+                      "7.4a [PR203-6] validate_header bounds img_min_pixels/img_max_pixels <= 32M and min<=max");
+            }
+            fclose(fp);
+        }
+
+        /* 8.59 GiB KV state OOM bomb rejected fail-closed BEFORE calloc! */
+        char bomb_p[160];
+        snprintf(bomb_p, sizeof(bomb_p), "/tmp/test_vlocr_c209_kvbomb_%ld.q4vo", pid);
+        CHECK(write_synthetic_q4vo_kv_oom_bomb(bomb_p) == 0,
+              "7.4b write 1-layer 8.59 GiB KV state OOM bomb pack");
+        q4_vlocr_opts_t bopts;
+        q4_vlocr_opts_default(&bopts);
+        bopts.max_context_len = 32768u;
+        bopts.kv_fp16         = false;
+        q4_vlocr_engine_t *beng = NULL;
+        CHECK(q4_vlocr_open(bomb_p, &bopts, &beng) == Q4_VLOCR_ERR_OOM && beng == NULL,
+              "7.4b [PR203-6] q4_vlocr_open rejects >2 GiB aggregate LLM state OOM bomb fail-closed");
+        q4_vlocr_close(beng);
+        (void)remove(bomb_p);
+
+        /* ViT token/scratch OOM bomb rejected BEFORE mmap/malloc! */
+        q4_vlocr_opts_t vopts;
+        q4_vlocr_opts_default(&vopts);
+        vopts.num_threads         = 1u;
+        vopts.max_context_len     = 64u;
+        vopts.override_min_pixels = true;
+        vopts.img_min_pixels      = 20000000u; /* P=4 => 1.25M patches > Q4_VLOCR_MAX_VIT_TOKENS */
+        vopts.img_max_pixels      = 20000000u;
+        q4_vlocr_engine_t *veng = NULL;
+        CHECK(q4_vlocr_open(base_p, &vopts, &veng) == Q4_VLOCR_OK && veng != NULL,
+              "7.4c open engine for ViT OOM guard test");
+        if (veng) {
+            uint8_t tiny_rgba[16u * 16u * 4u];
+            memset(tiny_rgba, 128, sizeof(tiny_rgba));
+            q4_vlocr_vit_emb_t emb;
+            int erc = q4_vlocr_encode_rgba(veng, tiny_rgba, 16u, 16u, &emb);
+            q4_vlocr_stats_t vst;
+            q4_vlocr_get_stats(veng, &vst);
+            CHECK(erc == Q4_VLOCR_ERR_OOM && vst.vit_mapped_bytes == 0ULL,
+                  "7.4c [PR203-6] q4_vlocr_encode_rgba caps ViT tokens/scratch before mmap/malloc");
+            q4_vlocr_vit_emb_free(&emb);
+            q4_vlocr_close(veng);
+        }
+    }
+
+    /* 7.5 [PR203-7]: q4_vlocr_strip_opts_for_page clamps budget_h == 0 down to min_strip_h */
+    {
+        q4_vlocr_header_t shdr;
+        memset(&shdr, 0, sizeof(shdr));
+        shdr.vit_patch_size    = 4u;
+        shdr.vit_spatial_merge = 2u; /* align=8, min_strip_h=16 */
+        shdr.img_max_pixels    = 32u; /* budget_h = (32*156/100)/64 = 0ULL! */
+        q4_vlocr_strip_opts_t sopts;
+        q4_vlocr_strip_opts_for_page(&shdr, 64u, 100u, false, 0u, &sopts);
+        CHECK(sopts.max_strip_height == 16u,
+              "7.5 [PR203-7] budget_h==0 clamps target_h down to min_strip_h (16), NOT up to aspect_h (64)");
+    }
+
+    /* 7.6 [PR203-5 & PR203-7] CLI subprocess verification (if sibling q4-ocr-cpu is present) */
+    {
+        char cli_path[512];
+        cli_path[0] = '\0';
+        if (argv0) {
+            const char *sl = strrchr(argv0, '/');
+            if (sl && (size_t)(sl - argv0) + 16u < sizeof(cli_path)) {
+                const size_t dlen = (size_t)(sl - argv0);
+                memcpy(cli_path, argv0, dlen);
+                snprintf(cli_path + dlen, sizeof(cli_path) - dlen, "/q4-ocr-cpu");
+            }
+        }
+        if (cli_path[0] == '\0' || access(cli_path, X_OK) != 0) {
+            snprintf(cli_path, sizeof(cli_path), "./src_ocr/build/q4-ocr-cpu");
+        }
+        if (access(cli_path, X_OK) == 0) {
+            char parch_rgba[160], ascii_rgba[160], tall_rgba[160], cli_pdf[160];
+            snprintf(parch_rgba, sizeof(parch_rgba), "/tmp/test_vlocr_c209_parch_%ld.rgba", pid);
+            snprintf(ascii_rgba, sizeof(ascii_rgba), "/tmp/test_vlocr_c209_rgba_%ld.rgba",  pid);
+            snprintf(tall_rgba,  sizeof(tall_rgba),  "/tmp/test_vlocr_c209_tall_%ld.rgba",  pid);
+            snprintf(cli_pdf,    sizeof(cli_pdf),    "/tmp/test_vlocr_c209_cli_%ld.pdf",    pid);
+
+            uint8_t r16[16u * 16u * 4u];
+            for (size_t i = 0u; i < 16u * 16u; i++) {
+                r16[i * 4u + 0u] = 0xFFu;
+                r16[i * 4u + 1u] = 0xD8u; /* JPEG SOI magic bytes in raw parchment pixel! */
+                r16[i * 4u + 2u] = 0xC0u;
+                r16[i * 4u + 3u] = 0xFFu;
+            }
+            FILE *f1 = fopen(parch_rgba, "wb");
+            if (f1) { (void)fwrite(r16, 1u, sizeof(r16), f1); fclose(f1); }
+
+            memcpy(r16, "RGBA", 4u); /* ASCII "RGBA" header collision in raw top-left pixel! */
+            FILE *f2 = fopen(ascii_rgba, "wb");
+            if (f2) { (void)fwrite(r16, 1u, sizeof(r16), f2); fclose(f2); }
+
+            uint8_t r_tall[32u * 64u * 4u];
+            memset(r_tall, 240, sizeof(r_tall));
+            FILE *f3 = fopen(tall_rgba, "wb");
+            if (f3) { (void)fwrite(r_tall, 1u, sizeof(r_tall), f3); fclose(f3); }
+
+            /* Subprocess helper via fork+execv (argv-safe, zero shell) */
+            const char *tests_img[3] = { parch_rgba, ascii_rgba, tall_rgba };
+            const char *tests_sz[3]  = { "16x16",    "16x16",    "32x64"   };
+            for (int ti = 0; ti < 3; ti++) {
+                pid_t cp = fork();
+                if (cp == 0) {
+                    int dn = open("/dev/null", O_WRONLY);
+                    if (dn >= 0) {
+                        if (dup2(dn, STDOUT_FILENO) < 0) _exit(126);
+                        if (dup2(dn, STDERR_FILENO) < 0) _exit(126);
+                        close(dn);
+                    }
+                    if (ti == 0) {
+                        char *av[] = {
+                            cli_path, "--model", base_p, "--image", (char *)tests_img[ti],
+                            "--rgba-size", (char *)tests_sz[ti], "--max-tokens", "2",
+                            "--pdf-out", cli_pdf, NULL
+                        };
+                        execv(cli_path, av);
+                    } else if (ti == 1) {
+                        char *av[] = {
+                            cli_path, "--model", base_p, "--image", (char *)tests_img[ti],
+                            "--rgba-size", (char *)tests_sz[ti], "--max-tokens", "2", NULL
+                        };
+                        execv(cli_path, av);
+                    } else {
+                        char *av[] = {
+                            cli_path, "--model", base_p, "--image", (char *)tests_img[ti],
+                            "--rgba-size", (char *)tests_sz[ti], "--max-pixels", "128",
+                            "--max-tokens", "2", NULL
+                        };
+                        execv(cli_path, av);
+                    }
+                    _exit(127);
+                }
+                int st = 0;
+                if (cp > 0) (void)waitpid(cp, &st, 0);
+                CHECK(cp > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                      (ti == 0) ? "7.6a [PR203-5] CLI --rgba-size decodes #FFD8xx raw RGBA & exports PDF"
+                    : (ti == 1) ? "7.6b [PR203-5] CLI --rgba-size decodes \"RGBA\"-prefixed raw RGBA"
+                                : "7.6c [PR203-7] CLI --max-pixels 128 overrides header max_pixels cleanly");
+            }
+            (void)remove(parch_rgba);
+            (void)remove(ascii_rgba);
+            (void)remove(tall_rgba);
+            (void)remove(cli_pdf);
+        }
+    }
+
+    (void)remove(base_p);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--eval-q4vo") == 0) {
         return run_eval_q4vo_cli(argv[2]);
@@ -1897,6 +2541,7 @@ int main(int argc, char **argv) {
     test_bbox_table_pdf_bridge();
     test_uthmani_quran_and_mushaf_tiling();
     test_mushaf_tiler_and_anchored_stitcher();
+    test_community_209_200_vlocr_hardening(argv[0]);
     printf("VLOCR RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -83,6 +83,14 @@ bool              q4_ocr_dsp_prepare(q4_ocr_dsp_ctx_t *dsp,
 
 const char       *q4_ocr_dsp_backend_name(const q4_ocr_dsp_ctx_t *dsp);
 
+/* Hexagon architecture normalization, fail-closed >= v79 check, v85/v81/v79 label,
+ * arch-ordered FastRPC URI selection, and non-latching DSP library path configuration. */
+uint32_t          q4_ocr_dsp_normalize_arch_hex(uint32_t arch_raw);
+bool              q4_ocr_dsp_arch_supported(uint32_t arch_raw);
+const char       *q4_ocr_dsp_arch_backend_label(uint32_t arch_raw);
+size_t            q4_ocr_dsp_select_uris(uint32_t probed_arch, const char *out_uris[4]);
+void              q4_ocr_dsp_configure_paths(const char *dsp_lib_dir);
+
 typedef struct q4_ocr_dsp_io_layout {
     size_t ink_off;
     size_t ink_bytes;

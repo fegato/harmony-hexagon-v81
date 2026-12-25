@@ -52,12 +52,18 @@
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
 
-#define Q4_VLOCR_MAX_IMG_DIM         8192u
-#define Q4_VLOCR_MAX_DECODED_PIXELS  (32u * 1024u * 1024u)
-#define Q4_VLOCR_DEFAULT_MAX_CTX     4096u
-#define Q4_VLOCR_MAX_CTX_CAP         32768u
-#define Q4_VLOCR_FLASH_KV_TILE       64u
+#define Q4_VLOCR_MAX_IMG_DIM           8192u
+#define Q4_VLOCR_MAX_DECODED_PIXELS    (32u * 1024u * 1024u)
+#define Q4_VLOCR_MAX_LLM_STATE_BYTES   (2ULL * 1024ULL * 1024ULL * 1024ULL)
+#define Q4_VLOCR_MAX_VIT_SCRATCH_BYTES (1024ULL * 1024ULL * 1024ULL)
+#define Q4_VLOCR_MAX_VIT_TOKENS        65536u
+#define Q4_VLOCR_DEFAULT_MAX_CTX       4096u
+#define Q4_VLOCR_MAX_CTX_CAP           32768u
+#define Q4_VLOCR_FLASH_KV_TILE         64u
 
 /* =========================================================================
  * 1. Portable Helpers: Finiteness, IEEE FP16, CRC32 & Streaming SHA-256
@@ -367,6 +373,11 @@ int q4_vlocr_validate_header(const q4_vlocr_header_t *hdr, uint64_t file_size) {
             !(hdr->vit_image_std[c] > 0.0f)) {
             return Q4_VLOCR_ERR_FORMAT;
         }
+    }
+    if (hdr->img_min_pixels > Q4_VLOCR_MAX_DECODED_PIXELS ||
+        hdr->img_max_pixels > Q4_VLOCR_MAX_DECODED_PIXELS ||
+        (hdr->img_max_pixels > 0u && hdr->img_min_pixels > hdr->img_max_pixels)) {
+        return Q4_VLOCR_ERR_FORMAT;
     }
 
     /* LLM geometry invariants (strict upper bounds & checked uint64_t products) */
@@ -1182,8 +1193,8 @@ int q4_vlocr_open(const char *q4vo_path,
         q4_vlocr_opts_default(&eng->opts);
     }
 
-    /* 1. Fail-closed open (rejects symlinks & non-regular files!) */
-    int fd = open(q4vo_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    /* 1. Fail-closed open (rejects symlinks & non-regular files; O_NONBLOCK prevents FIFO hang!) */
+    int fd = open(q4vo_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         q4_vlocr_close(eng);
         return Q4_VLOCR_ERR_IO;
@@ -1291,8 +1302,12 @@ int q4_vlocr_open(const char *q4vo_path,
         eng->tok_blob_len = blob_len;
     }
 
-    /* 6. Streaming FIPS 180-4 SHA-256 verification (0 B ViT mmap retained!) */
-    if (eng->opts.verify_sha256 && (eng->hdr.flags & Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256) != 0u) {
+    /* 6. Streaming FIPS 180-4 SHA-256 verification (fail-closed; 0 B ViT mmap retained!) */
+    if (eng->opts.verify_sha256) {
+        if ((eng->hdr.flags & Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256) == 0u) {
+            q4_vlocr_close(eng);
+            return Q4_VLOCR_ERR_INTEGRITY;
+        }
         const size_t chunk_sz = 256u * 1024u;
         uint8_t *io_buf = (uint8_t *)malloc(chunk_sz);
         if (!io_buf) { q4_vlocr_close(eng); return Q4_VLOCR_ERR_OOM; }
@@ -1413,12 +1428,57 @@ int q4_vlocr_open(const char *q4vo_path,
     eng->stats.gdn_layers = n_gdn;
     eng->stats.gqa_layers = n_gqa;
 
-    /* 9. Pre-allocate reusable LLM recurrent GDN state + GQA KV cache + scratch */
+    /* 9. Pre-allocate reusable LLM recurrent GDN state + GQA KV cache + scratch
+     *    Enforce aggregate <= 2 GiB state ceiling + SIZE_MAX check (ILP32-safe!) */
     uint32_t mctx = eng->opts.max_context_len ? eng->opts.max_context_len : Q4_VLOCR_DEFAULT_MAX_CTX;
     if (h->max_context_len > 0u && mctx > h->max_context_len) mctx = h->max_context_len;
     if (mctx > Q4_VLOCR_MAX_CTX_CAP) mctx = Q4_VLOCR_MAX_CTX_CAP;
     if (mctx < 16u) mctx = 16u;
     eng->max_ctx = mctx;
+
+    {
+        const uint64_t sz_max    = (uint64_t)SIZE_MAX;
+        const uint64_t gdn_sb64  = (uint64_t)HV * (uint64_t)DK * (uint64_t)DV * (uint64_t)sizeof(float);
+        const uint64_t gdn_hb64  = (CK > 1u)
+                                 ? ((uint64_t)C_ssm * (uint64_t)(CK - 1u) * (uint64_t)sizeof(float))
+                                 : (uint64_t)sizeof(float);
+        const uint64_t gqa_kve64 = (uint64_t)mctx * (uint64_t)NKV * (uint64_t)HD;
+        const uint64_t kv_esz    = eng->opts.kv_fp16 ? (uint64_t)sizeof(uint16_t) : (uint64_t)sizeof(float);
+        const uint64_t gqa_one64 = (gqa_kve64 <= UINT64_MAX / kv_esz) ? (gqa_kve64 * kv_esz) : UINT64_MAX;
+        uint64_t plan_bytes = (uint64_t)h->llm_num_layers * (uint64_t)sizeof(vl_llm_layer_state_t);
+
+        for (uint32_t l = 0u; l < h->llm_num_layers; l++) {
+            uint64_t layer_b = 0ULL;
+            if (!eng->layers[l].is_gqa) {
+                if (gdn_sb64 > sz_max || gdn_hb64 > sz_max || gdn_sb64 > UINT64_MAX - gdn_hb64) {
+                    q4_vlocr_close(eng);
+                    return Q4_VLOCR_ERR_OOM;
+                }
+                layer_b = gdn_sb64 + gdn_hb64;
+            } else {
+                if (gqa_one64 > sz_max || gqa_one64 > UINT64_MAX / 2ULL) {
+                    q4_vlocr_close(eng);
+                    return Q4_VLOCR_ERR_OOM;
+                }
+                layer_b = gqa_one64 * 2ULL;
+            }
+            if (layer_b > Q4_VLOCR_MAX_LLM_STATE_BYTES ||
+                plan_bytes > Q4_VLOCR_MAX_LLM_STATE_BYTES - layer_b) {
+                q4_vlocr_close(eng);
+                return Q4_VLOCR_ERR_OOM;
+            }
+            plan_bytes += layer_b;
+        }
+
+        const uint64_t max_f32 = sz_max / (uint64_t)sizeof(float);
+        if ((uint64_t)H > max_f32 || (uint64_t)C_ssm > max_f32 || (uint64_t)V_dim > max_f32 ||
+            (uint64_t)q_rows > max_f32 || (uint64_t)NKV * (uint64_t)HD > max_f32 ||
+            (uint64_t)NQ * (uint64_t)HD > max_f32 || (uint64_t)I > max_f32 ||
+            (uint64_t)mctx > max_f32 || (uint64_t)PV > max_f32) {
+            q4_vlocr_close(eng);
+            return Q4_VLOCR_ERR_OOM;
+        }
+    }
 
     eng->states = (vl_llm_layer_state_t *)calloc(h->llm_num_layers, sizeof(vl_llm_layer_state_t));
     if (!eng->states) { q4_vlocr_close(eng); return Q4_VLOCR_ERR_OOM; }
@@ -1643,7 +1703,8 @@ int q4_vlocr_smart_resize(uint32_t w, uint32_t h, uint32_t align,
             if (rh < a) rh = a;
         }
     }
-    if (rw > (double)Q4_VLOCR_MAX_IMG_DIM || rh > (double)Q4_VLOCR_MAX_IMG_DIM) {
+    if (rw > (double)Q4_VLOCR_MAX_IMG_DIM || rh > (double)Q4_VLOCR_MAX_IMG_DIM ||
+        (uint64_t)(uint32_t)rw * (uint64_t)(uint32_t)rh > (uint64_t)Q4_VLOCR_MAX_DECODED_PIXELS) {
         return Q4_VLOCR_ERR_FORMAT;
     }
     *out_w = (uint32_t)rw;
@@ -1667,7 +1728,9 @@ static inline uint8_t vl_clamp_u8(int v) {
 static int vl_rgba_to_resized_rgb(const uint8_t *rgba, uint32_t sw, uint32_t sh,
                                   uint8_t *dst_rgb, uint32_t dw, uint32_t dh) {
     /* First composite RGBA onto white background into RGB24 */
-    const size_t snpix = (size_t)sw * (size_t)sh;
+    const uint64_t snpix64 = (uint64_t)sw * (uint64_t)sh;
+    if (snpix64 > (uint64_t)SIZE_MAX / 3ULL) return Q4_VLOCR_ERR_OOM;
+    const size_t snpix = (size_t)snpix64;
     uint8_t *src_rgb = (uint8_t *)malloc(snpix * 3u);
     if (!src_rgb) return Q4_VLOCR_ERR_OOM;
     for (size_t i = 0u; i < snpix; i++) {
@@ -1690,6 +1753,10 @@ static int vl_rgba_to_resized_rgb(const uint8_t *rgba, uint32_t sw, uint32_t sh,
     }
 
     /* Separable Keys bicubic resize (horizontal then vertical, row-major cache-friendly) */
+    if ((uint64_t)sh * (uint64_t)dw > (uint64_t)SIZE_MAX / (3ULL * (uint64_t)sizeof(float))) {
+        free(src_rgb);
+        return Q4_VLOCR_ERR_OOM;
+    }
     float *tmp = (float *)malloc((size_t)sh * (size_t)dw * 3u * sizeof(float));
     int   *hx_idx = (int *)malloc((size_t)dw * 4u * sizeof(int));
     float *hx_w   = (float *)malloc((size_t)dw * 4u * sizeof(float));
@@ -1891,19 +1958,61 @@ int q4_vlocr_encode_rgba(q4_vlocr_engine_t *eng,
 
     const uint32_t min_px = eng->opts.override_min_pixels ? eng->opts.img_min_pixels
                           : (eng->opts.img_min_pixels ? eng->opts.img_min_pixels : h->img_min_pixels);
-    const uint32_t max_px = eng->opts.img_max_pixels ? eng->opts.img_max_pixels : h->img_max_pixels;
+    const uint32_t raw_max_px = eng->opts.img_max_pixels ? eng->opts.img_max_pixels : h->img_max_pixels;
+    if (min_px > Q4_VLOCR_MAX_DECODED_PIXELS ||
+        raw_max_px > Q4_VLOCR_MAX_DECODED_PIXELS ||
+        (raw_max_px > 0u && min_px > raw_max_px)) {
+        return Q4_VLOCR_ERR_ARG;
+    }
+    const uint32_t max_px = (raw_max_px > 0u) ? raw_max_px : Q4_VLOCR_MAX_DECODED_PIXELS;
 
     uint32_t rw = 0u, rh = 0u;
     int rc = q4_vlocr_smart_resize(width, height, align, min_px, max_px, &rw, &rh);
     if (rc != Q4_VLOCR_OK) return rc;
+    if (rw == 0u || rh == 0u || (rw % align) != 0u || (rh % align) != 0u ||
+        (uint64_t)rw * (uint64_t)rh > (uint64_t)Q4_VLOCR_MAX_DECODED_PIXELS) {
+        return Q4_VLOCR_ERR_FORMAT;
+    }
 
     const uint32_t pw = rw / P;
     const uint32_t ph = rh / P;
     const uint32_t nx = pw / 2u;
     const uint32_t ny = ph / 2u;
-    const uint32_t N  = pw * ph;
-    const uint32_t M  = nx * ny;
+    const uint64_t n64 = (uint64_t)pw * (uint64_t)ph;
+    const uint64_t m64 = (uint64_t)nx * (uint64_t)ny;
+    if (n64 == 0ULL || m64 == 0ULL ||
+        n64 > (uint64_t)Q4_VLOCR_MAX_VIT_TOKENS ||
+        m64 > (uint64_t)(Q4_VLOCR_MAX_VIT_TOKENS / 4u)) {
+        return Q4_VLOCR_ERR_OOM;
+    }
+    const uint32_t N  = (uint32_t)n64;
+    const uint32_t M  = (uint32_t)m64;
     const uint32_t K_still = 3u * P * P;
+
+    /* Fail-closed ViT token/scratch ceiling & 32-bit ILP32 size_t overflow guard */
+    {
+        const uint64_t b_res_rgb = (uint64_t)rw * (uint64_t)rh * 3ULL;
+        const uint64_t b_tmp_rsz = (uint64_t)height * (uint64_t)rw * 3ULL * (uint64_t)sizeof(float);
+        const uint64_t b_p_col   = n64 * (uint64_t)K_still * (uint64_t)sizeof(float);
+        const uint64_t b_w_still = (uint64_t)D * (uint64_t)K_still * (uint64_t)sizeof(float);
+        const uint64_t b_x       = n64 * (uint64_t)D * (uint64_t)sizeof(float);
+        const uint64_t b_qkv     = n64 * 3ULL * (uint64_t)D * (uint64_t)sizeof(float);
+        const uint64_t b_ffn     = n64 * (uint64_t)FFN * (uint64_t)sizeof(float);
+        const uint64_t b_m1      = m64 * (uint64_t)MH * (uint64_t)sizeof(float);
+        const uint64_t b_yout    = m64 * (uint64_t)DO * (uint64_t)sizeof(float);
+        const uint64_t b_rope    = n64 * (uint64_t)(HD / 2u) * (uint64_t)sizeof(float);
+        const uint64_t sz_max    = (uint64_t)SIZE_MAX;
+        if (b_res_rgb > sz_max || b_tmp_rsz > sz_max || b_p_col > sz_max ||
+            b_w_still > sz_max || b_x > sz_max || b_qkv > sz_max ||
+            b_ffn > sz_max || b_m1 > sz_max || b_yout > sz_max || b_rope > sz_max) {
+            return Q4_VLOCR_ERR_OOM;
+        }
+        const uint64_t tot_vit = b_res_rgb + b_tmp_rsz + b_p_col + b_w_still +
+                                 (b_x * 2ULL) + b_qkv + b_ffn + b_m1 + b_yout + (b_rope * 2ULL);
+        if (tot_vit > Q4_VLOCR_MAX_VIT_SCRATCH_BYTES) {
+            return Q4_VLOCR_ERR_OOM;
+        }
+    }
 
     /* Lazily mmap ONLY the ViT section [vit_data_off .. +vit_data_bytes) */
     vl_mmap_region_t vit_map;
@@ -5657,6 +5766,106 @@ static bool vl_emit_utf8_stream_chunks(const char *utf8, size_t len,
     return false;
 }
 
+static const char *vl_block_type_name(q4_vlocr_block_type_t bt);
+static bool        vl_sb_append_str(vl_strbuf_t *sb, const char *s);
+static bool        vl_sb_append_json_str(vl_strbuf_t *sb, const char *s);
+
+/* Remap per-strip grounded JSON blocks from strip-local [0, 1000) inside
+ * strip_rects[s] into full-page [0, 1000) and merge into ONE valid JSON array.
+ * Returns 1 if merged, 0 if strips are plain text (not grounded JSON), or < 0 on OOM. */
+static int vl_merge_grounded_json_strips(const char *const *strip_texts,
+                                         const q4_vlocr_rect_t *strip_rects,
+                                         uint32_t n_strips,
+                                         uint32_t page_w,
+                                         uint32_t page_h,
+                                         char **out_merged_json) {
+    *out_merged_json = NULL;
+    if (!strip_texts || !strip_rects || n_strips == 0u || page_w == 0u || page_h == 0u) {
+        return 0;
+    }
+
+    q4_vlocr_doc_t *docs = (q4_vlocr_doc_t *)calloc(n_strips, sizeof(*docs));
+    if (!docs) return Q4_VLOCR_ERR_OOM;
+
+    uint32_t json_strips = 0u;
+    bool non_json_found = false;
+    int err_rc = Q4_VLOCR_OK;
+
+    for (uint32_t s = 0u; s < n_strips; s++) {
+        const char *st = strip_texts[s];
+        if (!st) continue;
+        while (*st == ' ' || *st == '\t' || *st == '\r' || *st == '\n') st++;
+        if (*st == '\0') continue;
+
+        const uint32_t rw = (strip_rects[s].x1 > strip_rects[s].x0)
+                          ? (strip_rects[s].x1 - strip_rects[s].x0) : page_w;
+        const uint32_t rh = (strip_rects[s].y1 > strip_rects[s].y0)
+                          ? (strip_rects[s].y1 - strip_rects[s].y0) : page_h;
+        int jrc = q4_vlocr_parse_grounded_json_only(st, rw, rh, &docs[s]);
+        if (jrc < 0) {
+            err_rc = jrc;
+            break;
+        }
+        if (jrc == 0) {
+            non_json_found = true;
+            break;
+        }
+        json_strips++;
+    }
+
+    if (err_rc != Q4_VLOCR_OK || non_json_found || json_strips == 0u) {
+        for (uint32_t s = 0u; s < n_strips; s++) q4_vlocr_doc_free(&docs[s]);
+        free(docs);
+        return (err_rc != Q4_VLOCR_OK) ? err_rc : 0;
+    }
+
+    vl_strbuf_t sb = { NULL, 0u, 0u };
+    bool ok = vl_sb_append(&sb, "[", 1u);
+    uint32_t emitted = 0u;
+    const float inv_pw = 1000.0f / (float)page_w;
+    const float inv_ph = 1000.0f / (float)page_h;
+
+    for (uint32_t s = 0u; s < n_strips && ok; s++) {
+        const q4_vlocr_rect_t r = strip_rects[s];
+        const float rw = (r.x1 > r.x0) ? (float)(r.x1 - r.x0) : (float)page_w;
+        const float rh = (r.y1 > r.y0) ? (float)(r.y1 - r.y0) : (float)page_h;
+        for (uint32_t b = 0u; b < docs[s].n_blocks && ok; b++) {
+            const q4_vlocr_block_t *blk = &docs[s].blocks[b];
+            float rx0 = ((float)r.x0 + blk->bbox_norm[0] * 0.001f * rw) * inv_pw;
+            float ry0 = ((float)r.y0 + blk->bbox_norm[1] * 0.001f * rh) * inv_ph;
+            float rx1 = ((float)r.x0 + blk->bbox_norm[2] * 0.001f * rw) * inv_pw;
+            float ry1 = ((float)r.y0 + blk->bbox_norm[3] * 0.001f * rh) * inv_ph;
+            if (rx0 < 0.0f) rx0 = 0.0f; else if (rx0 > 1000.0f) rx0 = 1000.0f;
+            if (ry0 < 0.0f) ry0 = 0.0f; else if (ry0 > 1000.0f) ry0 = 1000.0f;
+            if (rx1 < rx0) rx1 = rx0;   else if (rx1 > 1000.0f) rx1 = 1000.0f;
+            if (ry1 < ry0) ry1 = ry0;   else if (ry1 > 1000.0f) ry1 = 1000.0f;
+
+            char hdr_buf[160];
+            if (emitted > 0u) ok = ok && vl_sb_append(&sb, ",", 1u);
+            snprintf(hdr_buf, sizeof(hdr_buf),
+                     "{\"bbox\":[%.1f,%.1f,%.1f,%.1f],\"type\":",
+                     (double)rx0, (double)ry0, (double)rx1, (double)ry1);
+            ok = ok && vl_sb_append_str(&sb, hdr_buf) &&
+                 vl_sb_append_json_str(&sb, vl_block_type_name(blk->type)) &&
+                 vl_sb_append_str(&sb, ",\"text\":") &&
+                 vl_sb_append_json_str(&sb, blk->raw_text ? blk->raw_text : "") &&
+                 vl_sb_append(&sb, "}", 1u);
+            emitted++;
+        }
+    }
+    ok = ok && vl_sb_append(&sb, "]", 1u);
+
+    for (uint32_t s = 0u; s < n_strips; s++) q4_vlocr_doc_free(&docs[s]);
+    free(docs);
+
+    if (!ok || !sb.data) {
+        free(sb.data);
+        return Q4_VLOCR_ERR_OOM;
+    }
+    *out_merged_json = sb.data;
+    return 1;
+}
+
 int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
                                   const uint8_t *rgba,
                                   uint32_t width,
@@ -5704,6 +5913,29 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
                                          prefix_tokens_opt, n_prefix,
                                          suffix_tokens_opt, n_suffix,
                                          gopts_opt, stream_cb, stream_user, out_res);
+            if (rc == Q4_VLOCR_OK && out_res->text && out_res->text[0]) {
+                q4_vlocr_rect_t sr;
+                sr.x0 = plan.page_crop_box.x0 + plan.strips[0].src_box.x0;
+                sr.y0 = plan.page_crop_box.y0 + plan.strips[0].src_box.y0;
+                sr.x1 = plan.page_crop_box.x0 + plan.strips[0].src_box.x1;
+                sr.y1 = plan.page_crop_box.y0 + plan.strips[0].src_box.y1;
+                if (sr.x0 > width)  sr.x0 = width;
+                if (sr.y0 > height) sr.y0 = height;
+                if (sr.x1 > width)  sr.x1 = width;
+                if (sr.y1 > height) sr.y1 = height;
+                if (sr.x0 > 0u || sr.y0 > 0u || sr.x1 < width || sr.y1 < height) {
+                    const char *tarr[1] = { out_res->text };
+                    char *remapped = NULL;
+                    int mrc = vl_merge_grounded_json_strips(tarr, &sr, 1u, width, height, &remapped);
+                    if (mrc == 1 && remapped) {
+                        free(out_res->text);
+                        out_res->text = remapped;
+                    } else if (mrc < 0) {
+                        q4_vlocr_result_free(out_res);
+                        rc = mrc;
+                    }
+                }
+            }
             q4_vlocr_mushaf_plan_free(&plan);
             return rc;
         }
@@ -5720,7 +5952,10 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
     }
 
     char **strip_texts = (char **)calloc(n_strips, sizeof(char *));
-    if (!strip_texts) {
+    q4_vlocr_rect_t *strip_rects = (q4_vlocr_rect_t *)calloc(n_strips, sizeof(*strip_rects));
+    if (!strip_texts || !strip_rects) {
+        free(strip_texts);
+        free(strip_rects);
         q4_vlocr_mushaf_plan_free(&plan);
         return Q4_VLOCR_ERR_OOM;
     }
@@ -5746,15 +5981,28 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
     for (uint32_t s = 0u; s < n_strips; s++) {
         const uint8_t *strip_rgba = NULL;
         uint32_t sw = 0u, sh = 0u;
+        q4_vlocr_rect_t srect;
         if (use_mushaf_pre) {
             strip_rgba = plan.strips[s].rgba;
             sw         = plan.strips[s].width;
             sh         = plan.strips[s].height;
+            srect.x0   = plan.page_crop_box.x0 + plan.strips[s].src_box.x0;
+            srect.y0   = plan.page_crop_box.y0 + plan.strips[s].src_box.y0;
+            srect.x1   = plan.page_crop_box.x0 + plan.strips[s].src_box.x1;
+            srect.y1   = plan.page_crop_box.y0 + plan.strips[s].src_box.y1;
+            if (srect.x0 > width)  srect.x0 = width;
+            if (srect.y0 > height) srect.y0 = height;
+            if (srect.x1 > width)  srect.x1 = width;
+            if (srect.y1 > height) srect.y1 = height;
         } else {
             const uint32_t y0 = fallback_strips[s].y0;
             sh = fallback_strips[s].y1 - y0;
             sw = width;
             strip_rgba = rgba + (size_t)y0 * (size_t)width * 4u;
+            srect.x0   = 0u;
+            srect.y0   = y0;
+            srect.x1   = width;
+            srect.y1   = fallback_strips[s].y1;
         }
 
         q4_vlocr_result_t sres;
@@ -5769,12 +6017,14 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
             q4_vlocr_result_free(&sres);
             for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
             free(strip_texts);
+            free(strip_rects);
             free(all_toks);
             q4_vlocr_mushaf_plan_free(&plan);
             return rc;
         }
 
         strip_texts[ran_strips] = sres.text;
+        strip_rects[ran_strips] = srect;
         sres.text = NULL;
         ran_strips++;
 
@@ -5783,6 +6033,7 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
                 q4_vlocr_result_free(&sres);
                 for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
                 free(strip_texts);
+                free(strip_rects);
                 free(all_toks);
                 q4_vlocr_mushaf_plan_free(&plan);
                 return Q4_VLOCR_ERR_OOM;
@@ -5795,6 +6046,7 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
                     q4_vlocr_result_free(&sres);
                     for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
                     free(strip_texts);
+                    free(strip_rects);
                     free(all_toks);
                     q4_vlocr_mushaf_plan_free(&plan);
                     return Q4_VLOCR_ERR_OOM;
@@ -5804,6 +6056,7 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
                     q4_vlocr_result_free(&sres);
                     for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
                     free(strip_texts);
+                    free(strip_rects);
                     free(all_toks);
                     q4_vlocr_mushaf_plan_free(&plan);
                     return Q4_VLOCR_ERR_OOM;
@@ -5837,30 +6090,40 @@ int q4_vlocr_recognize_tiled_rgba(q4_vlocr_engine_t *eng,
 
     q4_vlocr_mushaf_plan_free(&plan);
 
-    /* Stitch overlapping strip outputs with anchored Uthmani deduplication (ZERO dup lines!) */
+    /* If strips emitted grounded JSON arrays, remap per-strip bboxes into full-page
+     * [0, 1000) and merge into a single valid JSON array; otherwise run the anchored
+     * Uthmani overlap stitcher (preserving 100% of #219 MushafStripTiler behavior!). */
     char *final_text = NULL;
-    if ((so.flags & Q4_VLOCR_TILER_NO_STITCH) != 0u) {
-        vl_strbuf_t raw_join = { NULL, 0u, 0u };
-        for (uint32_t k = 0u; k < ran_strips; k++) {
-            if (strip_texts[k] && strip_texts[k][0]) {
-                if (raw_join.len > 0u && !vl_sb_append(&raw_join, "\n", 1u)) {
-                    free(raw_join.data); rc = Q4_VLOCR_ERR_OOM; break;
-                }
-                if (!vl_sb_append(&raw_join, strip_texts[k], strlen(strip_texts[k]))) {
-                    free(raw_join.data); rc = Q4_VLOCR_ERR_OOM; break;
+    int jmerge_rc = vl_merge_grounded_json_strips((const char *const *)strip_texts,
+                                                  strip_rects, ran_strips,
+                                                  width, height, &final_text);
+    if (jmerge_rc < 0) {
+        rc = jmerge_rc;
+    } else if (jmerge_rc == 0) {
+        if ((so.flags & Q4_VLOCR_TILER_NO_STITCH) != 0u) {
+            vl_strbuf_t raw_join = { NULL, 0u, 0u };
+            for (uint32_t k = 0u; k < ran_strips; k++) {
+                if (strip_texts[k] && strip_texts[k][0]) {
+                    if (raw_join.len > 0u && !vl_sb_append(&raw_join, "\n", 1u)) {
+                        free(raw_join.data); rc = Q4_VLOCR_ERR_OOM; break;
+                    }
+                    if (!vl_sb_append(&raw_join, strip_texts[k], strlen(strip_texts[k]))) {
+                        free(raw_join.data); rc = Q4_VLOCR_ERR_OOM; break;
+                    }
                 }
             }
+            if (rc == Q4_VLOCR_OK) {
+                final_text = raw_join.data ? raw_join.data : (char *)calloc(1u, 1u);
+                if (!final_text) rc = Q4_VLOCR_ERR_OOM;
+            }
+        } else {
+            rc = q4_vlocr_stitch_strip_texts((const char *const *)strip_texts, ran_strips, NULL, &final_text);
         }
-        if (rc == Q4_VLOCR_OK) {
-            final_text = raw_join.data ? raw_join.data : (char *)calloc(1u, 1u);
-            if (!final_text) rc = Q4_VLOCR_ERR_OOM;
-        }
-    } else {
-        rc = q4_vlocr_stitch_strip_texts((const char *const *)strip_texts, ran_strips, NULL, &final_text);
     }
 
     for (uint32_t k = 0u; k < ran_strips; k++) free(strip_texts[k]);
     free(strip_texts);
+    free(strip_rects);
 
     if (rc != Q4_VLOCR_OK) {
         free(all_toks);
@@ -5961,7 +6224,8 @@ int q4_vlocr_probe_file_magic(const char *path, q4_vlocr_container_kind_t *out_k
     if (out_kind) *out_kind = Q4_VLOCR_CONTAINER_UNKNOWN;
     if (!path || !path[0] || !out_kind) return Q4_VLOCR_ERR_ARG;
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    /* Reject symlinks (O_NOFOLLOW) and prevent indefinite FIFO hangs (O_NONBLOCK) */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return Q4_VLOCR_ERR_IO;
 
     struct stat st;
@@ -6048,7 +6312,7 @@ void q4_vlocr_strip_opts_for_page(const q4_vlocr_header_t *hdr_opt,
         if (force_tile && aspect_h >= (uint64_t)height) {
             aspect_h = ((uint64_t)height + 1ULL) / 2ULL;
         }
-        uint64_t target_h = (budget_h > 0ULL && budget_h < aspect_h) ? budget_h : aspect_h;
+        uint64_t target_h = (budget_h < aspect_h) ? budget_h : aspect_h;
         if (target_h < (uint64_t)min_strip_h) target_h = (uint64_t)min_strip_h;
         if (target_h >= (uint64_t)height) target_h = (uint64_t)height - 1ULL;
         if (target_h < 8ULL) target_h = 8ULL;

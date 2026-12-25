@@ -1005,21 +1005,34 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
     uint8_t       *tmp_rgba       = NULL;
     uint8_t       *tmp_rgb        = NULL;
 
-    if (is_jpeg_magic(img_bytes, img_len)) {
+    const bool raw_dims_ok = (w > 0u && h > 0u && w <= Q4_PDF_MAX_DIM && h <= Q4_PDF_MAX_DIM &&
+                              (uint64_t)w * (uint64_t)h <= (uint64_t)Q4_PDF_MAX_PIXELS);
+    /* Skip JPEG/PNG magic sniffing when img_len matches exact raw RGBA byte length
+     * so warm parchment #FFD8xx top-left pixels never misclassify as JPEG! */
+    const bool is_exact_raw_rgba = raw_dims_ok &&
+                                   ((uint64_t)img_len == (uint64_t)w * (uint64_t)h * 4ULL);
+    bool handled_encoded = false;
+
+    if (!is_exact_raw_rgba && is_jpeg_magic(img_bytes, img_len)) {
         uint32_t jw = 0u, jh = 0u, jnc = 0u;
         int jrc = q4_ocr_parse_jpeg_header(img_bytes, img_len, &jw, &jh, &jnc);
-        if (jrc != Q4_OCR_OK) return jrc;
-        w = (w > 0u) ? w : jw;
-        h = (h > 0u) ? h : jh;
-        if (w != jw || h != jh) { w = jw; h = jh; }
-        color_space    = (jnc == 1u) ? "/DeviceGray" : ((jnc == 4u) ? "/DeviceCMYK" : "/DeviceRGB");
-        if (jnc == 4u && jpeg_cmyk_needs_invert_decode(img_bytes, img_len)) {
-            decode_entry = " /Decode [1 0 1 0 1 0 1 0]";
+        if (jrc == Q4_OCR_OK) {
+            w = jw;
+            h = jh;
+            color_space    = (jnc == 1u) ? "/DeviceGray" : ((jnc == 4u) ? "/DeviceCMYK" : "/DeviceRGB");
+            if (jnc == 4u && jpeg_cmyk_needs_invert_decode(img_bytes, img_len)) {
+                decode_entry = " /Decode [1 0 1 0 1 0 1 0]";
+            }
+            img_filter     = "/DCTDecode";
+            img_stream_ptr = img_bytes;
+            img_stream_len = img_len;
+            handled_encoded = true;
+        } else if (!(raw_dims_ok &&
+                     ((uint64_t)img_len == (uint64_t)w * (uint64_t)h * 3ULL ||
+                      (uint64_t)img_len == (uint64_t)w * (uint64_t)h))) {
+            return jrc;
         }
-        img_filter     = "/DCTDecode";
-        img_stream_ptr = img_bytes;
-        img_stream_len = img_len;
-    } else if (is_png_magic(img_bytes, img_len)) {
+    } else if (!is_exact_raw_rgba && is_png_magic(img_bytes, img_len)) {
         uint32_t pw = 0u, ph = 0u;
         int prc = q4_ocr_decode_png_mem(img_bytes, img_len, &tmp_rgba, &pw, &ph);
         if (prc != Q4_OCR_OK || !tmp_rgba) return (prc != Q4_OCR_OK) ? prc : Q4_OCR_ERR_FORMAT;
@@ -1045,14 +1058,16 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
         if (zrc != Q4_OCR_OK) { pbuf_free(&img_flate); return zrc; }
         img_stream_ptr = img_flate.data;
         img_stream_len = img_flate.len;
-    } else {
+        handled_encoded = true;
+    }
+
+    if (!handled_encoded) {
         /* Raw pixel buffer: require valid explicit dimensions and exact byte size */
-        if (w == 0u || h == 0u || w > Q4_PDF_MAX_DIM || h > Q4_PDF_MAX_DIM ||
-            (uint64_t)w * (uint64_t)h > (uint64_t)Q4_PDF_MAX_PIXELS) {
+        if (!raw_dims_ok) {
             return Q4_OCR_ERR_ARG;
         }
         const uint64_t npix = (uint64_t)w * (uint64_t)h;
-        if (img_len == (size_t)(npix * 4ULL)) {
+        if ((uint64_t)img_len == npix * 4ULL) {
             tmp_rgb = (uint8_t *)malloc((size_t)(npix * 3ULL));
             if (!tmp_rgb) return Q4_OCR_ERR_OOM;
             for (size_t i = 0u; i < (size_t)npix; i++) {
@@ -1065,10 +1080,10 @@ int q4_ocr_export_searchable_pdf(const q4_ocr_page_result_t *res,
             int zrc = pdf_zlib_compress(tmp_rgb, (size_t)(npix * 3ULL), 3u, &img_flate);
             free(tmp_rgb); tmp_rgb = NULL;
             if (zrc != Q4_OCR_OK) { pbuf_free(&img_flate); return zrc; }
-        } else if (img_len == (size_t)(npix * 3ULL)) {
+        } else if ((uint64_t)img_len == npix * 3ULL) {
             int zrc = pdf_zlib_compress(img_bytes, img_len, 3u, &img_flate);
             if (zrc != Q4_OCR_OK) { pbuf_free(&img_flate); return zrc; }
-        } else if (img_len == (size_t)npix) {
+        } else if ((uint64_t)img_len == npix) {
             int zrc = pdf_zlib_compress(img_bytes, img_len, 1u, &img_flate);
             if (zrc != Q4_OCR_OK) { pbuf_free(&img_flate); return zrc; }
             color_space = "/DeviceGray";
@@ -1899,123 +1914,189 @@ static void vlocr_json_skip_value(const char *s, size_t len, size_t *pos) {
 }
 
 static int vlocr_try_parse_json_blocks(const char *s, size_t len, q4_vlocr_doc_t *doc, uint32_t *cap) {
-    /* Locate first '[' or '{' (skipping optional ```json markdown fences!) */
+    /* Iterate across one or more consecutive whitespace/fence-separated JSON arrays
+     * or wrapper objects (e.g., multi-strip Mushaf grounded outputs "[...]\n[...]"). */
     size_t pos = 0u;
-    vlocr_skip_ws(s, len, &pos);
-    if (pos + 3u <= len && memcmp(s + pos, "```", 3u) == 0) {
-        while (pos < len && s[pos] != '\n') pos++;
-        vlocr_skip_ws(s, len, &pos);
-    }
-    if (pos >= len || (s[pos] != '[' && s[pos] != '{')) return 0;
-
-    /* If top-level object wraps "blocks"/"elements"/"items", step into its array */
-    if (s[pos] == '{') {
-        size_t save = pos;
-        pos++;
-        vlocr_skip_ws(s, len, &pos);
-        bool entered_arr = false;
-        while (pos < len && s[pos] == '"') {
-            char *k = NULL;
-            if (!vlocr_json_parse_string(s, len, &pos, &k)) break;
-            vlocr_skip_ws(s, len, &pos);
-            if (pos < len && s[pos] == ':') pos++;
-            vlocr_skip_ws(s, len, &pos);
-            if ((strcmp(k, "blocks") == 0 || strcmp(k, "elements") == 0 ||
-                 strcmp(k, "items") == 0 || strcmp(k, "layout") == 0) &&
-                pos < len && s[pos] == '[') {
-                free(k);
-                entered_arr = true;
-                break;
-            }
-            free(k);
-            size_t before = pos;
-            vlocr_json_skip_value(s, len, &pos);
-            if (pos == before) break;
-            vlocr_skip_ws(s, len, &pos);
-            if (pos < len && s[pos] == ',') { pos++; vlocr_skip_ws(s, len, &pos); }
-        }
-        if (!entered_arr) pos = save;
-    }
-
-    if (pos >= len || s[pos] != '[') return 0;
-    pos++; /* skip '[' */
     uint32_t parsed = 0u;
 
     while (pos < len) {
+        const size_t iter_start = pos;
         vlocr_skip_ws(s, len, &pos);
-        if (pos >= len || s[pos] == ']') break;
-        if (s[pos] != '{') break;
-        pos++; /* skip '{' */
+        if (pos >= len) break;
 
-        float bbox[4] = { 0.0f, 0.0f, 1000.0f, 1000.0f };
-        bool  has_bbox = false;
-        char *text_val = NULL;
-        char *type_val = NULL;
+        /* Skip optional markdown code fences (```json or closing ```) */
+        if (pos + 3u <= len && memcmp(s + pos, "```", 3u) == 0) {
+            pos += 3u;
+            while (pos < len && s[pos] != '\n') pos++;
+            continue;
+        }
+        if (s[pos] != '[' && s[pos] != '{') break;
+
+        bool in_wrapper_obj = false;
+        if (s[pos] == '{') {
+            const size_t save = pos;
+            pos++;
+            vlocr_skip_ws(s, len, &pos);
+            bool entered_arr = false;
+            while (pos < len && s[pos] == '"') {
+                char *k = NULL;
+                if (!vlocr_json_parse_string(s, len, &pos, &k)) break;
+                vlocr_skip_ws(s, len, &pos);
+                if (pos < len && s[pos] == ':') pos++;
+                vlocr_skip_ws(s, len, &pos);
+                if ((strcmp(k, "blocks") == 0 || strcmp(k, "elements") == 0 ||
+                     strcmp(k, "items") == 0 || strcmp(k, "layout") == 0) &&
+                    pos < len && s[pos] == '[') {
+                    free(k);
+                    entered_arr = true;
+                    break;
+                }
+                free(k);
+                const size_t before = pos;
+                vlocr_json_skip_value(s, len, &pos);
+                if (pos == before) break;
+                vlocr_skip_ws(s, len, &pos);
+                if (pos < len && s[pos] == ',') { pos++; vlocr_skip_ws(s, len, &pos); }
+            }
+            if (!entered_arr) {
+                pos = save;
+                break;
+            }
+            in_wrapper_obj = true;
+        }
+
+        if (pos >= len || s[pos] != '[') break;
+        pos++; /* skip '[' */
+        bool saw_close = false;
 
         while (pos < len) {
             vlocr_skip_ws(s, len, &pos);
-            if (pos >= len || s[pos] == '}') { if (pos < len) pos++; break; }
-            if (s[pos] != '"') break;
-            size_t field_start = pos;
-            char *key = NULL;
-            if (!vlocr_json_parse_string(s, len, &pos, &key)) break;
-            vlocr_skip_ws(s, len, &pos);
-            if (pos < len && s[pos] == ':') pos++;
-            vlocr_skip_ws(s, len, &pos);
-
-            if (strcmp(key, "bbox") == 0 || strcmp(key, "bbox_2d") == 0 ||
-                strcmp(key, "box") == 0 || strcmp(key, "box_2d") == 0) {
-                const size_t vpos = pos;
-                if (vlocr_parse_bbox4(s, len, &pos, bbox)) {
-                    has_bbox = true;
-                } else {
-                    pos = vpos;
-                    vlocr_json_skip_value(s, len, &pos);
-                }
-            } else if (strcmp(key, "text") == 0 || strcmp(key, "content") == 0 ||
-                       strcmp(key, "markdown") == 0 || strcmp(key, "html") == 0) {
-                const size_t vpos = pos;
-                char *val = NULL;
-                if (vlocr_json_parse_string(s, len, &pos, &val)) {
-                    free(text_val);
-                    text_val = val;
-                } else {
-                    pos = vpos;
-                    vlocr_json_skip_value(s, len, &pos);
-                }
-            } else if (strcmp(key, "type") == 0 || strcmp(key, "category") == 0 ||
-                       strcmp(key, "label") == 0) {
-                const size_t vpos = pos;
-                char *val = NULL;
-                if (vlocr_json_parse_string(s, len, &pos, &val)) {
-                    free(type_val);
-                    type_val = val;
-                } else {
-                    pos = vpos;
-                    vlocr_json_skip_value(s, len, &pos);
-                }
-            } else {
-                vlocr_json_skip_value(s, len, &pos);
+            if (pos >= len) break;
+            if (s[pos] == ']') {
+                pos++;
+                saw_close = true;
+                break;
             }
-            free(key);
-            if (pos <= field_start) break;
+            if (s[pos] != '{') break;
+            pos++; /* skip '{' */
+
+            float bbox[4] = { 0.0f, 0.0f, 1000.0f, 1000.0f };
+            bool  has_bbox = false;
+            char *text_val = NULL;
+            char *type_val = NULL;
+
+            while (pos < len) {
+                vlocr_skip_ws(s, len, &pos);
+                if (pos >= len || s[pos] == '}') { if (pos < len) pos++; break; }
+                if (s[pos] != '"') break;
+                const size_t field_start = pos;
+                char *key = NULL;
+                if (!vlocr_json_parse_string(s, len, &pos, &key)) break;
+                vlocr_skip_ws(s, len, &pos);
+                if (pos < len && s[pos] == ':') pos++;
+                vlocr_skip_ws(s, len, &pos);
+
+                if (strcmp(key, "bbox") == 0 || strcmp(key, "bbox_2d") == 0 ||
+                    strcmp(key, "box") == 0 || strcmp(key, "box_2d") == 0) {
+                    const size_t vpos = pos;
+                    if (vlocr_parse_bbox4(s, len, &pos, bbox)) {
+                        has_bbox = true;
+                    } else {
+                        pos = vpos;
+                        vlocr_json_skip_value(s, len, &pos);
+                    }
+                } else if (strcmp(key, "text") == 0 || strcmp(key, "content") == 0 ||
+                           strcmp(key, "markdown") == 0 || strcmp(key, "html") == 0) {
+                    const size_t vpos = pos;
+                    char *val = NULL;
+                    if (vlocr_json_parse_string(s, len, &pos, &val)) {
+                        free(text_val);
+                        text_val = val;
+                    } else {
+                        pos = vpos;
+                        vlocr_json_skip_value(s, len, &pos);
+                    }
+                } else if (strcmp(key, "type") == 0 || strcmp(key, "category") == 0 ||
+                           strcmp(key, "label") == 0) {
+                    const size_t vpos = pos;
+                    char *val = NULL;
+                    if (vlocr_json_parse_string(s, len, &pos, &val)) {
+                        free(type_val);
+                        type_val = val;
+                    } else {
+                        pos = vpos;
+                        vlocr_json_skip_value(s, len, &pos);
+                    }
+                } else {
+                    vlocr_json_skip_value(s, len, &pos);
+                }
+                free(key);
+                if (pos <= field_start) break;
+                vlocr_skip_ws(s, len, &pos);
+                if (pos < len && s[pos] == ',') pos++;
+            }
+
+            if (text_val && text_val[0] && has_bbox) {
+                const q4_vlocr_block_type_t bt = vlocr_classify_type(type_val, text_val);
+                int rc = vlocr_doc_push_block(doc, cap, bt, bbox, text_val);
+                if (rc != Q4_OCR_OK) { free(text_val); free(type_val); return rc; }
+                parsed++;
+            }
+            free(text_val);
+            free(type_val);
+
             vlocr_skip_ws(s, len, &pos);
             if (pos < len && s[pos] == ',') pos++;
         }
 
-        if (text_val && text_val[0] && has_bbox) {
-            const q4_vlocr_block_type_t bt = vlocr_classify_type(type_val, text_val);
-            int rc = vlocr_doc_push_block(doc, cap, bt, bbox, text_val);
-            if (rc != Q4_OCR_OK) { free(text_val); free(type_val); return rc; }
-            parsed++;
-        }
-        free(text_val);
-        free(type_val);
+        if (!saw_close) break;
 
-        vlocr_skip_ws(s, len, &pos);
-        if (pos < len && s[pos] == ',') pos++;
+        if (in_wrapper_obj) {
+            while (pos < len) {
+                vlocr_skip_ws(s, len, &pos);
+                if (pos >= len) break;
+                if (s[pos] == '}') { pos++; break; }
+                if (s[pos] == ',') { pos++; continue; }
+                if (s[pos] == '"') {
+                    char *k = NULL;
+                    if (!vlocr_json_parse_string(s, len, &pos, &k)) break;
+                    free(k);
+                    vlocr_skip_ws(s, len, &pos);
+                    if (pos < len && s[pos] == ':') pos++;
+                    const size_t before = pos;
+                    vlocr_json_skip_value(s, len, &pos);
+                    if (pos == before) break;
+                } else {
+                    break;
+                }
+            }
+        }
+        if (pos <= iter_start) break;
     }
     return (parsed > 0u) ? 1 : 0;
+}
+
+int q4_vlocr_parse_grounded_json_only(const char *vlm_output_utf8,
+                                      uint32_t page_w,
+                                      uint32_t page_h,
+                                      q4_vlocr_doc_t *out_doc) {
+    if (out_doc) memset(out_doc, 0, sizeof(*out_doc));
+    if (!vlm_output_utf8 || !out_doc || page_w == 0u || page_h == 0u ||
+        page_w > Q4_PDF_MAX_DIM || page_h > Q4_PDF_MAX_DIM) {
+        return Q4_OCR_ERR_ARG;
+    }
+    out_doc->page_w = page_w;
+    out_doc->page_h = page_h;
+    const size_t len = strlen(vlm_output_utf8);
+    if (len == 0u) return 0;
+
+    uint32_t cap = 0u;
+    int jrc = vlocr_try_parse_json_blocks(vlm_output_utf8, len, out_doc, &cap);
+    if (jrc <= 0) {
+        q4_vlocr_doc_free(out_doc);
+        return jrc;
+    }
+    return 1;
 }
 
 int q4_vlocr_parse_grounded_output(const char *vlm_output_utf8,

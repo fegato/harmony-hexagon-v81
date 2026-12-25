@@ -40,6 +40,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define OCR_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "HarmonyOCR", __VA_ARGS__)
+#else
+#define OCR_LOGE(...) ((void)0)
+#endif
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
 #elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
@@ -92,8 +99,15 @@ static size_t jni_utf8_next_valid(const uint8_t *s, size_t len, size_t pos, uint
     return 1u;
 }
 
+static void jni_clear_pending_exception(JNIEnv *env) {
+    if (env && (*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+}
+
 static jstring jni_new_string_utf8(JNIEnv *env, const char *utf8) {
     if (!env) return NULL;
+    if ((*env)->ExceptionCheck(env)) return NULL;
     if (!utf8 || !utf8[0]) {
         const jchar empty = 0;
         return (*env)->NewString(env, &empty, 0);
@@ -127,10 +141,18 @@ static jstring jni_new_string_utf8(JNIEnv *env, const char *utf8) {
  * so non-BMP paths (e.g. emoji directory names) are valid POSIX UTF-8 instead of CESU-8. */
 static char *jni_get_string_utf8(JNIEnv *env, jstring jstr) {
     if (!env || !jstr) return NULL;
+    if ((*env)->ExceptionCheck(env)) return NULL;
     const jsize u16_len = (*env)->GetStringLength(env, jstr);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return NULL;
+    }
     if (u16_len < 0) return NULL;
     const jchar *u16 = (*env)->GetStringChars(env, jstr, NULL);
-    if (!u16) return NULL;
+    if (!u16) {
+        jni_clear_pending_exception(env);
+        return NULL;
+    }
 
     const size_t n = (size_t)u16_len;
     if (n > ((size_t)-1 - 1u) / 3u) {
@@ -383,10 +405,15 @@ static jlong jni_open_auto_dispatch(const char *path,
                                     bool explicit_ex,
                                     bool force_vlocr_only,
                                     bool verify_crc32) {
-    if (!path || !path[0]) return (jlong)0;
+    if (!path || !path[0]) {
+        OCR_LOGE("OCR open failed: empty model path");
+        return (jlong)0;
+    }
 
     q4_vlocr_container_kind_t kind = Q4_VLOCR_CONTAINER_UNKNOWN;
-    if (q4_vlocr_probe_file_magic(path, &kind) != Q4_VLOCR_OK) {
+    const int probe_rc = q4_vlocr_probe_file_magic(path, &kind);
+    if (probe_rc != Q4_VLOCR_OK) {
+        OCR_LOGE("OCR open failed: probe magic error (rc=%d) for '%s'", probe_rc, path);
         return (jlong)0;
     }
 
@@ -400,11 +427,16 @@ static jlong jni_open_auto_dispatch(const char *path,
         vopts.verify_tensor_crc32 = verify_crc32;
 
         q4_vlocr_engine_t *veng = NULL;
-        if (q4_vlocr_open(path, &vopts, &veng) != Q4_VLOCR_OK || !veng) {
+        const int vrc = q4_vlocr_open(path, &vopts, &veng);
+        if (vrc != Q4_VLOCR_OK || !veng) {
+            OCR_LOGE("Q4VLOCR open failed (rc=%d, verify_crc32=%d) for '%s'",
+                     vrc, verify_crc32 ? 1 : 0, path);
             return (jlong)0;
         }
         jlong hid = ocr_slot_register(Q4_VLOCR_CONTAINER_VLOCR, NULL, veng);
         if (hid == 0) {
+            OCR_LOGE("Q4VLOCR open failed: JNI handle registry full (%u slots)",
+                     (unsigned int)OCR_JNI_MAX_HANDLES);
             q4_vlocr_close(veng);
             return (jlong)0;
         }
@@ -412,6 +444,8 @@ static jlong jni_open_auto_dispatch(const char *path,
     }
 
     if (force_vlocr_only || kind != Q4_VLOCR_CONTAINER_WARAQA) {
+        OCR_LOGE("OCR open failed: unsupported container kind=%d (vlocr_only=%d) for '%s'",
+                 (int)kind, force_vlocr_only ? 1 : 0, path);
         return (jlong)0;
     }
 
@@ -419,11 +453,16 @@ static jlong jni_open_auto_dispatch(const char *path,
     q4_ocr_resolve_jni_opts((int32_t)numThreads, dsp_dir_opt, explicit_ex, &opts);
 
     q4_ocr_engine_t *eng = NULL;
-    if (q4_ocr_init_ex(path, &opts, &eng) != Q4_OCR_OK || !eng) {
+    const int orc = q4_ocr_init_ex(path, &opts, &eng);
+    if (orc != Q4_OCR_OK || !eng) {
+        OCR_LOGE("Waraqa OCR init failed (rc=%d, threads=%d, dsp_mode=%d) for '%s'",
+                 orc, (int)numThreads, (int)opts.dsp_mode, path);
         return (jlong)0;
     }
     jlong hid = ocr_slot_register(Q4_VLOCR_CONTAINER_WARAQA, eng, NULL);
     if (hid == 0) {
+        OCR_LOGE("Waraqa OCR init failed: JNI handle registry full (%u slots)",
+                 (unsigned int)OCR_JNI_MAX_HANDLES);
         q4_ocr_destroy(eng);
         return (jlong)0;
     }
@@ -447,9 +486,10 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     jclass local_cls = (*env)->FindClass(env, "com/harmony/qwen4/ocr/WaraqaNativeBridge");
     if (local_cls) {
         cached_ref = (jclass)(*env)->NewGlobalRef(env, local_cls);
+        if (!cached_ref) jni_clear_pending_exception(env);
         (*env)->DeleteLocalRef(env, local_cls);
-    } else if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
+    } else {
+        jni_clear_pending_exception(env);
     }
 
     pthread_mutex_lock(&g_ocr_jni_mu);
@@ -491,9 +531,15 @@ JNIEXPORT jlong JNICALL
 Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInit(
     JNIEnv *env, jclass clazz, jstring q4ocrPath, jint numThreads) {
     (void)clazz;
-    if (!env || !q4ocrPath) return (jlong)0;
+    if (!env || !q4ocrPath) {
+        OCR_LOGE("nativeInit failed: null env or q4ocrPath");
+        return (jlong)0;
+    }
     char *path = jni_get_string_utf8(env, q4ocrPath);
-    if (!path) return (jlong)0;
+    if (!path) {
+        OCR_LOGE("nativeInit failed: unable to decode q4ocrPath jstring");
+        return (jlong)0;
+    }
 
     jlong hid = jni_open_auto_dispatch(path, numThreads, NULL, false, false, false);
     free(path);
@@ -504,14 +550,21 @@ JNIEXPORT jlong JNICALL
 Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeInitEx(
     JNIEnv *env, jclass clazz, jstring q4ocrPath, jint numThreads, jstring dspLibDir) {
     (void)clazz;
-    if (!env || !q4ocrPath) return (jlong)0;
+    if (!env || !q4ocrPath) {
+        OCR_LOGE("nativeInitEx failed: null env or q4ocrPath");
+        return (jlong)0;
+    }
     char *path = jni_get_string_utf8(env, q4ocrPath);
-    if (!path) return (jlong)0;
+    if (!path) {
+        OCR_LOGE("nativeInitEx failed: unable to decode q4ocrPath jstring");
+        return (jlong)0;
+    }
 
     char *dsp_dir = NULL;
     if (dspLibDir) {
         dsp_dir = jni_get_string_utf8(env, dspLibDir);
         if (!dsp_dir) {
+            OCR_LOGE("nativeInitEx failed: unable to decode dspLibDir jstring");
             free(path);
             return (jlong)0;
         }
@@ -551,6 +604,7 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizePageRgba(
 
     jbyte *ptr = (*env)->GetByteArrayElements(env, rgbaBytes, NULL);
     if (!ptr) {
+        jni_clear_pending_exception(env);
         ocr_slot_release(slot);
         return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"oom\"}");
     }
@@ -618,6 +672,7 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeRecognizeLineRgba(
 
     jbyte *ptr = (*env)->GetByteArrayElements(env, rgbaBytes, NULL);
     if (!ptr) {
+        jni_clear_pending_exception(env);
         ocr_slot_release(slot);
         return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"elapsed_ms\":0.0,\"backend\":\"\",\"error\":\"oom\"}");
     }
@@ -704,6 +759,7 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeExportSearchablePdf(
 
     jbyte *ptr = (*env)->GetByteArrayElements(env, imageBytes, NULL);
     if (!ptr) {
+        jni_clear_pending_exception(env);
         ocr_slot_release(slot);
         free(out_path);
         return (jint)Q4_OCR_ERR_OOM;
@@ -789,9 +845,15 @@ JNIEXPORT jlong JNICALL
 Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrOpen(
     JNIEnv *env, jclass clazz, jstring q4vlocrPath, jint numThreads, jboolean verifyCrc32) {
     (void)clazz;
-    if (!env || !q4vlocrPath) return (jlong)0;
+    if (!env || !q4vlocrPath) {
+        OCR_LOGE("nativeVlocrOpen failed: null env or q4vlocrPath");
+        return (jlong)0;
+    }
     char *path = jni_get_string_utf8(env, q4vlocrPath);
-    if (!path) return (jlong)0;
+    if (!path) {
+        OCR_LOGE("nativeVlocrOpen failed: unable to decode q4vlocrPath jstring");
+        return (jlong)0;
+    }
 
     jlong hid = jni_open_auto_dispatch(path, numThreads, NULL, false, true,
                                        (verifyCrc32 != JNI_FALSE));
@@ -824,6 +886,7 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeRgba(
 
     jbyte *ptr = (*env)->GetByteArrayElements(env, rgbaBytes, NULL);
     if (!ptr) {
+        jni_clear_pending_exception(env);
         ocr_slot_release(slot);
         return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"oom\"}");
     }
@@ -868,6 +931,7 @@ Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeTiledRgba(
 
     jbyte *ptr = (*env)->GetByteArrayElements(env, rgbaBytes, NULL);
     if (!ptr) {
+        jni_clear_pending_exception(env);
         ocr_slot_release(slot);
         return jni_new_string_utf8(env, "{\"text\":\"\",\"lines\":[],\"blocks\":[],\"elapsed_ms\":0.0,\"backend\":\"q4vlocr\",\"error\":\"oom\"}");
     }
