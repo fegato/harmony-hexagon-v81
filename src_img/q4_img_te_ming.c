@@ -25,6 +25,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -960,6 +961,80 @@ void q4_img_ming_build_t_scale_pos_ids(uint32_t n_prompt,
     }
 }
 
+/* Precompute 3D video_rope cos/sin table [n_tok, max_f] ONCE across all 20 MLLM layers! */
+static void te_build_video_rope_table(const float *pos_thw,
+                                      uint32_t n_tok,
+                                      uint32_t rot_dim,
+                                      float rope_theta,
+                                      float *cos_out,
+                                      float *sin_out) {
+    const uint32_t half_r  = rot_dim / 2u;
+    const uint32_t t_dims  = half_r / 4u;
+    const uint32_t hw_dims = half_r - t_dims;
+    const double   log_th  = log((double)rope_theta);
+    const uint32_t max_f   = (half_r <= 64u) ? half_r : 64u;
+    double inv_freq[64];
+    for (uint32_t j = 0u; j < max_f; j++) {
+        inv_freq[j] = exp(-log_th * ((double)(2u * j) / (double)rot_dim));
+    }
+    for (uint32_t t = 0u; t < n_tok; t++) {
+        const double pt = (double)pos_thw[(size_t)t * 3u + 0u];
+        const double ph = (double)pos_thw[(size_t)t * 3u + 1u];
+        const double pw = (double)pos_thw[(size_t)t * 3u + 2u];
+        float *cr = cos_out + (size_t)t * max_f;
+        float *sr = sin_out + (size_t)t * max_f;
+        for (uint32_t j = 0u; j < max_f; j++) {
+            const double p_axis = (j < hw_dims) ? (((j & 1u) == 0u) ? ph : pw) : pt;
+            const double ang = p_axis * inv_freq[j];
+            cr[j] = (float)cos(ang);
+            sr[j] = (float)sin(ang);
+        }
+    }
+}
+
+typedef struct te_vrope_apply_job {
+    float       *x;
+    const float *cos_tab;
+    const float *sin_tab;
+    uint32_t     n_tok;
+    uint32_t     n_heads;
+    uint32_t     head_dim;
+    uint32_t     half_r;
+    uint32_t     max_f;
+} te_vrope_apply_job_t;
+
+static void te_vrope_apply_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const te_vrope_apply_job_t *j = (const te_vrope_apply_job_t *)arg;
+    const uint32_t t0 = (uint32_t)(((uint64_t)j->n_tok * tid) / nt);
+    const uint32_t t1 = (uint32_t)(((uint64_t)j->n_tok * (tid + 1u)) / nt);
+    for (uint32_t t = t0; t < t1; t++) {
+        const float *cr = j->cos_tab + (size_t)t * j->max_f;
+        const float *sr = j->sin_tab + (size_t)t * j->max_f;
+        for (uint32_t h = 0u; h < j->n_heads; h++) {
+            float *vec = j->x + ((size_t)t * j->n_heads + h) * j->head_dim;
+            for (uint32_t k = 0u; k < j->max_f; k++) {
+                const float x0 = vec[k];
+                const float x1 = vec[k + j->half_r];
+                vec[k]             = x0 * cr[k] - x1 * sr[k];
+                vec[k + j->half_r] = x1 * cr[k] + x0 * sr[k];
+            }
+        }
+    }
+}
+
+static void te_apply_video_rope_table(float *x,
+                                      const float *cos_tab,
+                                      const float *sin_tab,
+                                      uint32_t n_tok,
+                                      uint32_t n_heads,
+                                      uint32_t head_dim,
+                                      uint32_t rot_dim) {
+    const uint32_t half_r = rot_dim / 2u;
+    const uint32_t max_f  = (half_r <= 64u) ? half_r : 64u;
+    te_vrope_apply_job_t job = { x, cos_tab, sin_tab, n_tok, n_heads, head_dim, half_r, max_f };
+    q4_img_parallel_run((n_tok >= 32u) ? 8u : 1u, te_vrope_apply_worker, &job);
+}
+
 /* Exact upstream video_rope 3D mRoPE (modeling_bailing_moe_v2.py:279-320):
  *   rot_dim = 64 (half = 32), mrope_section = [8, 12, 12] -> [24 (interleaved h/w), 8 (t)]:
  *   - Even j in {0, 2, ..., 22} (12 dims): h position (pos_thw[t*3 + 1])
@@ -978,35 +1053,36 @@ void q4_img_apply_ming_video_rope_partial(float *x,
         return;
     }
     const uint32_t half_r = rot_dim / 2u;
-    /* Generalize [8, 12, 12] split (1/4 t, 3/4 interleaved h/w) for any rot_dim (exact [24, 8] for rot_dim=64) */
+    const uint32_t max_f  = (half_r <= 64u) ? half_r : 64u;
+    float *ctab = (float *)malloc((size_t)n_tok * max_f * sizeof(float));
+    float *stab = (float *)malloc((size_t)n_tok * max_f * sizeof(float));
+    if (ctab && stab) {
+        te_build_video_rope_table(pos_thw, n_tok, rot_dim, rope_theta, ctab, stab);
+        te_apply_video_rope_table(x, ctab, stab, n_tok, n_heads, head_dim, rot_dim);
+        free(ctab);
+        free(stab);
+        return;
+    }
+    free(ctab);
+    free(stab);
     const uint32_t t_dims  = half_r / 4u;
     const uint32_t hw_dims = half_r - t_dims;
     const double   log_th  = log((double)rope_theta);
-
     double inv_freq[64];
-    const uint32_t max_f = (half_r <= 64u) ? half_r : 64u;
     for (uint32_t j = 0u; j < max_f; j++) {
         inv_freq[j] = exp(-log_th * ((double)(2u * j) / (double)rot_dim));
     }
-
     for (uint32_t t = 0u; t < n_tok; t++) {
         const double pt = (double)pos_thw[(size_t)t * 3u + 0u];
         const double ph = (double)pos_thw[(size_t)t * 3u + 1u];
         const double pw = (double)pos_thw[(size_t)t * 3u + 2u];
-
         float c_row[64], s_row[64];
         for (uint32_t j = 0u; j < max_f; j++) {
-            double p_axis;
-            if (j < hw_dims) {
-                p_axis = ((j & 1u) == 0u) ? ph : pw;
-            } else {
-                p_axis = pt;
-            }
+            const double p_axis = (j < hw_dims) ? (((j & 1u) == 0u) ? ph : pw) : pt;
             const double ang = p_axis * inv_freq[j];
             c_row[j] = (float)cos(ang);
             s_row[j] = (float)sin(ang);
         }
-
         for (uint32_t h = 0u; h < n_heads; h++) {
             float *vec = x + ((size_t)t * n_heads + h) * head_dim;
             for (uint32_t j = 0u; j < max_f; j++) {
@@ -1866,6 +1942,46 @@ static int vis_linear_exec(q4_img_fastrpc_t *rpc,
     return rc;
 }
 
+typedef struct vis_rope_job {
+    float          *qk;
+    const uint32_t *pos_row;
+    const uint32_t *pos_col;
+    const double   *inv_freq;
+    uint32_t        n_tok;
+    uint32_t        n_heads;
+    uint32_t        head_dim;
+    uint32_t        half_d;
+    uint32_t        nf;
+} vis_rope_job_t;
+
+static void vis_rope_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const vis_rope_job_t *j = (const vis_rope_job_t *)arg;
+    const uint32_t t0 = (uint32_t)(((uint64_t)j->n_tok * tid) / nt);
+    const uint32_t t1 = (uint32_t)(((uint64_t)j->n_tok * (tid + 1u)) / nt);
+    for (uint32_t t = t0; t < t1; t++) {
+        float c_row[128], s_row[128];
+        const double r = (double)j->pos_row[t];
+        const double c = (double)j->pos_col[t];
+        for (uint32_t k = 0u; k < j->nf; k++) {
+            const double ar = r * j->inv_freq[k];
+            const double ac = c * j->inv_freq[k];
+            c_row[k]         = (float)cos(ar);
+            s_row[k]         = (float)sin(ar);
+            c_row[j->nf + k] = (float)cos(ac);
+            s_row[j->nf + k] = (float)sin(ac);
+        }
+        for (uint32_t h = 0u; h < j->n_heads; h++) {
+            float *v = j->qk + ((size_t)t * j->n_heads + h) * j->head_dim;
+            for (uint32_t i = 0u; i < 2u * j->nf; i++) {
+                const float x0 = v[i];
+                const float x1 = v[i + j->half_d];
+                v[i]             = x0 * c_row[i] - x1 * s_row[i];
+                v[i + j->half_d] = x1 * c_row[i] + x0 * s_row[i];
+            }
+        }
+    }
+}
+
 /* Exact Qwen2.5-VL Vision 2D Rotary Embedding (NeoX half-rotation on [freq_row, freq_col], theta=10000). */
 static void vis_apply_rope_2d(float *qk,
                               const uint32_t *pos_row,
@@ -1883,32 +1999,72 @@ static void vis_apply_rope_2d(float *qk,
     for (uint32_t k = 0u; k < nf; k++) {
         inv_freq[k] = exp(-log_th * ((double)(2u * k) / (double)half_d));
     }
+    vis_rope_job_t job = { qk, pos_row, pos_col, inv_freq, n_tok, n_heads, head_dim, half_d, nf };
+    q4_img_parallel_run((n_tok >= 32u) ? 8u : 1u, vis_rope_worker, &job);
+}
 
-    for (uint32_t t = 0u; t < n_tok; t++) {
-        float c_row[128], s_row[128];
-        const double r = (double)pos_row[t];
-        const double c = (double)pos_col[t];
-        for (uint32_t k = 0u; k < nf; k++) {
-            const double ar = r * inv_freq[k];
-            const double ac = c * inv_freq[k];
-            c_row[k]      = (float)cos(ar);
-            s_row[k]      = (float)sin(ar);
-            c_row[nf + k] = (float)cos(ac);
-            s_row[nf + k] = (float)sin(ac);
-        }
-        for (uint32_t h = 0u; h < n_heads; h++) {
-            float *v = qk + ((size_t)t * n_heads + h) * head_dim;
-            for (uint32_t j = 0u; j < 2u * nf; j++) {
-                const float x0 = v[j];
-                const float x1 = v[j + half_d];
-                v[j]          = x0 * c_row[j] - x1 * s_row[j];
-                v[j + half_d] = x1 * c_row[j] + x0 * s_row[j];
+typedef struct vis_attn_job {
+    const float    *Q;
+    const float    *K;
+    const float    *V;
+    float          *O;
+    const uint32_t *cu_seqlens;
+    uint32_t        n_segs;
+    uint32_t        n_heads;
+    uint32_t        head_dim;
+    uint32_t        max_seg;
+    float           scale;
+    _Atomic int     oom;
+} vis_attn_job_t;
+
+static void vis_attn_worker(void *arg, uint32_t tid, uint32_t nt) {
+    vis_attn_job_t *j = (vis_attn_job_t *)arg;
+    const uint32_t total_jobs = j->n_segs * j->n_heads;
+    const uint32_t j0 = (uint32_t)(((uint64_t)total_jobs * tid) / nt);
+    const uint32_t j1 = (uint32_t)(((uint64_t)total_jobs * (tid + 1u)) / nt);
+    if (j0 >= j1) return;
+
+    float *scores = (float *)malloc((size_t)j->max_seg * sizeof(float));
+    if (!scores) { atomic_store_explicit(&j->oom, 1, memory_order_relaxed); return; }
+    const uint32_t D = j->n_heads * j->head_dim;
+
+    for (uint32_t idx = j0; idx < j1; idx++) {
+        const uint32_t s = idx / j->n_heads;
+        const uint32_t h = idx % j->n_heads;
+        const uint32_t beg = j->cu_seqlens[s];
+        const uint32_t len = j->cu_seqlens[s + 1u] - beg;
+        const size_t h_off = (size_t)h * j->head_dim;
+        for (uint32_t qi = 0u; qi < len; qi++) {
+            const float *qvec = j->Q + (size_t)(beg + qi) * D + h_off;
+            float mval = -1e30f;
+            for (uint32_t ki = 0u; ki < len; ki++) {
+                const float *kvec = j->K + (size_t)(beg + ki) * D + h_off;
+                double acc = 0.0;
+                for (uint32_t d = 0u; d < j->head_dim; d++) acc += (double)qvec[d] * (double)kvec[d];
+                const float sc = (float)acc * j->scale;
+                scores[ki] = sc;
+                if (sc > mval) mval = sc;
+            }
+            double sum_e = 0.0;
+            for (uint32_t ki = 0u; ki < len; ki++) {
+                const float e = expf(scores[ki] - mval);
+                scores[ki] = e;
+                sum_e += (double)e;
+            }
+            const float inv = (sum_e > 0.0) ? (float)(1.0 / sum_e) : 0.0f;
+            float *ovec = j->O + (size_t)(beg + qi) * D + h_off;
+            memset(ovec, 0, (size_t)j->head_dim * sizeof(float));
+            for (uint32_t ki = 0u; ki < len; ki++) {
+                const float w = scores[ki] * inv;
+                const float *vvec = j->V + (size_t)(beg + ki) * D + h_off;
+                for (uint32_t d = 0u; d < j->head_dim; d++) ovec[d] += w * vvec[d];
             }
         }
     }
+    free(scores);
 }
 
-/* Exact segmented bidirectional multi-head self-attention for Qwen2_5_VisionTransformer
+/* Parallel segmented bidirectional multi-head self-attention for Qwen2_5_VisionTransformer
  * (handles both windowed cu_window_seqlens and full-image cu_seqlens cleanly). */
 static int vis_segmented_attention(const float *Q,
                                    const float *K,
@@ -1918,53 +2074,20 @@ static int vis_segmented_attention(const float *Q,
                                    uint32_t n_segs,
                                    uint32_t n_heads,
                                    uint32_t head_dim) {
-    const uint32_t D = n_heads * head_dim;
-    const float scale = 1.0f / sqrtf((float)head_dim);
     uint32_t max_seg = 0u;
     for (uint32_t s = 0u; s < n_segs; s++) {
         const uint32_t len = cu_seqlens[s + 1u] - cu_seqlens[s];
         if (len > max_seg) max_seg = len;
     }
-    if (max_seg == 0u) return Q4_IMG_OK;
-    float *scores = (float *)malloc((size_t)max_seg * sizeof(float));
-    if (!scores) return Q4_IMG_ERR_OOM;
-
-    for (uint32_t s = 0u; s < n_segs; s++) {
-        const uint32_t beg = cu_seqlens[s];
-        const uint32_t end = cu_seqlens[s + 1u];
-        const uint32_t len = end - beg;
-        for (uint32_t h = 0u; h < n_heads; h++) {
-            const size_t h_off = (size_t)h * head_dim;
-            for (uint32_t qi = 0u; qi < len; qi++) {
-                const float *qvec = Q + (size_t)(beg + qi) * D + h_off;
-                float mval = -1e30f;
-                for (uint32_t ki = 0u; ki < len; ki++) {
-                    const float *kvec = K + (size_t)(beg + ki) * D + h_off;
-                    double acc = 0.0;
-                    for (uint32_t d = 0u; d < head_dim; d++) acc += (double)qvec[d] * (double)kvec[d];
-                    const float sc = (float)acc * scale;
-                    scores[ki] = sc;
-                    if (sc > mval) mval = sc;
-                }
-                double sum_e = 0.0;
-                for (uint32_t ki = 0u; ki < len; ki++) {
-                    const float e = expf(scores[ki] - mval);
-                    scores[ki] = e;
-                    sum_e += (double)e;
-                }
-                const float inv = (sum_e > 0.0) ? (float)(1.0 / sum_e) : 0.0f;
-                float *ovec = O + (size_t)(beg + qi) * D + h_off;
-                memset(ovec, 0, (size_t)head_dim * sizeof(float));
-                for (uint32_t ki = 0u; ki < len; ki++) {
-                    const float w = scores[ki] * inv;
-                    const float *vvec = V + (size_t)(beg + ki) * D + h_off;
-                    for (uint32_t d = 0u; d < head_dim; d++) ovec[d] += w * vvec[d];
-                }
-            }
-        }
-    }
-    free(scores);
-    return Q4_IMG_OK;
+    if (max_seg == 0u || n_heads == 0u) return Q4_IMG_OK;
+    vis_attn_job_t job = {
+        Q, K, V, O, cu_seqlens, n_segs, n_heads, head_dim,
+        max_seg, 1.0f / sqrtf((float)head_dim), 0
+    };
+    atomic_init(&job.oom, 0);
+    const uint32_t n_tasks = n_segs * n_heads;
+    q4_img_parallel_run((n_tasks >= 2u && max_seg >= 16u) ? n_tasks : 1u, vis_attn_worker, &job);
+    return atomic_load_explicit(&job.oom, memory_order_relaxed) ? Q4_IMG_ERR_OOM : Q4_IMG_OK;
 }
 
 int q4_img_ming_te_encode_vision_rgba(const q4_img_file_t *te_file,
@@ -2513,19 +2636,26 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
     /* 3. 20-layer BailingMoeV2 Causal Transformer */
     {
         const uint32_t H = MING_TE_DIM;
-        float *h_buf  = (float *)malloc((size_t)T_tot * H * sizeof(float));
-        float *qkv    = (float *)malloc((size_t)T_tot * 3072u * sizeof(float));
-        float *Q      = (float *)malloc((size_t)T_tot * 2048u * sizeof(float));
-        float *K      = (float *)malloc((size_t)T_tot * 512u  * sizeof(float));
-        float *V      = (float *)malloc((size_t)T_tot * 512u  * sizeof(float));
-        float *attnO  = (float *)malloc((size_t)T_tot * H * sizeof(float));
-        float *mlp_y  = (float *)malloc((size_t)T_tot * H * sizeof(float));
-        if (!h_buf || !qkv || !Q || !K || !V || !attnO || !mlp_y) {
+        const uint32_t vrope_f = MING_TE_ROT_DIM / 2u;
+        float *h_buf     = (float *)malloc((size_t)T_tot * H * sizeof(float));
+        float *qkv       = (float *)malloc((size_t)T_tot * 3072u * sizeof(float));
+        float *Q         = (float *)malloc((size_t)T_tot * 2048u * sizeof(float));
+        float *K         = (float *)malloc((size_t)T_tot * 512u  * sizeof(float));
+        float *V         = (float *)malloc((size_t)T_tot * 512u  * sizeof(float));
+        float *attnO     = (float *)malloc((size_t)T_tot * H * sizeof(float));
+        float *mlp_y     = (float *)malloc((size_t)T_tot * H * sizeof(float));
+        float *vrope_cos = (float *)malloc((size_t)T_tot * vrope_f * sizeof(float));
+        float *vrope_sin = (float *)malloc((size_t)T_tot * vrope_f * sizeof(float));
+        if (!h_buf || !qkv || !Q || !K || !V || !attnO || !mlp_y || !vrope_cos || !vrope_sin) {
             free(h_buf); free(qkv); free(Q); free(K); free(V); free(attnO); free(mlp_y);
+            free(vrope_cos); free(vrope_sin);
             free(pos_thw); free(is_img);
             rc = Q4_IMG_ERR_OOM;
             goto fail;
         }
+        /* Precompute 3D video_rope cos/sin ONCE across all 20 layers (kills 39x double trig!) */
+        te_build_video_rope_table(pos_thw, T_tot, MING_TE_ROT_DIM, MING_TE_ROPE_THETA,
+                                  vrope_cos, vrope_sin);
 
         /* Pre-kick Layer 0 coalesced dense slab into slot 0 (#1218/#1220) */
         int pre_slot = -1;
@@ -2607,8 +2737,8 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                 }
                 q4_img_rmsnorm_rows(Q, qn_arr, Q, T_tot * MING_TE_HEADS,    MING_TE_HEAD_DIM, MING_TE_NORM_EPS);
                 q4_img_rmsnorm_rows(K, kn_arr, K, T_tot * MING_TE_KV_HEADS, MING_TE_HEAD_DIM, MING_TE_NORM_EPS);
-                q4_img_apply_ming_video_rope_partial(Q, pos_thw, T_tot, MING_TE_HEADS,    MING_TE_HEAD_DIM, MING_TE_ROT_DIM, MING_TE_ROPE_THETA);
-                q4_img_apply_ming_video_rope_partial(K, pos_thw, T_tot, MING_TE_KV_HEADS, MING_TE_HEAD_DIM, MING_TE_ROT_DIM, MING_TE_ROPE_THETA);
+                te_apply_video_rope_table(Q, vrope_cos, vrope_sin, T_tot, MING_TE_HEADS,    MING_TE_HEAD_DIM, MING_TE_ROT_DIM);
+                te_apply_video_rope_table(K, vrope_cos, vrope_sin, T_tot, MING_TE_KV_HEADS, MING_TE_HEAD_DIM, MING_TE_ROT_DIM);
 
                 rc = q4_img_gqa_attention(rpc, Q, K, V, attnO, NULL,
                                           T_tot, T_tot, MING_TE_HEADS, MING_TE_KV_HEADS,
@@ -2793,18 +2923,40 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                 free(sg); free(su);
                 if (rc != Q4_IMG_OK) { free(tok_eidx); free(tok_ew); break; }
 
-                uint32_t *batch_toks = (uint32_t *)malloc((size_t)T_tot * sizeof(uint32_t));
-                float    *batch_w    = (float *)malloc((size_t)T_tot * sizeof(float));
-                float    *batch_x    = (float *)malloc((size_t)T_tot * H * sizeof(float));
-                float    *eg         = (float *)malloc((size_t)T_tot * MING_TE_MOE_INTER * sizeof(float));
-                float    *eu         = (float *)malloc((size_t)T_tot * MING_TE_MOE_INTER * sizeof(float));
-                float    *ey         = (float *)malloc((size_t)T_tot * H * sizeof(float));
-                if (!batch_toks || !batch_w || !batch_x || !eg || !eu || !ey) {
-                    free(batch_toks); free(batch_w); free(batch_x); free(eg); free(eu); free(ey);
-                    free(tok_eidx); free(tok_ew);
+                /* Single O(T_tot * TOP_K) CSR expert bucketing (eliminates O(n_act * T_tot * 8) scans!) */
+                uint32_t exp_off[MING_TE_NUM_EXPERTS + 1u];
+                uint32_t exp_cur[MING_TE_NUM_EXPERTS];
+                exp_off[0] = 0u;
+                for (uint32_t e = 0u; e < MING_TE_NUM_EXPERTS; e++) {
+                    exp_cur[e]     = exp_off[e];
+                    exp_off[e + 1u] = exp_off[e] + exp_cnt[e];
+                }
+                const size_t total_rt_pairs = (size_t)T_tot * MING_TE_TOP_K;
+                uint32_t *csr_tok = (uint32_t *)malloc(total_rt_pairs * sizeof(uint32_t));
+                float    *csr_w   = (float    *)malloc(total_rt_pairs * sizeof(float));
+                if (!csr_tok || !csr_w) {
+                    free(csr_tok); free(csr_w); free(tok_eidx); free(tok_ew);
                     rc = Q4_IMG_ERR_OOM;
                     break;
                 }
+                for (uint32_t t = 0u; t < T_tot; t++) {
+                    for (uint32_t k = 0u; k < MING_TE_TOP_K; k++) {
+                        const uint32_t e   = tok_eidx[(size_t)t * MING_TE_TOP_K + k];
+                        const uint32_t dst = exp_cur[e]++;
+                        csr_tok[dst] = t;
+                        csr_w[dst]   = tok_ew[(size_t)t * MING_TE_TOP_K + k];
+                    }
+                }
+                free(tok_eidx); tok_eidx = NULL;
+                free(tok_ew);   tok_ew   = NULL;
+
+                /* Fallback CPU MoE buffers allocated lazily ONLY if a chunk falls back from DSP! */
+                uint32_t *batch_toks = NULL;
+                float    *batch_w    = NULL;
+                float    *batch_x    = NULL;
+                float    *eg         = NULL;
+                float    *eu         = NULL;
+                float    *ey         = NULL;
 
                 if (!chunk0_prefetched && n_chunks > 0u && chunks[0].span_bytes > 0u) {
                     rc = q4_img_stream_prefetch(st, te_file, chunks[0].span_off, chunks[0].span_bytes, moe_slot0);
@@ -2895,14 +3047,12 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                                 break;
                             }
                             const uint32_t p_start = pair_cur;
-                            for (uint32_t t = 0u; t < T_tot; t++) {
-                                for (uint32_t k = 0u; k < MING_TE_TOP_K; k++) {
-                                    if (tok_eidx[(size_t)t * MING_TE_TOP_K + k] == e) {
-                                        tidxs[pair_cur] = t;
-                                        tws[pair_cur]   = tok_ew[(size_t)t * MING_TE_TOP_K + k];
-                                        pair_cur++;
-                                    }
-                                }
+                            const uint32_t cbeg    = exp_off[e];
+                            const uint32_t ccnt    = exp_off[e + 1u] - cbeg;
+                            if (ccnt > 0u) {
+                                memcpy(tidxs + pair_cur, csr_tok + cbeg, (size_t)ccnt * sizeof(uint32_t));
+                                memcpy(tws   + pair_cur, csr_w   + cbeg, (size_t)ccnt * sizeof(float));
+                                pair_cur += ccnt;
                             }
                             memset(&metas[ei], 0, sizeof(metas[ei]));
                             metas[ei].gate_rel_off = (uint32_t)(td_gt->file_offset - ch->span_off);
@@ -2961,6 +3111,19 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                     }
                     if (chunk_done_dsp) continue;
 
+                    if (!batch_toks) {
+                        batch_toks = (uint32_t *)malloc((size_t)T_tot * sizeof(uint32_t));
+                        batch_w    = (float *)malloc((size_t)T_tot * sizeof(float));
+                        batch_x    = (float *)malloc((size_t)T_tot * H * sizeof(float));
+                        eg         = (float *)malloc((size_t)T_tot * MING_TE_MOE_INTER * sizeof(float));
+                        eu         = (float *)malloc((size_t)T_tot * MING_TE_MOE_INTER * sizeof(float));
+                        ey         = (float *)malloc((size_t)T_tot * H * sizeof(float));
+                        if (!batch_toks || !batch_w || !batch_x || !eg || !eu || !ey) {
+                            rc = Q4_IMG_ERR_OOM;
+                            break;
+                        }
+                    }
+
                     for (uint32_t ai = ch->ai_begin; ai < ch->ai_end && rc == Q4_IMG_OK; ai++) {
                         const uint32_t e = act_exp[ai];
                         const uint32_t base_e = ml->exp_base + 3u * (uint32_t)plan.lex_rank[e];
@@ -2969,16 +3132,13 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                         const q4_img_tensor_desc_t *td_up = &te_file->tensors[base_e + 2u];
 
                         const uint64_t tc0 = q4_img_now_ns();
-                        uint32_t nb = 0u;
-                        for (uint32_t t = 0u; t < T_tot; t++) {
-                            for (uint32_t k = 0u; k < MING_TE_TOP_K; k++) {
-                                if (tok_eidx[(size_t)t * MING_TE_TOP_K + k] == e) {
-                                    batch_toks[nb] = t;
-                                    batch_w[nb]    = tok_ew[(size_t)t * MING_TE_TOP_K + k];
-                                    memcpy(batch_x + (size_t)nb * H, h_buf + (size_t)t * H, (size_t)H * sizeof(float));
-                                    nb++;
-                                }
-                            }
+                        const uint32_t cbeg = exp_off[e];
+                        const uint32_t nb   = exp_off[e + 1u] - cbeg;
+                        for (uint32_t bi = 0u; bi < nb; bi++) {
+                            const uint32_t t = csr_tok[cbeg + bi];
+                            batch_toks[bi] = t;
+                            batch_w[bi]    = csr_w[cbeg + bi];
+                            memcpy(batch_x + (size_t)bi * H, h_buf + (size_t)t * H, (size_t)H * sizeof(float));
                         }
 
                         if (chunk_ok) {
@@ -3026,6 +3186,7 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                     memcpy(mlp_y, (const uint8_t *)mc_t1 + mc_off_y, (size_t)T_tot * H * sizeof(float));
                 }
                 free(batch_toks); free(batch_w); free(batch_x); free(eg); free(eu); free(ey);
+                free(csr_tok); free(csr_w);
                 free(tok_eidx); free(tok_ew);
 
                 if (rc == Q4_IMG_OK) {
@@ -3042,6 +3203,7 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
             }
         }
         free(h_buf); free(qkv); free(Q); free(K); free(V); free(attnO); free(mlp_y);
+        free(vrope_cos); free(vrope_sin);
         free(pos_thw); free(is_img);
         if (rc != Q4_IMG_OK) goto fail;
     }
@@ -3110,19 +3272,8 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
         free(X); X = NULL;
         if (rc != Q4_IMG_OK) { free(C); free(scale_embeds); free(cap_feats_2); goto fail; }
 
-        float *ch_buf = (float *)malloc((size_t)NQ * HC * sizeof(float));
-        float *cQ     = (float *)malloc((size_t)NQ * HC * sizeof(float));
-        float *cK     = (float *)malloc((size_t)NQ * 256u * sizeof(float));
-        float *cV     = (float *)malloc((size_t)NQ * 256u * sizeof(float));
-        float *cO     = (float *)malloc((size_t)NQ * HC * sizeof(float));
-        float *cm_g   = (float *)malloc((size_t)NQ * MING_CONN_MLP * sizeof(float));
-        float *cm_u   = (float *)malloc((size_t)NQ * MING_CONN_MLP * sizeof(float));
-        if (!ch_buf || !cQ || !cK || !cV || !cO || !cm_g || !cm_u) {
-            free(ch_buf); free(cQ); free(cK); free(cV); free(cO); free(cm_g); free(cm_u);
-            free(C); free(scale_embeds); free(cap_feats_2);
-            rc = Q4_IMG_ERR_OOM;
-            goto fail;
-        }
+        /* Lazy-allocate CPU/split fallback Connector buffers (~20 MiB) only if DSP fused skips! */
+        float *ch_buf = NULL, *cQ = NULL, *cK = NULL, *cV = NULL, *cO = NULL, *cm_g = NULL, *cm_u = NULL;
 
         /* 2-slot async ping-pong across all 28 contiguous ~46 MiB Connector layers.
          * On v1.5.2+ DSP skel (confirmed via moe_chunk), fuse each layer into ONE
@@ -3177,6 +3328,9 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
             rc = q4_img_stream_prefetch(st, te_file, plan.conn[0].span_off, plan.conn[0].span_bytes, 0);
         }
 
+        bool conn_slot_va_ok[2] = { false, false };
+        bool conn_x_dsp_res     = false;
+        bool conn_rope_dsp_res  = false;
         for (uint32_t l = 0u; l < MING_CONN_LAYERS && rc == Q4_IMG_OK; l++) {
             const ming_conn_layer_idx_t *cl = &plan.conn[l];
             const int slot = (int)(l & 1u);
@@ -3186,6 +3340,7 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                 rc = q4_img_stream_wait(st, slot, &sb);
                 te_io_ms += (double)(q4_img_now_ns() - tio0) * 1e-6;
                 if (rc != Q4_IMG_OK) break;
+                if (sb.dsp_va != 0ULL) conn_slot_va_ok[slot] = true;
                 if (l + 1u < MING_CONN_LAYERS && plan.conn[l + 1u].span_bytes > 0u) {
                     (void)q4_img_stream_prefetch(st, te_file, plan.conn[l + 1u].span_off,
                                                  plan.conn[l + 1u].span_bytes, slot ^ 1);
@@ -3207,6 +3362,9 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                     te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->k_bias,    256u, (float *)(tb + co_kb));
                     te_unpack_bf16_rel(te_file, cl->span_off, sb.host_ptr, cl->v_bias,    256u, (float *)(tb + co_vb));
 
+                    const bool want_x_out_res = (l + 1u < MING_CONN_LAYERS &&
+                                                 plan.conn[l + 1u].span_bytes > 0u &&
+                                                 conn_slot_va_ok[slot ^ 1]);
                     q4_img_te_layer_params_t tp;
                     memset(&tp, 0, sizeof(tp));
                     tp.x_va          = ct1_va + co_x;
@@ -3230,12 +3388,17 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                     tp.n_kv_heads    = MING_CONN_KV_HEADS;
                     tp.head_dim      = MING_CONN_HEAD_DIM;
                     tp.norm_eps      = MING_TE_NORM_EPS;
-                    tp.flags         = Q4_IMG_TE_FLAG_BIDIRECTIONAL;
+                    tp.flags         = Q4_IMG_TE_FLAG_BIDIRECTIONAL |
+                                       (conn_x_dsp_res    ? Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  : 0u) |
+                                       (want_x_out_res    ? Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT : 0u) |
+                                       (conn_rope_dsp_res ? Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  : 0u);
 
                     uint64_t pc = 0ULL;
                     int trc = q4_img_fastrpc_te_layer(rpc, &tp, &pc);
                     if (trc == Q4_IMG_OK) {
                         if (io_pcycles) *io_pcycles += pc;
+                        conn_x_dsp_res    = want_x_out_res;
+                        conn_rope_dsp_res = true;
                         te_cmp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
                         continue;
                     }
@@ -3244,9 +3407,25 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                         te_cmp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
                         break;
                     }
-                    /* Seamless fallback to per-op execution */
+                    /* Seamless fallback to per-op execution (DSP flushed x_va on error!) */
                     memcpy(C, tb + co_x, (size_t)NQ * HC * sizeof(float));
-                    conn_fused = false;
+                    conn_fused        = false;
+                    conn_x_dsp_res    = false;
+                    conn_rope_dsp_res = false;
+                }
+
+                if (!ch_buf) {
+                    ch_buf = (float *)malloc((size_t)NQ * HC * sizeof(float));
+                    cQ     = (float *)malloc((size_t)NQ * HC * sizeof(float));
+                    cK     = (float *)malloc((size_t)NQ * 256u * sizeof(float));
+                    cV     = (float *)malloc((size_t)NQ * 256u * sizeof(float));
+                    cO     = (float *)malloc((size_t)NQ * HC * sizeof(float));
+                    cm_g   = (float *)malloc((size_t)NQ * MING_CONN_MLP * sizeof(float));
+                    cm_u   = (float *)malloc((size_t)NQ * MING_CONN_MLP * sizeof(float));
+                    if (!ch_buf || !cQ || !cK || !cV || !cO || !cm_g || !cm_u) {
+                        rc = Q4_IMG_ERR_OOM;
+                        break;
+                    }
                 }
 
                 float in_n[MING_CONN_DIM], pn[MING_CONN_DIM];
@@ -3307,6 +3486,19 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                 continue;
             }
 
+            if (!ch_buf) {
+                ch_buf = (float *)malloc((size_t)NQ * HC * sizeof(float));
+                cQ     = (float *)malloc((size_t)NQ * HC * sizeof(float));
+                cK     = (float *)malloc((size_t)NQ * 256u * sizeof(float));
+                cV     = (float *)malloc((size_t)NQ * 256u * sizeof(float));
+                cO     = (float *)malloc((size_t)NQ * HC * sizeof(float));
+                cm_g   = (float *)malloc((size_t)NQ * MING_CONN_MLP * sizeof(float));
+                cm_u   = (float *)malloc((size_t)NQ * MING_CONN_MLP * sizeof(float));
+                if (!ch_buf || !cQ || !cK || !cV || !cO || !cm_g || !cm_u) {
+                    rc = Q4_IMG_ERR_OOM;
+                    break;
+                }
+            }
             float *in_n = NULL, *pn = NULL, *qb = NULL, *kb = NULL, *vb = NULL;
             if ((rc = load_bf16_vec(te_file, cl->in_norm,   HC,   &in_n)) != Q4_IMG_OK ||
                 (rc = load_bf16_vec(te_file, cl->post_norm, HC,   &pn))   != Q4_IMG_OK ||

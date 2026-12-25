@@ -339,6 +339,42 @@ uint64_t q4_img_mem_available_bytes(void) {
     return avail_kb * 1024ULL;
 }
 
+uint64_t q4_img_mem_total_bytes(void) {
+    FILE *fp = fopen("/proc/meminfo", "rb");
+    if (!fp) return 0ULL;
+    char line[256];
+    uint64_t total_kb = 0ULL;
+    while (fgets(line, (int)sizeof(line), fp)) {
+        if (strncmp(line, "MemTotal:", 9) == 0) {
+            unsigned long long kb = 0ULL;
+            if (sscanf(line + 9, "%llu", &kb) == 1) {
+                total_kb = (uint64_t)kb;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    return total_kb * 1024ULL;
+}
+
+bool q4_img_should_auto_path_a_strict(uint64_t mem_total_bytes,
+                                      uint64_t mem_avail_bytes,
+                                      int32_t cache_budget_mb) {
+    if (cache_budget_mb < 0) return true;
+    if (cache_budget_mb > 0) return false;
+    const uint64_t k_ten_gb_mib    = 10000ULL * 1024ULL * 1024ULL;
+    const uint64_t k_tight_avail_b =  4500ULL * 1024ULL * 1024ULL;
+    if (mem_total_bytes > 0ULL && mem_total_bytes < k_ten_gb_mib) return true;
+    if (mem_avail_bytes > 0ULL && mem_avail_bytes < k_tight_avail_b) return true;
+    return false;
+}
+
+bool q4_img_is_low_ram_device(void) {
+    return q4_img_should_auto_path_a_strict(q4_img_mem_total_bytes(),
+                                            q4_img_mem_available_bytes(),
+                                            0);
+}
+
 /* =========================================================================
  * Q4IM Commercial License Guard & Binary Loader
  * ========================================================================= */

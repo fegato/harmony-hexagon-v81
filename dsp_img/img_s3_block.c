@@ -26,6 +26,13 @@
 
 #ifdef __hexagon__
 extern void *memalign(size_t alignment, size_t size);
+_Static_assert(offsetof(q4_img_rnres_out_arg_t, dst)      == 0u,  "rnres dst offset");
+_Static_assert(offsetof(q4_img_rnres_out_arg_t, x_in)     == 4u,  "rnres x_in offset");
+_Static_assert(offsetof(q4_img_rnres_out_arg_t, y_in)     == 8u,  "rnres y_in offset");
+_Static_assert(offsetof(q4_img_rnres_out_arg_t, eff_w)    == 12u, "rnres eff_w offset");
+_Static_assert(offsetof(q4_img_rnres_out_arg_t, d_mult32) == 16u, "rnres d_mult32 offset");
+_Static_assert(offsetof(q4_img_rnres_out_arg_t, inv_d)    == 20u, "rnres inv_d offset");
+_Static_assert(offsetof(q4_img_rnres_out_arg_t, eps)      == 24u, "rnres eps offset");
 #endif
 
 static void *s3_alloc_aligned(size_t align, size_t bytes) {
@@ -188,7 +195,8 @@ static void s3_silu_mul_worker(void *arg, uint32_t wid, uint32_t nw) {
 }
 
 typedef struct {
-    float       *acc;
+    float       *dst;
+    const float *x_in;
     const float *add;
     uint32_t     n_elems;
     int          use_ref;
@@ -203,12 +211,81 @@ static void s3_vec_add_worker(void *arg, uint32_t wid, uint32_t nw) {
 #ifdef __hexagon__
     uint32_t n  = i1 - i0;
     if (!j->use_ref && (n & 31u) == 0u &&
-        (((uintptr_t)(j->acc + i0) | (uintptr_t)(j->add + i0)) & 127u) == 0u) {
-        q4_hvx_vec_add_f32_v81(j->acc + i0, j->acc + i0, j->add + i0, n);
+        (((uintptr_t)(j->dst + i0) | (uintptr_t)(j->x_in + i0) |
+          (uintptr_t)(j->add + i0)) & 127u) == 0u) {
+        q4_hvx_vec_add_f32_v81(j->dst + i0, j->x_in + i0, j->add + i0, n);
         return;
     }
 #endif
-    for (uint32_t i = i0; i < i1; i++) j->acc[i] += j->add[i];
+    for (uint32_t i = i0; i < i1; i++) j->dst[i] = j->x_in[i] + j->add[i];
+}
+
+typedef struct {
+    float       *dst;
+    const float *src;
+    uint32_t     n_elems;
+    int          use_ref;
+} s3_copy_f32_job_t;
+
+static void s3_copy_f32_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const s3_copy_f32_job_t *j = (const s3_copy_f32_job_t *)arg;
+    uint32_t chunk = ((j->n_elems + nw - 1u) / nw + 31u) & ~31u;
+    uint32_t i0 = wid * chunk;
+    if (i0 >= j->n_elems) return;
+    uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
+    uint32_t n  = i1 - i0;
+#ifdef __hexagon__
+    if (!j->use_ref && (n & 31u) == 0u) {
+        q4_img_hvx_copy_f32_v81(j->dst + i0, j->src + i0, n);
+        return;
+    }
+#endif
+    memcpy(j->dst + i0, j->src + i0, (size_t)n * sizeof(float));
+}
+
+typedef struct {
+    float    *dst;
+    uint32_t  n_elems;
+    int       use_ref;
+} s3_zero_f32_job_t;
+
+static void s3_zero_f32_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const s3_zero_f32_job_t *j = (const s3_zero_f32_job_t *)arg;
+    uint32_t chunk = ((j->n_elems + nw - 1u) / nw + 31u) & ~31u;
+    uint32_t i0 = wid * chunk;
+    if (i0 >= j->n_elems) return;
+    uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
+    uint32_t n  = i1 - i0;
+#ifdef __hexagon__
+    if (!j->use_ref && (n & 31u) == 0u) {
+        q4_img_hvx_zero_f32_v81(j->dst + i0, n);
+        return;
+    }
+#endif
+    memset(j->dst + i0, 0, (size_t)n * sizeof(float));
+}
+
+typedef struct {
+    float         *x;
+    const uint8_t *kv_mask;
+    uint32_t       n_tot;
+    uint32_t       H;
+    int            use_ref;
+} s3_zero_masked_job_t;
+
+static void s3_zero_masked_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const s3_zero_masked_job_t *j = (const s3_zero_masked_job_t *)arg;
+    for (uint32_t t = wid; t < j->n_tot; t += nw) {
+        if (j->kv_mask[t]) continue;
+        float *xt = j->x + (size_t)t * j->H;
+#ifdef __hexagon__
+        if (!j->use_ref && (j->H & 31u) == 0u) {
+            q4_img_hvx_zero_f32_v81(xt, j->H);
+            continue;
+        }
+#endif
+        memset(xt, 0, (size_t)j->H * sizeof(float));
+    }
 }
 
 typedef struct {
@@ -247,7 +324,8 @@ static void s3_qk_norm_worker(void *arg, uint32_t wid, uint32_t nw) {
 }
 
 typedef struct {
-    float       *x_inout;
+    float       *dst;
+    const float *x_in;
     const float *y_in;
     const float *eff_w;
     uint32_t     n_rows;
@@ -262,23 +340,30 @@ static void s3_rmsnorm_res_worker(void *arg, uint32_t wid, uint32_t nw) {
     const float inv_d = 1.0f / (float)j->d;
 #endif
     for (uint32_t r = wid; r < j->n_rows; r += nw) {
-        float       *xr = j->x_inout + (size_t)r * j->d;
-        const float *yr = j->y_in    + (size_t)r * j->d;
+        float       *dr = j->dst  + (size_t)r * j->d;
+        const float *xr = j->x_in + (size_t)r * j->d;
+        const float *yr = j->y_in + (size_t)r * j->d;
 #ifdef __hexagon__
         if (!j->use_ref && j->d >= 32u && (j->d & 31u) == 0u) {
-            q4_img_hvx_rmsnorm_res_add_f32_v81(xr, yr, j->eff_w, j->d, inv_d, j->eps);
+            if (dr == xr) {
+                q4_img_hvx_rmsnorm_res_add_f32_v81(dr, yr, j->eff_w, j->d, inv_d, j->eps);
+            } else {
+                q4_img_rnres_out_arg_t ra = { dr, xr, yr, j->eff_w, j->d, inv_d, j->eps };
+                q4_img_hvx_rmsnorm_res_add_out_f32_v81(&ra);
+            }
             continue;
         }
 #endif
         double ss = 0.0;
         for (uint32_t i = 0u; i < j->d; i++) ss += (double)yr[i] * (double)yr[i];
         float inv = 1.0f / sqrtf((float)(ss / (double)j->d) + j->eps);
-        for (uint32_t i = 0u; i < j->d; i++) xr[i] += yr[i] * inv * j->eff_w[i];
+        for (uint32_t i = 0u; i < j->d; i++) dr[i] = xr[i] + yr[i] * inv * j->eff_w[i];
     }
 }
 
 typedef struct {
-    float       *acc;
+    float       *dst;
+    const float *x_in;
     const float *gate;
     const float *y;
     uint32_t     n_tok;
@@ -289,15 +374,20 @@ typedef struct {
 static void s3_gate_res_worker(void *arg, uint32_t wid, uint32_t nw) {
     const s3_gate_res_job_t *j = (const s3_gate_res_job_t *)arg;
     for (uint32_t t = wid; t < j->n_tok; t += nw) {
-        float       *ar = j->acc + (size_t)t * j->H;
-        const float *yr = j->y   + (size_t)t * j->H;
+        float       *dr = j->dst  + (size_t)t * j->H;
+        const float *xr = j->x_in + (size_t)t * j->H;
+        const float *yr = j->y    + (size_t)t * j->H;
 #ifdef __hexagon__
         if (!j->use_ref && (j->H & 31u) == 0u) {
-            q4_hvx_gate_res_add_f32_v81(ar, j->gate, yr, j->H);
+            if (dr == xr) {
+                q4_hvx_gate_res_add_f32_v81(dr, j->gate, yr, j->H);
+            } else {
+                q4_img_hvx_gate_res_add_out_f32_v81(dr, xr, j->gate, yr, j->H);
+            }
             continue;
         }
 #endif
-        for (uint32_t d = 0u; d < j->H; d++) ar[d] += j->gate[d] * yr[d];
+        for (uint32_t d = 0u; d < j->H; d++) dr[d] = xr[d] + j->gate[d] * yr[d];
     }
 }
 
@@ -494,7 +584,7 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
         rc = s3_run_gemm(sess, &p->w_o, o_buf, q_buf, n_tot, op_f);
         if (rc != Q4_OK) return rc;
 
-        /* Stage atomic x_work (k_buf is dead & disjoint from q_buf). */
+        /* Stage atomic x_work (k_buf is dead & disjoint from q_buf and x). */
         const size_t rem_after_k = (ar.cap > after_k_off && ar.cap - after_k_off > 512u)
                                  ? (ar.cap - after_k_off - 512u) : 0u;
         if (rem_after_k >= ffn_tok_b) {
@@ -506,25 +596,33 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
             x_work      = x_work_heap;
             phase_b_off = phase_base;
         }
-        memcpy(x_work, x, x_bytes);
 
-        /* A7. Fused Sandwich post-norm + gated residual into x_work (never mutates caller x!) */
+        /* A7. Out-of-place fused Sandwich post-norm + gated residual (x_work = x + delta):
+         *     Eliminates 1st 18.75..63.75 MiB single-threaded scalar memcpy(x_work, x)
+         *     while keeping caller x 100% untouched on preemption or error! */
         if (p->attn_norm2_va != 0ULL) {
-            s3_rmsnorm_res_job_t rr = { x_work, q_buf, eff_attn_w2, n_tot, H, eps, use_ref };
+            s3_rmsnorm_res_job_t rr = { x_work, x, q_buf, eff_attn_w2, n_tot, H, eps, use_ref };
             q4_img_pool_dispatch(sess, s3_rmsnorm_res_worker, &rr);
         } else if (p->has_adaln != 0u) {
-            s3_gate_res_job_t gj = { x_work, eff_attn_w2, q_buf, n_tot, H, use_ref };
+            s3_gate_res_job_t gj = { x_work, x, eff_attn_w2, q_buf, n_tot, H, use_ref };
             q4_img_pool_dispatch(sess, s3_gate_res_worker, &gj);
         } else {
-            s3_vec_add_job_t aj = { x_work, q_buf, n_tot * H, use_ref };
+            s3_vec_add_job_t aj = { x_work, x, q_buf, n_tot * H, use_ref };
             q4_img_pool_dispatch(sess, s3_vec_add_worker, &aj);
         }
     }
 
     /* =====================================================================
      * Phase B: Sandwich Pre-Norm -> Fused In-Place SwiGLU (w1, w3, w2)
-     *          -> Fused Sandwich Post-Norm + Residual into x_work
+     *          -> Fused Sandwich Post-Norm + Residual
+     *
+     * On single-chunk Phase B (ffn_chunk >= n_tot, 100% of 512x512 blocks),
+     * B6 has zero error/yield paths after B5 returns Q4_OK, so B6 writes
+     * directly out-of-place from x_work into x (eliminating 2nd memcpy too!).
+     * On multi-chunk Phase B (1024x1024), B6 updates x_work and commits via
+     * 8-thread HVX vector copy only after ALL chunks complete with Q4_OK.
      * ===================================================================== */
+    int committed_direct = 0;
     {
         ar.off = phase_b_off;
         const size_t rem_b   = (ar.cap > ar.off && ar.cap - ar.off > 512u)
@@ -547,6 +645,7 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
             }
             ffn_chunk = bal;
         }
+        const int single_chunk_b = (ffn_chunk >= n_tot) ? 1 : 0;
 
         float *ffn_buf = s3_arena_alloc_f32_2d(&ar, (size_t)ffn_chunk, (size_t)H);
         float *h1      = s3_arena_alloc_f32_2d(&ar, (size_t)ffn_chunk, (size_t)M_mlp);
@@ -599,22 +698,32 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
                 return rc;
             }
 
-            /* B6. Fused Sandwich post-norm + gated residual into x_work */
+            /* B6. Fused Sandwich post-norm + gated residual */
+            float *b6_dst = single_chunk_b ? (x + (size_t)t0 * H) : xt;
             if (p->ffn_norm2_va != 0ULL) {
-                s3_rmsnorm_res_job_t rr = { xt, ffn_buf, eff_ffn_w2, tc, H, eps, use_ref };
+                s3_rmsnorm_res_job_t rr = { b6_dst, xt, ffn_buf, eff_ffn_w2, tc, H, eps, use_ref };
                 q4_img_pool_dispatch(sess, s3_rmsnorm_res_worker, &rr);
             } else if (p->has_adaln != 0u) {
-                s3_gate_res_job_t gj = { xt, eff_ffn_w2, ffn_buf, tc, H, use_ref };
+                s3_gate_res_job_t gj = { b6_dst, xt, eff_ffn_w2, ffn_buf, tc, H, use_ref };
                 q4_img_pool_dispatch(sess, s3_gate_res_worker, &gj);
             } else {
-                s3_vec_add_job_t aj = { xt, ffn_buf, tc * H, use_ref };
+                s3_vec_add_job_t aj = { b6_dst, xt, ffn_buf, tc * H, use_ref };
                 q4_img_pool_dispatch(sess, s3_vec_add_worker, &aj);
             }
         }
+        committed_direct = single_chunk_b;
     }
 
-    /* Atomic commit to caller x ONLY after Phase A + Phase B fully succeed. */
-    memcpy(x, x_work, x_bytes);
+    /* Atomic multi-chunk commit via 8-thread HVX vector copy when Phase B used >1 chunk. */
+    if (!committed_direct) {
+        s3_copy_f32_job_t cj = { x, x_work, n_tot * H, use_ref };
+        q4_img_pool_dispatch(sess, s3_copy_f32_worker, &cj);
+    }
+    /* Optional DSP-side masked-row zeroing (avoids host<->DSP L2 ping-pong between layers!). */
+    if ((p->flags & Q4_IMG_BLK_FLAG_ZERO_MASKED_X) != 0u && kv_mask != NULL) {
+        s3_zero_masked_job_t zj = { x, kv_mask, n_tot, H, use_ref };
+        q4_img_pool_dispatch(sess, s3_zero_masked_worker, &zj);
+    }
     free(x_work_heap);
     return Q4_OK;
 }
@@ -629,15 +738,22 @@ typedef struct {
     const uint32_t *tok_idx;
     uint32_t        tc;
     uint32_t        H;
+    int             use_ref;
 } moe_gather_job_t;
 
 static void moe_gather_worker(void *arg, uint32_t wid, uint32_t nw) {
     const moe_gather_job_t *j = (const moe_gather_job_t *)arg;
     for (uint32_t i = wid; i < j->tc; i += nw) {
         const uint32_t tidx = j->tok_idx[i];
-        memcpy(j->batch_x + (size_t)i * j->H,
-               j->x       + (size_t)tidx * j->H,
-               (size_t)j->H * sizeof(float));
+        float       *dst = j->batch_x + (size_t)i * j->H;
+        const float *src = j->x       + (size_t)tidx * j->H;
+#ifdef __hexagon__
+        if (!j->use_ref && (j->H & 31u) == 0u) {
+            q4_img_hvx_copy_f32_v81(dst, src, j->H);
+            continue;
+        }
+#endif
+        memcpy(dst, src, (size_t)j->H * sizeof(float));
     }
 }
 
@@ -778,9 +894,11 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
     }
 
     if ((p->flags & Q4_IMG_OP_FLAG_ACCUM_Y) != 0u) {
-        memcpy(y_work, y, xy_bytes);
+        s3_copy_f32_job_t cj = { y_work, y, p->n_tok * H, use_ref };
+        q4_img_pool_dispatch(sess, s3_copy_f32_worker, &cj);
     } else {
-        memset(y_work, 0, xy_bytes);
+        s3_zero_f32_job_t zj = { y_work, p->n_tok * H, use_ref };
+        q4_img_pool_dispatch(sess, s3_zero_f32_worker, &zj);
     }
 
     for (uint32_t e = 0u; e < p->n_experts; e++) {
@@ -819,7 +937,7 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
             const uint32_t *tidx_p = tok_idx + po + p0;
             const float    *tw_p   = tok_w   + po + p0;
 
-            moe_gather_job_t gj = { x, batch_x, tidx_p, tc, H };
+            moe_gather_job_t gj = { x, batch_x, tidx_p, tc, H, use_ref };
             q4_img_pool_dispatch(sess, moe_gather_worker, &gj);
 
             /* Shared-activation w_gate + w_up (packs VTCM act_crot ONCE per expert!) */
@@ -856,7 +974,10 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
         }
     }
 
-    memcpy(y, y_work, xy_bytes);
+    {
+        s3_copy_f32_job_t cj = { y, y_work, p->n_tok * H, use_ref };
+        q4_img_pool_dispatch(sess, s3_copy_f32_worker, &cj);
+    }
     free(y_work_heap);
     return Q4_OK;
 }

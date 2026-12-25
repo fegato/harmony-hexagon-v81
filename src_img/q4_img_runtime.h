@@ -58,6 +58,21 @@ typedef enum q4_img_rc_e {
 #  define Q4_IMG_YIELD_FLAG_POWER_DOWN_COPR (1u << 1)  /* Also vote HVX/HMX power_up=FALSE on yield */
 #endif
 
+/* v3.0.2 Inter-layer DSP L2 residency & DSP-side mask zeroing flags
+ * (1:1 mirror of dsp_img/q4_img_internal.h, free bits 8..11 of block params.flags). */
+#ifndef Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT
+#  define Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  (1u << 8)
+#endif
+#ifndef Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT
+#  define Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT (1u << 9)
+#endif
+#ifndef Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT
+#  define Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  (1u << 10)
+#endif
+#ifndef Q4_IMG_BLK_FLAG_ZERO_MASKED_X
+#  define Q4_IMG_BLK_FLAG_ZERO_MASKED_X      (1u << 11)
+#endif
+
 /* Default 2-buffer async O_DIRECT block streaming chunk size (ComfyUI-GGUF#489) */
 #define Q4_IMG_STREAM_CHUNK_BYTES   (8u * 1024u * 1024u)
 #define Q4_IMG_STREAM_ALIGN_BYTES   4096u
@@ -82,6 +97,17 @@ void     q4_img_compute_file_sha256(const q4_img_header_t *hdr,
                                     const uint8_t *payload,
                                     size_t payload_len,
                                     uint8_t out_sha[32]);
+/* I2 (MNN#5325): Bit-exact FIPS 180-4 SHA-256 key for Stage-1 TE prompt-embedding cache */
+void     q4_img_te_cache_compute_key(uint32_t arch_id,
+                                     const uint8_t te_sha256[32],
+                                     uint64_t te_file_bytes,
+                                     const int32_t *token_ids,
+                                     uint32_t n_tok,
+                                     uint32_t n_valid,
+                                     const uint8_t *ref_rgba_opt,
+                                     uint32_t ref_w,
+                                     uint32_t ref_h,
+                                     uint8_t out_key[32]);
 int      q4_img_utf16_to_utf8(const uint16_t *u16,
                               size_t u16_len,
                               char *out_utf8,
@@ -102,6 +128,14 @@ float    q4_img_fp8_e4m3_to_f32(uint8_t code);
 uint32_t q4_img_num_cpu_threads(void);
 uint64_t q4_img_now_ns(void);
 uint64_t q4_img_mem_available_bytes(void);
+uint64_t q4_img_mem_total_bytes(void);
+/* #2020 live SM8850 receipt: <10,000 MiB total RAM (or <4,500 MiB avail) auto-selects
+ * Path-A-strict 2-slab streaming (1.37 GiB peak sys drop, +0.24% wall, 0-ULP bit-exact)
+ * while keeping Adreno OpenCL WanVAE enabled. */
+bool     q4_img_should_auto_path_a_strict(uint64_t mem_total_bytes,
+                                          uint64_t mem_avail_bytes,
+                                          int32_t cache_budget_mb);
+bool     q4_img_is_low_ram_device(void);
 
 /* =========================================================================
  * 1. Q4IM Container Loader & Commercial License Guard (q4_img_loader.c)
@@ -456,6 +490,23 @@ int  q4_img_flux2_vae_decode_ocl_f32(const q4_img_file_t *vae_file,
 typedef struct q4_img_vae_ocl_cache q4_img_vae_ocl_cache_t;
 q4_img_vae_ocl_cache_t *q4_img_vae_ocl_cache_create(void);
 void q4_img_vae_ocl_cache_destroy(q4_img_vae_ocl_cache_t *cache);
+/* Release resident GPU weight buffers (~120 MiB) while keeping OpenCL context/program warm. */
+void q4_img_vae_ocl_cache_trim_weights(q4_img_vae_ocl_cache_t *cache);
+
+typedef int (*q4_img_vae_tile_rgba_fn)(const float *tile_lat,
+                                       uint32_t c,
+                                       uint32_t th,
+                                       uint32_t tw,
+                                       float *tile_rgba_chw, /* [4, th*sf, tw*sf] */
+                                       void *user);
+int  q4_img_vae_decode_tiled_rgba(const float *latents_chw,
+                                  uint32_t c,
+                                  uint32_t h_lat,
+                                  uint32_t w_lat,
+                                  const q4_img_vae_tile_params_t *tp,
+                                  q4_img_vae_tile_rgba_fn tile_fn,
+                                  void *user,
+                                  float *out_rgba_f32);
 int  q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
                                       const q4_img_file_t *vae_file,
                                       const float *latents_chw,
@@ -794,6 +845,7 @@ void     q4_img_ming_dit_get_caption_state(const q4_img_ming_dit_t *d,
                                            const uint8_t **out_cap_mask,
                                            uint32_t *out_n_valid,
                                            uint32_t *out_n_pad);
+bool     q4_img_ming_dit_cap_proj_resident(const q4_img_ming_dit_t *d);
 int      q4_img_ming_dit_set_layer_count(q4_img_ming_dit_t *d, uint32_t g_cnt);
 uint32_t q4_img_ming_dit_get_layer_count(const q4_img_ming_dit_t *d);
 int      q4_img_ming_dit_prepare_caption(q4_img_ming_dit_t *d,

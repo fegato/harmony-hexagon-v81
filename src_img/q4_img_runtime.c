@@ -46,6 +46,24 @@ typedef struct flux2_mod_cache {
     size_t   n_floats;
 } flux2_mod_cache_t;
 
+/* I2 (MNN#5325): Bit-exact SHA-256 Stage-1 TE prompt-embedding RAM cache (<=24 MiB).
+ * Skips 100% of repeat 48L Ming / 27L Qwen3-4B TE work on seed/resolution/step iterations;
+ * strictly disabled & cleared when MemAvailable < 4.5 GiB (0 B overhead on 8-10 GB phones). */
+#define Q4_IMG_TE_CACHE_MAX_BYTES (24u * 1024u * 1024u)
+
+typedef struct te_prompt_cache {
+    bool     valid;
+    uint32_t arch_id;
+    uint8_t  key_sha256[32];
+    bool     used_vision;
+    uint32_t n_a;
+    uint32_t n_b;
+    float   *buf_a;
+    size_t   floats_a;
+    float   *buf_b;
+    size_t   floats_b;
+} te_prompt_cache_t;
+
 struct q4_img_engine {
     q4_img_file_t          *dit;
     q4_img_file_t          *te;
@@ -54,6 +72,7 @@ struct q4_img_engine {
     q4_img_stream_t        *stream;
     q4_img_vae_ocl_cache_t *vae_ocl_cache;
     flux2_mod_cache_t       f2_mod_cache;
+    te_prompt_cache_t       te_cache;
     q4_img_dsp_caps_t       caps;
     _Atomic bool            cancel_flag;
     _Atomic bool            cancel_armed_preempt;
@@ -66,6 +85,119 @@ struct q4_img_engine {
 static void eng_set_err(q4_img_engine_t *eng, const char *msg) {
     if (!eng) return;
     snprintf(eng->last_err, sizeof(eng->last_err), "%s", msg ? msg : "");
+}
+
+void q4_img_te_cache_compute_key(uint32_t arch_id,
+                                 const uint8_t te_sha256[32],
+                                 uint64_t te_file_bytes,
+                                 const int32_t *token_ids,
+                                 uint32_t n_tok,
+                                 uint32_t n_valid,
+                                 const uint8_t *ref_rgba_opt,
+                                 uint32_t ref_w,
+                                 uint32_t ref_h,
+                                 uint8_t out_key[32]) {
+    if (!out_key) return;
+    static const char k_tag[18] = "Q4IMG_TE_CACHE_V1";
+    q4_img_sha256_ctx_t ctx;
+    q4_img_sha256_init(&ctx);
+    q4_img_sha256_update(&ctx, k_tag, sizeof(k_tag));
+    q4_img_sha256_update(&ctx, &arch_id, sizeof(arch_id));
+    if (te_sha256) {
+        q4_img_sha256_update(&ctx, te_sha256, 32u);
+    } else {
+        uint8_t z32[32];
+        memset(z32, 0, sizeof(z32));
+        q4_img_sha256_update(&ctx, z32, 32u);
+    }
+    q4_img_sha256_update(&ctx, &te_file_bytes, sizeof(te_file_bytes));
+    q4_img_sha256_update(&ctx, &n_tok, sizeof(n_tok));
+    q4_img_sha256_update(&ctx, &n_valid, sizeof(n_valid));
+    if (token_ids && n_tok > 0u) {
+        q4_img_sha256_update(&ctx, token_ids, (size_t)n_tok * sizeof(int32_t));
+    }
+    const uint8_t has_ref = (ref_rgba_opt && ref_w > 0u && ref_h > 0u) ? 1u : 0u;
+    q4_img_sha256_update(&ctx, &has_ref, sizeof(has_ref));
+    if (has_ref) {
+        q4_img_sha256_update(&ctx, &ref_w, sizeof(ref_w));
+        q4_img_sha256_update(&ctx, &ref_h, sizeof(ref_h));
+        const size_t nbytes = (size_t)ref_w * (size_t)ref_h * 4u;
+        q4_img_sha256_update(&ctx, ref_rgba_opt, nbytes);
+    }
+    q4_img_sha256_final(&ctx, out_key);
+}
+
+static void te_prompt_cache_clear(te_prompt_cache_t *c) {
+    if (!c) return;
+    free(c->buf_a);
+    free(c->buf_b);
+    memset(c, 0, sizeof(*c));
+}
+
+static bool te_prompt_cache_lookup(const te_prompt_cache_t *c,
+                                   uint32_t arch_id,
+                                   const uint8_t key[32],
+                                   float **out_a,
+                                   uint32_t *out_na,
+                                   float **out_b,
+                                   uint32_t *out_nb,
+                                   bool *out_used_vision) {
+    if (!c || !c->valid || c->arch_id != arch_id || !c->buf_a || c->floats_a == 0u) return false;
+    if (memcmp(c->key_sha256, key, 32u) != 0) return false;
+    float *copy_a = (float *)malloc(c->floats_a * sizeof(float));
+    if (!copy_a) return false;
+    float *copy_b = NULL;
+    if (out_b && c->buf_b && c->floats_b > 0u) {
+        copy_b = (float *)malloc(c->floats_b * sizeof(float));
+        if (!copy_b) { free(copy_a); return false; }
+        memcpy(copy_b, c->buf_b, c->floats_b * sizeof(float));
+    }
+    memcpy(copy_a, c->buf_a, c->floats_a * sizeof(float));
+    if (out_a)           *out_a           = copy_a;
+    else                 free(copy_a);
+    if (out_na)          *out_na          = c->n_a;
+    if (out_b)           *out_b           = copy_b;
+    else                 free(copy_b);
+    if (out_nb)          *out_nb          = c->n_b;
+    if (out_used_vision) *out_used_vision = c->used_vision;
+    return true;
+}
+
+static void te_prompt_cache_store(te_prompt_cache_t *c,
+                                  uint32_t arch_id,
+                                  const uint8_t key[32],
+                                  bool used_vision,
+                                  const float *a,
+                                  size_t floats_a,
+                                  uint32_t n_a,
+                                  const float *b,
+                                  size_t floats_b,
+                                  uint32_t n_b) {
+    if (!c) return;
+    te_prompt_cache_clear(c);
+    if (!a || floats_a == 0u) return;
+    if (q4_img_is_low_ram_device()) return;
+    if (floats_a > (size_t)Q4_IMG_TE_CACHE_MAX_BYTES / sizeof(float)) return;
+    if (floats_b > (size_t)Q4_IMG_TE_CACHE_MAX_BYTES / sizeof(float) - floats_a) return;
+    float *ca = (float *)malloc(floats_a * sizeof(float));
+    if (!ca) return;
+    float *cb = NULL;
+    if (b && floats_b > 0u) {
+        cb = (float *)malloc(floats_b * sizeof(float));
+        if (!cb) { free(ca); return; }
+        memcpy(cb, b, floats_b * sizeof(float));
+    }
+    memcpy(ca, a, floats_a * sizeof(float));
+    c->valid       = true;
+    c->arch_id     = arch_id;
+    memcpy(c->key_sha256, key, 32u);
+    c->used_vision = used_vision;
+    c->n_a         = n_a;
+    c->n_b         = n_b;
+    c->buf_a       = ca;
+    c->floats_a    = floats_a;
+    c->buf_b       = cb;
+    c->floats_b    = floats_b;
 }
 
 static void purge_host_allocator(void) {
@@ -398,7 +530,8 @@ static int eng_handle_step_boundary(q4_img_engine_t *eng,
 void q4_img_engine_close(q4_img_engine_t *eng) {
     if (!eng) return;
     atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
-    /* Free persistent GPU VAE cache & tiny FLUX.2 modulation cache BEFORE closing files! */
+    /* Free persistent GPU VAE cache, TE prompt cache & tiny FLUX.2 modulation cache BEFORE closing files! */
+    te_prompt_cache_clear(&eng->te_cache);
     free(eng->f2_mod_cache.buf);
     memset(&eng->f2_mod_cache, 0, sizeof(eng->f2_mod_cache));
     q4_img_vae_ocl_cache_destroy(eng->vae_ocl_cache);
@@ -682,7 +815,8 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
             }
         }
 
-        if (has_ref_image && q4_img_ming_te_has_vision(eng->te)) {
+        bool want_vis = (has_ref_image && q4_img_ming_te_has_vision(eng->te));
+        if (want_vis) {
             rc = q4_img_read_png_rgba(req->ref_image_path, &ref_rgba_pre, &ref_rgba_w, &ref_rgba_h, NULL);
             if (rc != Q4_IMG_OK || !ref_rgba_pre) {
                 free(prompt_ids);
@@ -690,15 +824,31 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
                 eng_set_err(eng, "failed to read --ref-image PNG/RGBA for Stage 1 vision");
                 return (rc != Q4_IMG_OK) ? rc : Q4_IMG_ERR_FORMAT;
             }
-            rc = q4_img_ming_te_encode_with_image_ex(eng->te, eng->rpc, prompt_ids, n_ids,
-                                                     ref_rgba_pre, ref_rgba_w, ref_rgba_h,
-                                                     &scale_embeds, &cap_feats_2, &n_direct,
-                                                     &total_pcycles, &te_tm);
-            if (rc == Q4_IMG_OK) te_used_vision = true;
-        } else {
-            rc = q4_img_ming_te_encode_ex(eng->te, eng->rpc, prompt_ids, n_ids,
-                                          &scale_embeds, &cap_feats_2, &total_pcycles, &te_tm);
-            n_direct = n_ids;
+        }
+
+        uint8_t te_key[32];
+        q4_img_te_cache_compute_key(dh->arch_id, eng->te->hdr.payload_sha256, eng->te->file_size,
+                                    prompt_ids, n_ids, n_ids,
+                                    want_vis ? ref_rgba_pre : NULL,
+                                    want_vis ? ref_rgba_w : 0u,
+                                    want_vis ? ref_rgba_h : 0u,
+                                    te_key);
+        const bool te_cache_hit = te_prompt_cache_lookup(&eng->te_cache, dh->arch_id, te_key,
+                                                         &scale_embeds, &n_scale,
+                                                         &cap_feats_2, &n_direct,
+                                                         &te_used_vision);
+        if (!te_cache_hit) {
+            if (want_vis) {
+                rc = q4_img_ming_te_encode_with_image_ex(eng->te, eng->rpc, prompt_ids, n_ids,
+                                                         ref_rgba_pre, ref_rgba_w, ref_rgba_h,
+                                                         &scale_embeds, &cap_feats_2, &n_direct,
+                                                         &total_pcycles, &te_tm);
+                if (rc == Q4_IMG_OK) te_used_vision = true;
+            } else {
+                rc = q4_img_ming_te_encode_ex(eng->te, eng->rpc, prompt_ids, n_ids,
+                                              &scale_embeds, &cap_feats_2, &total_pcycles, &te_tm);
+                n_direct = n_ids;
+            }
         }
         free(prompt_ids);
         if (rc != Q4_IMG_OK) {
@@ -734,6 +884,12 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
             return rc;
         }
         n_scale = 256u;
+        if (!te_cache_hit && scale_embeds) {
+            te_prompt_cache_store(&eng->te_cache, dh->arch_id, te_key, te_used_vision,
+                                  scale_embeds, (size_t)n_scale * 2560u, n_scale,
+                                  cap_feats_2, (cap_feats_2 && n_direct > 0u) ? ((size_t)n_direct * 3840u) : 0u,
+                                  n_direct);
+        }
     }
 
     if (req->dump_stage_dir && req->dump_stage_dir[0]) {
@@ -778,6 +934,10 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
     /* =====================================================================
      * STAGE 2: Real 34-Block Ming-Image-0.2-Design S3-DiT FlowMatchEuler
      * ===================================================================== */
+    if (q4_img_is_low_ram_device()) {
+        te_prompt_cache_clear(&eng->te_cache);
+        q4_img_vae_ocl_cache_trim_weights(eng->vae_ocl_cache);
+    }
     const uint64_t t_s2_0 = q4_img_now_ns();
     q4_img_sched_cfg_t scfg;
     q4_img_sched_cfg_for_arch(dh->arch_id, steps, n_patch,
@@ -1328,8 +1488,16 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
             }
         }
         n_txt = Q4_IMG_QWEN3_MAX_SEQ_LEN;
-        rc = q4_img_qwen3_te_encode_ex(eng->te, eng->rpc, token_ids, n_txt, n_valid,
-                                       &prompt_embeds, &total_pcycles, &te_tm);
+        uint8_t te_key[32];
+        q4_img_te_cache_compute_key(dh->arch_id, eng->te->hdr.payload_sha256, eng->te->file_size,
+                                    token_ids, n_txt, n_valid, NULL, 0u, 0u, te_key);
+        const bool te_cache_hit = te_prompt_cache_lookup(&eng->te_cache, dh->arch_id, te_key,
+                                                         &prompt_embeds, &n_txt,
+                                                         NULL, NULL, NULL);
+        if (!te_cache_hit) {
+            rc = q4_img_qwen3_te_encode_ex(eng->te, eng->rpc, token_ids, n_txt, n_valid,
+                                           &prompt_embeds, &total_pcycles, &te_tm);
+        }
         if (rc != Q4_IMG_OK) {
             const double s1_ms = (double)(q4_img_now_ns() - t_s1_0) * 1e-6;
             if (rc == Q4_IMG_ERR_PREEMPTED &&
@@ -1360,6 +1528,11 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
             }
             eng_set_err(eng, "Stage 1 Qwen3-4B 27L TE forward failed");
             return rc;
+        }
+        if (!te_cache_hit && prompt_embeds) {
+            te_prompt_cache_store(&eng->te_cache, dh->arch_id, te_key, false,
+                                  prompt_embeds, (size_t)n_txt * 7680u, n_txt,
+                                  NULL, 0u, 0u);
         }
     }
 
@@ -1401,6 +1574,10 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     /* =====================================================================
      * STAGE 2: FLUX.2-klein-4B 25-Block DiT (4-Step Empirical Mu, FBCache OFF)
      * ===================================================================== */
+    if (q4_img_is_low_ram_device()) {
+        te_prompt_cache_clear(&eng->te_cache);
+        q4_img_vae_ocl_cache_trim_weights(eng->vae_ocl_cache);
+    }
     const uint64_t t_s2_0 = q4_img_now_ns();
     q4_img_sched_cfg_t scfg;
     q4_img_sched_cfg_for_arch(dh->arch_id, steps, n_img_tok, dh->flow_base_shift, dh->default_cfg, &scfg);

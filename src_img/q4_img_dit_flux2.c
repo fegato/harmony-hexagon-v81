@@ -191,7 +191,9 @@ struct q4_img_flux2_dit {
     bool     dsp_t1_va40;
     bool     dsp_t1_failed;
 
-    /* Telemetry */
+    /* Telemetry & init RAM snapshot for <10 GB auto Path-A-strict budgeting (#2020) */
+    uint64_t init_mem_total_bytes;
+    uint64_t init_mem_avail_bytes;
     double   io_ms;
     double   dsp_ms;
     double   glue_ms;
@@ -603,6 +605,10 @@ static int f2_io_start_alloc_dmabuf(flux2_io_t *io, q4_img_fastrpc_t *rpc,
 static bool f2_can_alloc_dma_slot(q4_img_flux2_dit_t *d, int32_t cid, size_t need_bytes) {
     if (cid < 0 || cid >= (int32_t)FLUX2_DIT_CACHE_SLOTS) return false;
     if (d->cache_budget_mb < 0 || d->dma_cache_exhausted) return false;
+    if (q4_img_should_auto_path_a_strict(d->init_mem_total_bytes, d->init_mem_avail_bytes,
+                                         d->cache_budget_mb)) {
+        return false;
+    }
     if (d->dma_cache[cid].host) return false;
 
     const size_t al = f2_align_up(need_bytes, 4096u);
@@ -625,6 +631,10 @@ static bool f2_can_alloc_dma_slot(q4_img_flux2_dit_t *d, int32_t cid, size_t nee
 static void f2_maybe_alloc_ram_cache(q4_img_flux2_dit_t *d, int32_t cid, size_t need_bytes) {
     if (cid < 0 || cid >= (int32_t)FLUX2_DIT_CACHE_SLOTS) return;
     if (d->cache_budget_mb < 0 || d->cache_exhausted) return;
+    if (q4_img_should_auto_path_a_strict(d->init_mem_total_bytes, d->init_mem_avail_bytes,
+                                         d->cache_budget_mb)) {
+        return;
+    }
     if (d->ram_cache[cid].ptr || d->dma_cache[cid].host) return;
 
     const size_t al = f2_align_up(need_bytes, 4096u);
@@ -1009,6 +1019,8 @@ int q4_img_flux2_dit_create(const q4_img_file_t *dit_file,
     f2_slab_init(&d->ping[0]);
     f2_slab_init(&d->ping[1]);
     for (uint32_t i = 0u; i < FLUX2_DIT_CACHE_SLOTS; i++) f2_slab_init(&d->dma_cache[i]);
+    d->init_mem_total_bytes = q4_img_mem_total_bytes();
+    d->init_mem_avail_bytes = q4_img_mem_available_bytes();
 
     int rc = f2_bind_all(dit_file, d);
     if (rc != Q4_IMG_OK) goto fail;
@@ -1913,7 +1925,9 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
 
     /* 5. Stream & execute all 25 transformer blocks (Direct dma40 cache + ping-pong fallback!) */
     const uint32_t total_blks = FLUX2_DIT_N_DOUBLE + FLUX2_DIT_N_SINGLE;
-    bool x_in_t1 = use_fused_dsp;
+    bool x_in_t1           = use_fused_dsp;
+    bool x_dsp_resident    = false;
+    bool rope_dsp_resident = false;
 
     if (!blk0_started) {
         rc = f2_start_block_prefetch(d, 0u, 0u, can_dma_cache, true, &cur_io_mode);
@@ -2028,12 +2042,23 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
 
         /* Overlap next block (alloc + O_DIRECT + sync) behind current block Hexagon compute!
          * Track launched mode in cur_io_mode immediately so ANY error/OOM break drains it (#120). */
+        bool nxt_has_dsp_va = false;
         if (idx + 1u < total_blks) {
             f2_blk_io_mode_t nxt_io_mode = F2_IO_NONE;
             int prc = f2_start_block_prefetch(d, idx + 1u, nxt_slot, can_dma_cache, true, &nxt_io_mode);
             if (prc != Q4_IMG_OK) { rc = prc; break; }
             cur_io_mode = nxt_io_mode;
+            const bool    nxt_is_dbl = ((idx + 1u) < FLUX2_DIT_N_DOUBLE);
+            const int32_t nxt_cid    = nxt_is_dbl ? d->dbl[idx + 1u].cache_id
+                                                  : d->sgl[idx + 1u - FLUX2_DIT_N_DOUBLE].cache_id;
+            if ((cur_io_mode == F2_IO_NONE || cur_io_mode == F2_IO_DMA_EXISTING) &&
+                nxt_cid >= 0 && d->dma_cache[nxt_cid].dsp_va != 0ULL) {
+                nxt_has_dsp_va = true;
+            } else if (cur_io_mode == F2_IO_PING && d->ping[nxt_slot].dsp_va != 0ULL) {
+                nxt_has_dsp_va = true;
+            }
         }
+        const bool want_x_out_res = (idx + 1u < total_blks && nxt_has_dsp_va);
 
         const uint64_t tc0    = q4_img_now_ns();
         const uint8_t *s_host = (const uint8_t *)cur_slab->host;
@@ -2071,7 +2096,10 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 dp.n_heads       = FLUX2_DIT_HEADS;
                 dp.head_dim      = FLUX2_DIT_HEAD_DIM;
                 dp.norm_eps      = eps;
-                dp.flags         = IMG_ATTN_FLAG_SAGE_INT8_QK;
+                dp.flags         = IMG_ATTN_FLAG_SAGE_INT8_QK |
+                                   (x_dsp_resident    ? Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  : 0u) |
+                                   (want_x_out_res    ? Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT : 0u) |
+                                   (rope_dsp_resident ? Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  : 0u);
 
                 f2_fill_wref(&d->file->tensors[db->img_qkv],      s_va + (d->file->tensors[db->img_qkv].file_offset      - db->span_off), s_va40, &dp.w_img_qkv);
                 f2_fill_wref(&d->file->tensors[db->img_proj],     s_va + (d->file->tensors[db->img_proj].file_offset     - db->span_off), s_va40, &dp.w_img_proj);
@@ -2086,10 +2114,16 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 int drc = q4_img_fastrpc_double_block(d->rpc, &dp, &pc);
                 if (drc == Q4_IMG_OK) {
                     if (io_pcycles) *io_pcycles += pc;
-                    blk_done_fused = true;
+                    x_dsp_resident    = want_x_out_res;
+                    rope_dsp_resident = true;
+                    blk_done_fused    = true;
                 } else if (drc == Q4_IMG_ERR_PREEMPTED || drc == Q4_IMG_ERR_YIELDED) {
                     rc = drc;
+                    x_dsp_resident = false;
                     blk_done_fused = true;
+                } else {
+                    x_dsp_resident    = false;
+                    rope_dsp_resident = false;
                 }
             }
             if (!blk_done_fused) {
@@ -2128,7 +2162,10 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 sp.head_dim      = FLUX2_DIT_HEAD_DIM;
                 sp.attn_mode     = Q4_IMG_ATTN_FULL;
                 sp.norm_eps      = eps;
-                sp.flags         = IMG_ATTN_FLAG_SAGE_INT8_QK;
+                sp.flags         = IMG_ATTN_FLAG_SAGE_INT8_QK |
+                                   (x_dsp_resident    ? Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  : 0u) |
+                                   (want_x_out_res    ? Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT : 0u) |
+                                   (rope_dsp_resident ? Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  : 0u);
 
                 f2_fill_wref(&d->file->tensors[sb->linear1], s_va + (d->file->tensors[sb->linear1].file_offset - sb->span_off), s_va40, &sp.w_linear1);
                 f2_fill_wref(&d->file->tensors[sb->linear2], s_va + (d->file->tensors[sb->linear2].file_offset - sb->span_off), s_va40, &sp.w_linear2);
@@ -2137,10 +2174,16 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 int src_rc = q4_img_fastrpc_single_block(d->rpc, &sp, &pc);
                 if (src_rc == Q4_IMG_OK) {
                     if (io_pcycles) *io_pcycles += pc;
-                    blk_done_fused = true;
+                    x_dsp_resident    = want_x_out_res;
+                    rope_dsp_resident = true;
+                    blk_done_fused    = true;
                 } else if (src_rc == Q4_IMG_ERR_PREEMPTED || src_rc == Q4_IMG_ERR_YIELDED) {
                     rc = src_rc;
+                    x_dsp_resident = false;
                     blk_done_fused = true;
+                } else {
+                    x_dsp_resident    = false;
+                    rope_dsp_resident = false;
                 }
             }
             if (!blk_done_fused) {

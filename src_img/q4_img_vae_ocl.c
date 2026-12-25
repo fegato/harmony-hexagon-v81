@@ -1661,6 +1661,15 @@ void q4_img_vae_ocl_cache_destroy(q4_img_vae_ocl_cache_t *cache) {
     free(cache);
 }
 
+void q4_img_vae_ocl_cache_trim_weights(q4_img_vae_ocl_cache_t *cache) {
+    if (!cache) return;
+    pthread_mutex_lock(&cache->mu);
+    if (cache->ctx_ready) {
+        ocl_cache_clear_weights(cache);
+    }
+    pthread_mutex_unlock(&cache->mu);
+}
+
 /* ---- Kernel Enqueue Helpers ---- */
 
 static bool ocl_enq_in_pack(ocl_vae_ctx_t *o, ocl_mem x_nchw, ocl_mem y_nc4_f16,
@@ -1887,69 +1896,44 @@ static void ocl_prof_mark(ocl_vae_ctx_t *o, const char *stage, uint64_t *t_last)
  * 1. AutoencoderKLQwenImage (WanVAE) OpenCL v6 GPU Decoder (Cached & Direct)
  * ========================================================================= */
 
-int q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
-                                     const q4_img_file_t *vae_file,
+static int wan_vae_decode_ocl_locked(q4_img_vae_ocl_cache_t *c,
+                                     bool warm_hit,
+                                     uint64_t t_init0,
                                      const float *latents_chw,
                                      uint32_t h_lat,
                                      uint32_t w_lat,
                                      bool divide_by_scaling_factor,
                                      bool clamp_neg1_pos1,
                                      float *out_rgba_f32,
-                                     q4_img_vae_timing_t *out_timing) {
-    if (out_timing) memset(out_timing, 0, sizeof(*out_timing));
-    if (!vae_file || !latents_chw || !out_rgba_f32 || h_lat == 0u || w_lat == 0u ||
-        vae_file->hdr.arch_id != (uint32_t)Q4_IMG_ARCH_VAE_QWEN_WAN ||
-        vae_file->tensor_count < 146u) {
-        return Q4_IMG_ERR_ARG;
-    }
-
-    const uint64_t t_init0 = q4_img_now_ns();
-    q4_img_vae_ocl_cache_t *c = cache;
-    bool owned_cache = false;
-    if (!c) {
-        c = q4_img_vae_ocl_cache_create();
-        if (!c) return Q4_IMG_ERR_OOM;
-        owned_cache = true;
-    }
-
-    pthread_mutex_lock(&c->mu);
-    const bool warm_hit = ocl_cache_matches_file(c, vae_file);
-    if (!ocl_cache_ensure_loaded(c, vae_file)) {
-        pthread_mutex_unlock(&c->mu);
-        if (owned_cache) q4_img_vae_ocl_cache_destroy(c);
-        return Q4_IMG_ERR_DSP;
-    }
+                                     q4_img_vae_timing_t *out_timing,
+                                     bool log_banner) {
     ocl_vae_ctx_t *o = &c->o;
     const ocl_wan_weights_t *w = &c->wan;
 
     const uint64_t t_run0 = q4_img_now_ns();
-    if (out_timing) out_timing->other_ms += (double)(t_run0 - t_init0) * 1e-6;
+    if (out_timing && log_banner) out_timing->other_ms += (double)(t_run0 - t_init0) * 1e-6;
     uint64_t t_prof = t_run0;
 
-    /* Pre-allocate ALL stage activations + mid_attn scratch ONCE (zero mid-decode allocs!) */
+    /* Pre-allocate ALL stage activations ONCE (alias mid_attn qkv_nc4 -> tmp_f32 and
+     * qkv_row -> nxt since max_f32_bytes = 6144*sp0*4 >= 5.33x mid_qkv_bytes = 1152*sp0*4:
+     * saves -36 MiB @ 512^2 / -144 MiB @ 1024^2 with 0-ULP bit-exact output!). */
     const size_t sp0           = (size_t)h_lat * (size_t)w_lat;
     const size_t max_f32_bytes = 6144u  * sp0 * sizeof(float);
     const size_t max_f16_bytes = 12288u * sp0 * sizeof(uint16_t);
-    const size_t mid_qkv_bytes = 3u * 384u * sp0 * sizeof(float);
-    ocl_mem cur = NULL, nxt = NULL, tmp_f32 = NULL, tmp_f16 = NULL;
-    ocl_mem qkv_nc4 = NULL, qkv_row = NULL, d_in = NULL;
-    ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS;
-    ocl_int e4 = OCL_SUCCESS, e5 = OCL_SUCCESS, e6 = OCL_SUCCESS;
+    ocl_mem cur = NULL, nxt = NULL, tmp_f32 = NULL, tmp_f16 = NULL, d_in = NULL;
+    ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS, e6 = OCL_SUCCESS;
     cur     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &e0);
     nxt     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &e1);
     tmp_f32 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &e2);
     tmp_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f16_bytes, NULL, &e3);
-    qkv_nc4 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes, NULL, &e4);
-    qkv_row = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes, NULL, &e5);
     d_in    = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
                                  16u * sp0 * sizeof(float), (void *)latents_chw, &e6);
-    bool ok = (cur && e0 == OCL_SUCCESS &&
-               nxt && e1 == OCL_SUCCESS &&
-               tmp_f32 && e2 == OCL_SUCCESS &&
-               tmp_f16 && e3 == OCL_SUCCESS &&
-               qkv_nc4 && e4 == OCL_SUCCESS &&
-               qkv_row && e5 == OCL_SUCCESS &&
-               d_in && e6 == OCL_SUCCESS);
+    const bool alloc_ok = (cur && e0 == OCL_SUCCESS &&
+                           nxt && e1 == OCL_SUCCESS &&
+                           tmp_f32 && e2 == OCL_SUCCESS &&
+                           tmp_f16 && e3 == OCL_SUCCESS &&
+                           d_in && e6 == OCL_SUCCESS);
+    bool ok = alloc_ok;
 
     if (ok) {
         uint32_t H = h_lat, W = w_lat;
@@ -1959,9 +1943,9 @@ int q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
         if (ok) ok = ocl_enq_f32_to_f16(o, nxt, tmp_f16, 4u * (uint32_t)sp0);
         if (ok) ok = ocl_enq_conv(c, &w->conv_in, tmp_f16, NULL, cur, H, W);
 
-        /* mid_block */
+        /* mid_block (in-order queue: tmp_f32 dead throughout mid_attn; nxt dead until proj_w!) */
         if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r0, cur, nxt, tmp_f32, tmp_f16, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
-        if (ok) { ok = ocl_run_mid_attn(c, w->mid_norm_g, NULL, &w->mid_qkv, &w->mid_proj, cur, nxt, tmp_f16, qkv_nc4, qkv_row, 384u, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
+        if (ok) { ok = ocl_run_mid_attn(c, w->mid_norm_g, NULL, &w->mid_qkv, &w->mid_proj, cur, nxt, tmp_f16, tmp_f32, nxt, 384u, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
         if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r1, cur, nxt, tmp_f32, tmp_f16, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
         ocl_prof_mark(o, "mid", &t_prof);
 
@@ -2023,26 +2007,118 @@ int q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
     }
 
     const double gpu_ms = (double)(q4_img_now_ns() - t_run0) * 1e-6;
-    if (out_timing) out_timing->gemm_ms = gpu_ms;
-    if (ok) {
-        fprintf(stderr, "[q4-img] WanVAE OpenCL v6 BN32 GPU decode ok (%ux%u, bin=%s, wcache=%s, init=%.1f ms, gpu=%.1f ms)\n",
-                w_lat * 8u, h_lat * 8u, o->cache_hit ? "hit" : "miss",
-                warm_hit ? "hit" : "cold",
-                (double)(t_run0 - t_init0) * 1e-6, gpu_ms);
-    } else {
-        fprintf(stderr, "[q4-img] WanVAE OpenCL v6 GPU decode failed; falling back to Hexagon/CPU\n");
+    if (out_timing) out_timing->gemm_ms += gpu_ms;
+    if (log_banner) {
+        if (ok) {
+            fprintf(stderr, "[q4-img] WanVAE OpenCL v6 BN32 GPU decode ok (%ux%u, bin=%s, wcache=%s, init=%.1f ms, gpu=%.1f ms)\n",
+                    w_lat * 8u, h_lat * 8u, o->cache_hit ? "hit" : "miss",
+                    warm_hit ? "hit" : "cold",
+                    (double)(t_run0 - t_init0) * 1e-6, gpu_ms);
+        } else if (alloc_ok) {
+            fprintf(stderr, "[q4-img] WanVAE OpenCL v6 GPU decode failed; falling back to Hexagon/CPU\n");
+        }
     }
 
     if (d_in)    o->cl.ReleaseMemObject(d_in);
-    if (qkv_nc4) o->cl.ReleaseMemObject(qkv_nc4);
-    if (qkv_row) o->cl.ReleaseMemObject(qkv_row);
     if (cur)     o->cl.ReleaseMemObject(cur);
     if (nxt)     o->cl.ReleaseMemObject(nxt);
     if (tmp_f32) o->cl.ReleaseMemObject(tmp_f32);
     if (tmp_f16) o->cl.ReleaseMemObject(tmp_f16);
+    if (ok) return Q4_IMG_OK;
+    return alloc_ok ? Q4_IMG_ERR_DSP : Q4_IMG_ERR_OOM;
+}
+
+typedef struct wan_ocl_tile_ctx {
+    q4_img_vae_ocl_cache_t *c;
+    bool                    warm_hit;
+    uint64_t                t_init0;
+    bool                    divide_by_scaling_factor;
+    bool                    clamp_neg1_pos1;
+    q4_img_vae_timing_t    *out_timing;
+} wan_ocl_tile_ctx_t;
+
+static int wan_ocl_tile_cb(const float *tile_lat,
+                           uint32_t c_ch,
+                           uint32_t th,
+                           uint32_t tw,
+                           float *tile_rgba_chw,
+                           void *user) {
+    (void)c_ch;
+    wan_ocl_tile_ctx_t *ctx = (wan_ocl_tile_ctx_t *)user;
+    return wan_vae_decode_ocl_locked(ctx->c, ctx->warm_hit, ctx->t_init0,
+                                     tile_lat, th, tw,
+                                     ctx->divide_by_scaling_factor,
+                                     ctx->clamp_neg1_pos1,
+                                     tile_rgba_chw, ctx->out_timing, false);
+}
+
+int q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
+                                     const q4_img_file_t *vae_file,
+                                     const float *latents_chw,
+                                     uint32_t h_lat,
+                                     uint32_t w_lat,
+                                     bool divide_by_scaling_factor,
+                                     bool clamp_neg1_pos1,
+                                     float *out_rgba_f32,
+                                     q4_img_vae_timing_t *out_timing) {
+    if (out_timing) memset(out_timing, 0, sizeof(*out_timing));
+    if (!vae_file || !latents_chw || !out_rgba_f32 || h_lat == 0u || w_lat == 0u ||
+        vae_file->hdr.arch_id != (uint32_t)Q4_IMG_ARCH_VAE_QWEN_WAN ||
+        vae_file->tensor_count < 146u) {
+        return Q4_IMG_ERR_ARG;
+    }
+
+    const uint64_t t_init0 = q4_img_now_ns();
+    q4_img_vae_ocl_cache_t *c = cache;
+    bool owned_cache = false;
+    if (!c) {
+        c = q4_img_vae_ocl_cache_create();
+        if (!c) return Q4_IMG_ERR_OOM;
+        owned_cache = true;
+    }
+
+    pthread_mutex_lock(&c->mu);
+    const bool warm_hit = ocl_cache_matches_file(c, vae_file);
+    if (!ocl_cache_ensure_loaded(c, vae_file)) {
+        pthread_mutex_unlock(&c->mu);
+        if (owned_cache) q4_img_vae_ocl_cache_destroy(c);
+        return Q4_IMG_ERR_DSP;
+    }
+
+    const size_t   sp0          = (size_t)h_lat * (size_t)w_lat;
+    const uint64_t est_act_b    = 4ULL * 6144ULL * (uint64_t)sp0 * sizeof(float);
+    const uint64_t avail_b      = q4_img_mem_available_bytes();
+    const bool     prefer_tiled = ((h_lat > 64u || w_lat > 64u) &&
+                                   avail_b > 0ULL &&
+                                   avail_b < est_act_b + (512ULL * 1024ULL * 1024ULL));
+
+    int rc = Q4_IMG_ERR_OOM;
+    if (!prefer_tiled) {
+        rc = wan_vae_decode_ocl_locked(c, warm_hit, t_init0, latents_chw, h_lat, w_lat,
+                                       divide_by_scaling_factor, clamp_neg1_pos1,
+                                       out_rgba_f32, out_timing, true);
+    }
+    if ((prefer_tiled || rc == Q4_IMG_ERR_OOM) && (h_lat > 32u || w_lat > 32u)) {
+        /* OOM-safe / tight-RAM feathered 4-ch RGBA OpenCL tiling:
+         * 1024x1024 uses 512x512 tiles (-1.27 GiB GPU RAM!); 512x512 OOM uses 256x256 tiles! */
+        const uint32_t tile_px = (h_lat > 64u || w_lat > 64u) ? 512u : 256u;
+        const uint32_t ov_px   = (tile_px >= 512u) ? 64u : 32u;
+        q4_img_vae_tile_params_t tp = { tile_px, ov_px, 8u };
+        wan_ocl_tile_ctx_t tctx = {
+            c, warm_hit, t_init0, divide_by_scaling_factor, clamp_neg1_pos1, out_timing
+        };
+        if (out_timing) out_timing->other_ms = (double)(q4_img_now_ns() - t_init0) * 1e-6;
+        rc = q4_img_vae_decode_tiled_rgba(latents_chw, 16u, h_lat, w_lat, &tp,
+                                          wan_ocl_tile_cb, &tctx, out_rgba_f32);
+        if (rc == Q4_IMG_OK) {
+            fprintf(stderr, "[q4-img] WanVAE OpenCL v6 tiled RGBA decode ok (%ux%u, tile=%u, ov=%u, gpu=%.1f ms)\n",
+                    w_lat * 8u, h_lat * 8u, tile_px, ov_px, out_timing ? out_timing->gemm_ms : 0.0);
+        }
+    }
+
     pthread_mutex_unlock(&c->mu);
     if (owned_cache) q4_img_vae_ocl_cache_destroy(c);
-    return ok ? Q4_IMG_OK : Q4_IMG_ERR_DSP;
+    return (rc == Q4_IMG_OK) ? Q4_IMG_OK : Q4_IMG_ERR_DSP;
 }
 
 int q4_img_wan_vae_decode_ocl_f32(const q4_img_file_t *vae_file,
@@ -2146,27 +2222,22 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
         if (up_el[i] > peak_f32_el) peak_f32_el = up_el[i];
         if (up_el[i] > peak_f16_el) peak_f16_el = up_el[i];
     }
+    if ((size_t)3u * C3 * sp0 > peak_f32_el) peak_f32_el = (size_t)3u * C3 * sp0;
     if (peak_f32_el > peak_f16_el) peak_f16_el = peak_f32_el;
-    const size_t mid_qkv_bytes = (size_t)3u * C3 * sp0 * sizeof(float);
 
-    ocl_mem cur = NULL, nxt = NULL, tmp_f32 = NULL, tmp_f16 = NULL;
-    ocl_mem qkv_nc4 = NULL, qkv_row = NULL, d_in = NULL;
-    ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS;
-    ocl_int e4 = OCL_SUCCESS, e5 = OCL_SUCCESS, e6 = OCL_SUCCESS;
+    /* Alias mid_attn qkv_nc4 -> tmp_f32 and qkv_row -> nxt (in-order queue; -36/-144 MiB GPU RAM!). */
+    ocl_mem cur = NULL, nxt = NULL, tmp_f32 = NULL, tmp_f16 = NULL, d_in = NULL;
+    ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS, e6 = OCL_SUCCESS;
     cur     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &e0);
     nxt     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &e1);
     tmp_f32 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &e2);
     tmp_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f16_el * sizeof(uint16_t), NULL, &e3);
-    qkv_nc4 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes,                  NULL, &e4);
-    qkv_row = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, mid_qkv_bytes,                  NULL, &e5);
     d_in    = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
                                  32u * sp0 * sizeof(float), (void *)z32_ptr, &e6);
     bool ok = (cur && e0 == OCL_SUCCESS &&
                nxt && e1 == OCL_SUCCESS &&
                tmp_f32 && e2 == OCL_SUCCESS &&
                tmp_f16 && e3 == OCL_SUCCESS &&
-               qkv_nc4 && e4 == OCL_SUCCESS &&
-               qkv_row && e5 == OCL_SUCCESS &&
                d_in && e6 == OCL_SUCCESS);
 
     if (ok) {
@@ -2180,7 +2251,7 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
 
         /* mid_block */
         if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r[0], cur, nxt, tmp_f32, tmp_f16, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
-        if (ok) { ok = ocl_run_mid_attn(c, w->mid_gn_g, w->mid_gn_b, &w->mid_qkv, &w->mid_proj, cur, nxt, tmp_f16, qkv_nc4, qkv_row, C3, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
+        if (ok) { ok = ocl_run_mid_attn(c, w->mid_gn_g, w->mid_gn_b, &w->mid_qkv, &w->mid_proj, cur, nxt, tmp_f16, tmp_f32, nxt, C3, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
         if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r[1], cur, nxt, tmp_f32, tmp_f16, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
         ocl_prof_mark(o, "f2_mid", &t_prof);
 
@@ -2240,8 +2311,6 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
 
     free(z32_host);
     if (d_in)    o->cl.ReleaseMemObject(d_in);
-    if (qkv_nc4) o->cl.ReleaseMemObject(qkv_nc4);
-    if (qkv_row) o->cl.ReleaseMemObject(qkv_row);
     if (cur)     o->cl.ReleaseMemObject(cur);
     if (nxt)     o->cl.ReleaseMemObject(nxt);
     if (tmp_f32) o->cl.ReleaseMemObject(tmp_f32);

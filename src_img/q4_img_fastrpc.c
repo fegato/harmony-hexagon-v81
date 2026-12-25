@@ -231,6 +231,20 @@ q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t
                     rpc->caps.dma40_supported   = (arch >= 0x81u);
                     snprintf(rpc->caps.backend_name, sizeof(rpc->caps.backend_name),
                              (arch >= 0x81u) ? "hexagon-v81" : "hexagon-v79");
+#ifdef DSPRPC_CONTROL_LATENCY
+                    /* FastRPC low-latency QoS (NG-HW-16): RPC_POLL_QOS(3, 1000 us) cuts RTT
+                     * 93.7 -> 56.0 us (-40%); hard-clamped <= 5000 us (never pass 10000 us!). */
+                    {
+                        struct remote_rpc_control_latency lc;
+                        memset(&lc, 0, sizeof(lc));
+                        lc.enable  = 3u;     /* RPC_POLL_QOS */
+                        lc.latency = 1000u;  /* 1 ms poll window */
+                        int qrc = remote_handle64_control(h, DSPRPC_CONTROL_LATENCY, &lc, sizeof(lc));
+                        if (qrc != 0) {
+                            (void)remote_handle_control(DSPRPC_CONTROL_LATENCY, &lc, sizeof(lc));
+                        }
+                    }
+#endif
 #if defined(Q4_IMG_HAVE_DSP_PREEMPT)
                     /* Bind a 4 KiB 32-bit T1 DMA-BUF preemption control word for zero-RPC
                      * mid-block cancel signaling; gracefully fall back if an older skel lacks v2.1. */

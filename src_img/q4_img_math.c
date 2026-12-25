@@ -674,7 +674,36 @@ static void qgemm_worker(void *arg, uint32_t tid, uint32_t nt) {
             float c10 = b0, c11 = b1, c12 = b2, c13 = b3;
             float c20 = b0, c21 = b1, c22 = b2, c23 = b3;
             float c30 = b0, c31 = b1, c32 = b2, c33 = b3;
-            for (uint32_t k = 0u; k < K; k++) {
+            uint32_t k = 0u;
+#if defined(__aarch64__)
+            float32x4_t v00 = vdupq_n_f32(0.0f), v01 = v00, v02 = v00, v03 = v00;
+            float32x4_t v10 = v00, v11 = v00, v12 = v00, v13 = v00;
+            float32x4_t v20 = v00, v21 = v00, v22 = v00, v23 = v00;
+            float32x4_t v30 = v00, v31 = v00, v32 = v00, v33 = v00;
+            for (; k + 4u <= K; k += 4u) {
+                const float32x4_t a0 = vld1q_f32(x0 + k);
+                const float32x4_t a1 = vld1q_f32(x1 + k);
+                const float32x4_t a2 = vld1q_f32(x2 + k);
+                const float32x4_t a3 = vld1q_f32(x3 + k);
+                const float32x4_t r0 = vld1q_f32(w0 + k);
+                const float32x4_t r1 = vld1q_f32(w1 + k);
+                const float32x4_t r2 = vld1q_f32(w2 + k);
+                const float32x4_t r3 = vld1q_f32(w3 + k);
+                v00 = vfmaq_f32(v00, a0, r0); v01 = vfmaq_f32(v01, a0, r1);
+                v02 = vfmaq_f32(v02, a0, r2); v03 = vfmaq_f32(v03, a0, r3);
+                v10 = vfmaq_f32(v10, a1, r0); v11 = vfmaq_f32(v11, a1, r1);
+                v12 = vfmaq_f32(v12, a1, r2); v13 = vfmaq_f32(v13, a1, r3);
+                v20 = vfmaq_f32(v20, a2, r0); v21 = vfmaq_f32(v21, a2, r1);
+                v22 = vfmaq_f32(v22, a2, r2); v23 = vfmaq_f32(v23, a2, r3);
+                v30 = vfmaq_f32(v30, a3, r0); v31 = vfmaq_f32(v31, a3, r1);
+                v32 = vfmaq_f32(v32, a3, r2); v33 = vfmaq_f32(v33, a3, r3);
+            }
+            c00 += vaddvq_f32(v00); c01 += vaddvq_f32(v01); c02 += vaddvq_f32(v02); c03 += vaddvq_f32(v03);
+            c10 += vaddvq_f32(v10); c11 += vaddvq_f32(v11); c12 += vaddvq_f32(v12); c13 += vaddvq_f32(v13);
+            c20 += vaddvq_f32(v20); c21 += vaddvq_f32(v21); c22 += vaddvq_f32(v22); c23 += vaddvq_f32(v23);
+            c30 += vaddvq_f32(v30); c31 += vaddvq_f32(v31); c32 += vaddvq_f32(v32); c33 += vaddvq_f32(v33);
+#endif
+            for (; k < K; k++) {
                 const float a0 = x0[k], a1 = x1[k], a2 = x2[k], a3 = x3[k];
                 const float v0 = w0[k], v1 = w1[k], v2 = w2[k], v3 = w3[k];
                 c00 += a0 * v0; c01 += a0 * v1; c02 += a0 * v2; c03 += a0 * v3;
@@ -701,7 +730,19 @@ static void qgemm_worker(void *arg, uint32_t tid, uint32_t nt) {
         for (; m < M; m++) {
             const float *xm = j->X + (size_t)m * K;
             float c0 = b0, c1 = b1, c2 = b2, c3 = b3;
-            for (uint32_t k = 0u; k < K; k++) {
+            uint32_t k = 0u;
+#if defined(__aarch64__)
+            float32x4_t q0 = vdupq_n_f32(0.0f), q1 = q0, q2 = q0, q3 = q0;
+            for (; k + 4u <= K; k += 4u) {
+                const float32x4_t ax = vld1q_f32(xm + k);
+                q0 = vfmaq_f32(q0, ax, vld1q_f32(w0 + k));
+                q1 = vfmaq_f32(q1, ax, vld1q_f32(w1 + k));
+                q2 = vfmaq_f32(q2, ax, vld1q_f32(w2 + k));
+                q3 = vfmaq_f32(q3, ax, vld1q_f32(w3 + k));
+            }
+            c0 += vaddvq_f32(q0); c1 += vaddvq_f32(q1); c2 += vaddvq_f32(q2); c3 += vaddvq_f32(q3);
+#endif
+            for (; k < K; k++) {
                 const float ax = xm[k];
                 c0 += ax * w0[k]; c1 += ax * w1[k]; c2 += ax * w2[k]; c3 += ax * w3[k];
             }
@@ -716,7 +757,13 @@ static void qgemm_worker(void *arg, uint32_t tid, uint32_t nt) {
         for (uint32_t m = 0u; m < M; m++) {
             const float *xm = j->X + (size_t)m * K;
             float acc = bn;
-            for (uint32_t k = 0u; k < K; k++) acc += xm[k] * w_blk[k];
+            uint32_t k = 0u;
+#if defined(__aarch64__)
+            float32x4_t q = vdupq_n_f32(0.0f);
+            for (; k + 4u <= K; k += 4u) q = vfmaq_f32(q, vld1q_f32(xm + k), vld1q_f32(w_blk + k));
+            acc += vaddvq_f32(q);
+#endif
+            for (; k < K; k++) acc += xm[k] * w_blk[k];
             if (j->accum) j->Y[(size_t)m * ys + n] += acc;
             else          j->Y[(size_t)m * ys + n]  = acc;
         }
@@ -911,29 +958,59 @@ void q4_img_rmsnorm_rows(const float *x,
     run_parallel((n_rows >= 32u) ? 8u : 1u, rms_rows_worker, &job);
 }
 
+typedef struct ln_rows_job {
+    const float *x;
+    float       *y;
+    uint32_t     n_rows;
+    uint32_t     dim;
+    float        eps;
+    double       inv_d;
+} ln_rows_job_t;
+
+static void ln_rows_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const ln_rows_job_t *j = (const ln_rows_job_t *)arg;
+    const uint32_t r0  = (uint32_t)(((uint64_t)j->n_rows * tid) / nt);
+    const uint32_t r1  = (uint32_t)(((uint64_t)j->n_rows * (tid + 1u)) / nt);
+    const uint32_t dim = j->dim;
+    for (uint32_t r = r0; r < r1; r++) {
+        const float *xr = j->x + (size_t)r * dim;
+        float       *yr = j->y + (size_t)r * dim;
+        /* Chan-shifted double reduction prevents catastrophic cancellation at +-1e5! */
+        const double x_ref = (double)xr[0];
+        double sum_d = 0.0;
+        for (uint32_t i = 0u; i < dim; i++) sum_d += (double)xr[i] - x_ref;
+        const double mean = x_ref + sum_d * j->inv_d;
+        double var = 0.0;
+        for (uint32_t i = 0u; i < dim; i++) {
+            const double d = (double)xr[i] - mean;
+            var += d * d;
+        }
+        const double inv = 1.0 / sqrt(var * j->inv_d + (double)j->eps);
+        uint32_t i = 0u;
+#if defined(__aarch64__)
+        /* NEON fast apply when mean fits safely within FP32 precision without cancellation */
+        if (fabs(mean) < 1.0e4) {
+            const float32x4_t vm = vdupq_n_f32((float)mean);
+            const float32x4_t vi = vdupq_n_f32((float)inv);
+            for (; i + 4u <= dim; i += 4u) {
+                vst1q_f32(yr + i, vmulq_f32(vsubq_f32(vld1q_f32(xr + i), vm), vi));
+            }
+        }
+#endif
+        for (; i < dim; i++) {
+            yr[i] = (float)(((double)xr[i] - mean) * inv);
+        }
+    }
+}
+
 void q4_img_layernorm_noaffine_rows(const float *x,
                                     float *y,
                                     uint32_t n_rows,
                                     uint32_t dim,
                                     float eps) {
     if (!x || !y || n_rows == 0u || dim == 0u) return;
-    const double inv_d = 1.0 / (double)dim;
-    for (uint32_t r = 0u; r < n_rows; r++) {
-        const float *xr = x + (size_t)r * dim;
-        float       *yr = y + (size_t)r * dim;
-        double sum = 0.0;
-        for (uint32_t i = 0u; i < dim; i++) sum += (double)xr[i];
-        const double mean = sum * inv_d;
-        double var = 0.0;
-        for (uint32_t i = 0u; i < dim; i++) {
-            double d = (double)xr[i] - mean;
-            var += d * d;
-        }
-        const double inv = 1.0 / sqrt(var * inv_d + (double)eps);
-        for (uint32_t i = 0u; i < dim; i++) {
-            yr[i] = (float)(((double)xr[i] - mean) * inv);
-        }
-    }
+    ln_rows_job_t job = { x, y, n_rows, dim, eps, 1.0 / (double)dim };
+    run_parallel((n_rows >= 32u) ? 8u : 1u, ln_rows_worker, &job);
 }
 
 typedef struct silu_job {

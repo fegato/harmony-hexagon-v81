@@ -5227,6 +5227,292 @@ static int test_v85_vtcm_and_hazards(void) {
     return fails;
 }
 
+/* =========================================================================
+ * Test 13: v3.0.2 Zero-Memcpy Out-of-Place HVX Kernels, HVX Copy/Zero,
+ *          S3-DiT Direct-B6 / Multi-Chunk Commit & DSP-Side ZERO_MASKED_X
+ * ========================================================================= */
+
+static int test_v302_dsp_perf_kernels(q4_img_session_t *sess) {
+    int fails = 0;
+
+    /* 13a. q4_img_hvx_rmsnorm_res_add_out_f32_v81: edge dims 32, 64, 3840 (oop & in-place) + A/B pcycles */
+    {
+        const uint32_t dims[3] = { 32u, 64u, 3840u };
+        float max_e_ref = 0.0f, max_e_old = 0.0f;
+        int nans = 0;
+        unsigned long long cyc_old = 0ULL, cyc_new = 0ULL;
+        for (int di = 0; di < 3; di++) {
+            const uint32_t D = dims[di];
+            const float inv_d = 1.0f / (float)D;
+            const float eps = 1e-5f;
+            float *x_in   = (float *)memalign(128u, (size_t)D * sizeof(float));
+            float *y_in   = (float *)memalign(128u, (size_t)D * sizeof(float));
+            float *eff_w  = (float *)memalign(128u, (size_t)D * sizeof(float));
+            float *dst_ip = (float *)memalign(128u, (size_t)D * sizeof(float));
+            float *dst_oo = (float *)memalign(128u, (size_t)D * sizeof(float));
+            float *dst_rf = (float *)memalign(128u, (size_t)D * sizeof(float));
+            for (uint32_t i = 0u; i < D; i++) {
+                x_in[i]  = rng_f32(-3.0f, 3.0f);
+                y_in[i]  = rng_f32(-2.0f, 2.0f);
+                eff_w[i] = rng_f32(-1.5f, 1.5f);
+            }
+            double ss = 0.0;
+            for (uint32_t i = 0u; i < D; i++) ss += (double)y_in[i] * (double)y_in[i];
+            float inv = 1.0f / sqrtf((float)(ss / (double)D) + eps);
+            for (uint32_t i = 0u; i < D; i++) dst_rf[i] = x_in[i] + y_in[i] * inv * eff_w[i];
+
+            /* Old path: memcpy(dst_ip, x_in) + in-place rmsnorm_res_add */
+            unsigned long long c0 = hexagon_sim_read_pcycles();
+            memcpy(dst_ip, x_in, (size_t)D * sizeof(float));
+            q4_img_hvx_rmsnorm_res_add_f32_v81(dst_ip, y_in, eff_w, D, inv_d, eps);
+            if (D == 3840u) cyc_old = hexagon_sim_read_pcycles() - c0;
+
+            /* New path: fused out-of-place rmsnorm_res_add_out (0 memcpy!) */
+            q4_img_rnres_out_arg_t ra = { dst_oo, x_in, y_in, eff_w, D, inv_d, eps };
+            c0 = hexagon_sim_read_pcycles();
+            q4_img_hvx_rmsnorm_res_add_out_f32_v81(&ra);
+            if (D == 3840u) cyc_new = hexagon_sim_read_pcycles() - c0;
+
+            for (uint32_t i = 0u; i < D; i++) {
+                if (isnan(dst_oo[i])) nans++;
+                float er = fabsf(dst_oo[i] - dst_rf[i]);
+                float eo = fabsf(dst_oo[i] - dst_ip[i]);
+                if (er > max_e_ref) max_e_ref = er;
+                if (eo > max_e_old) max_e_old = eo;
+            }
+            /* Also verify aliasing dst == x_in works identically */
+            memcpy(dst_oo, x_in, (size_t)D * sizeof(float));
+            q4_img_rnres_out_arg_t ra_ip = { dst_oo, dst_oo, y_in, eff_w, D, inv_d, eps };
+            q4_img_hvx_rmsnorm_res_add_out_f32_v81(&ra_ip);
+            for (uint32_t i = 0u; i < D; i++) {
+                float eo = fabsf(dst_oo[i] - dst_ip[i]);
+                if (eo > max_e_old) max_e_old = eo;
+            }
+            free(dst_rf); free(dst_oo); free(dst_ip); free(eff_w); free(y_in); free(x_in);
+        }
+        int ok = (nans == 0 && max_e_ref < 1e-5f && max_e_old == 0.0f);
+        printf("[V302] %-26s ref=%.2e diff_old=%.1e old=%llu new=%llu cyc (%.2fx) %s\n",
+               "HVX_RNRES_OUT_32_64_3840", max_e_ref, max_e_old, cyc_old, cyc_new,
+               (double)cyc_old / (double)(cyc_new ? cyc_new : 1ULL), ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
+    /* 13b. q4_img_hvx_gate_res_add_out_f32_v81: edge dims 32, 3840 + A/B pcycles */
+    {
+        const uint32_t dims[2] = { 32u, 3840u };
+        float max_e_ref = 0.0f, max_e_old = 0.0f;
+        unsigned long long cyc_old = 0ULL, cyc_new = 0ULL;
+        for (int di = 0; di < 2; di++) {
+            const uint32_t D = dims[di];
+            float *x_in   = (float *)memalign(128u, (size_t)D * sizeof(float));
+            float *gate   = (float *)memalign(128u, (size_t)D * sizeof(float));
+            float *y_in   = (float *)memalign(128u, (size_t)D * sizeof(float));
+            float *dst_ip = (float *)memalign(128u, (size_t)D * sizeof(float));
+            float *dst_oo = (float *)memalign(128u, (size_t)D * sizeof(float));
+            for (uint32_t i = 0u; i < D; i++) {
+                x_in[i] = rng_f32(-3.0f, 3.0f);
+                gate[i] = rng_f32(-1.0f, 1.0f);
+                y_in[i] = rng_f32(-2.0f, 2.0f);
+            }
+            unsigned long long c0 = hexagon_sim_read_pcycles();
+            memcpy(dst_ip, x_in, (size_t)D * sizeof(float));
+            q4_hvx_gate_res_add_f32_v81(dst_ip, gate, y_in, D);
+            if (D == 3840u) cyc_old = hexagon_sim_read_pcycles() - c0;
+
+            c0 = hexagon_sim_read_pcycles();
+            q4_img_hvx_gate_res_add_out_f32_v81(dst_oo, x_in, gate, y_in, D);
+            if (D == 3840u) cyc_new = hexagon_sim_read_pcycles() - c0;
+
+            for (uint32_t i = 0u; i < D; i++) {
+                float ref = x_in[i] + gate[i] * y_in[i];
+                float er  = fabsf(dst_oo[i] - ref);
+                float eo  = fabsf(dst_oo[i] - dst_ip[i]);
+                if (er > max_e_ref) max_e_ref = er;
+                if (eo > max_e_old) max_e_old = eo;
+            }
+            free(dst_oo); free(dst_ip); free(y_in); free(gate); free(x_in);
+        }
+        int ok = (max_e_ref < 1e-5f && max_e_old == 0.0f);
+        printf("[V302] %-26s ref=%.2e diff_old=%.1e old=%llu new=%llu cyc (%.2fx) %s\n",
+               "HVX_GATERES_OUT_32_3840", max_e_ref, max_e_old, cyc_old, cyc_new,
+               (double)cyc_old / (double)(cyc_new ? cyc_new : 1ULL), ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
+    /* 13c. q4_img_hvx_copy_f32_v81 & q4_img_hvx_zero_f32_v81 (32, 64, 96, 3840 + OOB canary) */
+    {
+        const uint32_t ns[4] = { 32u, 64u, 96u, 3840u };
+        const uint32_t canary = 0x3020CAFEu;
+        int bad = 0, oob = 0;
+        unsigned long long cyc_mc = 0ULL, cyc_hvx = 0ULL;
+        for (int ni = 0; ni < 4; ni++) {
+            const uint32_t N = ns[ni];
+            float *src = (float *)memalign(128u, (size_t)N * sizeof(float));
+            float *dst = (float *)memalign(128u, (size_t)(N + 32u) * sizeof(float));
+            float *ref = (float *)memalign(128u, (size_t)N * sizeof(float));
+            for (uint32_t i = 0u; i < N; i++) src[i] = rng_f32(-5.0f, 5.0f);
+            for (uint32_t i = 0u; i < N + 32u; i++) memcpy(&dst[i], &canary, 4u);
+
+            unsigned long long c0 = hexagon_sim_read_pcycles();
+            memcpy(ref, src, (size_t)N * sizeof(float));
+            if (N == 3840u) cyc_mc = hexagon_sim_read_pcycles() - c0;
+
+            c0 = hexagon_sim_read_pcycles();
+            q4_img_hvx_copy_f32_v81(dst, src, N);
+            if (N == 3840u) cyc_hvx = hexagon_sim_read_pcycles() - c0;
+
+            if (memcmp(dst, ref, (size_t)N * sizeof(float)) != 0) bad++;
+            for (uint32_t i = N; i < N + 32u; i++) {
+                uint32_t v = 0u; memcpy(&v, &dst[i], 4u);
+                if (v != canary) oob++;
+            }
+
+            q4_img_hvx_zero_f32_v81(dst, N);
+            for (uint32_t i = 0u; i < N; i++) {
+                uint32_t v = 0u; memcpy(&v, &dst[i], 4u);
+                if (v != 0u) bad++;
+            }
+            for (uint32_t i = N; i < N + 32u; i++) {
+                uint32_t v = 0u; memcpy(&v, &dst[i], 4u);
+                if (v != canary) oob++;
+            }
+            free(ref); free(dst); free(src);
+        }
+        int ok = (bad == 0 && oob == 0);
+        printf("[V302] %-26s bad=%d oob=%d memcpy=%llu hvx=%llu cyc (%.2fx) %s\n",
+               "HVX_COPY_ZERO_32_96_3840", bad, oob, cyc_mc, cyc_hvx,
+               (double)cyc_mc / (double)(cyc_hvx ? cyc_hvx : 1ULL), ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
+    /* 13d. S3-DiT single-chunk direct B6 vs multi-chunk 8T HVX commit + ZERO_MASKED_X + preemption rollback */
+    {
+        const uint32_t n_tot = 64u, H = 256u, M_mlp = 1024u, nh = 2u;
+        float   *x_init = (float   *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+        float   *x_1c   = (float   *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+        float   *x_mc   = (float   *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+        float   *x_ref  = (float   *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+        float   *x_pre  = (float   *)memalign(128u, (size_t)n_tot * H * sizeof(float));
+        float   *mod    = (float   *)memalign(128u, (size_t)4u * H * sizeof(float));
+        float   *an1    = (float   *)memalign(128u, (size_t)H * sizeof(float));
+        float   *an2    = (float   *)memalign(128u, (size_t)H * sizeof(float));
+        float   *fn1    = (float   *)memalign(128u, (size_t)H * sizeof(float));
+        float   *fn2    = (float   *)memalign(128u, (size_t)H * sizeof(float));
+        uint8_t *kmask  = (uint8_t *)memalign(128u, n_tot);
+        float   *w_f    = (float   *)memalign(128u, (size_t)3u * H * M_mlp * sizeof(float));
+        /* Big scratch -> single-chunk Phase B; tight scratch -> forces 2-chunk Phase B! */
+        const size_t scr_big = 2u * 1024u * 1024u;
+        const size_t scr_mc  = 4u * (size_t)H * sizeof(float)
+                             + 4u * (size_t)n_tot * H * sizeof(float) + 2048u;
+        uint8_t *scr = (uint8_t *)memalign(128u, scr_big);
+
+        for (size_t i = 0u; i < (size_t)n_tot * H; i++) x_init[i] = rng_f32(-1.2f, 1.2f);
+        for (uint32_t i = 0u; i < 4u * H; i++) mod[i] = rng_f32(-0.3f, 0.3f);
+        for (uint32_t i = 0u; i < H; i++) {
+            an1[i] = rng_f32(0.8f, 1.2f); an2[i] = rng_f32(0.8f, 1.2f);
+            fn1[i] = rng_f32(0.8f, 1.2f); fn2[i] = rng_f32(0.8f, 1.2f);
+        }
+        for (uint32_t t = 0u; t < n_tot; t++) kmask[t] = (t < 48u) ? 1u : 0u;
+
+        const uint32_t wr[5] = { 3u * H, H, M_mlp, M_mlp, H };
+        const uint32_t wc[5] = { H,      H, H,     H,     M_mlp };
+        uint8_t *wb[5];
+        for (int wi = 0; wi < 5; wi++) {
+            float inv_s = 1.0f / sqrtf((float)wc[wi]);
+            for (size_t i = 0u; i < (size_t)wr[wi] * wc[wi]; i++) w_f[i] = rng_f32(-inv_s, inv_s);
+            wb[wi] = pack_fp8_e4m3_weights(w_f, wr[wi], wc[wi], 0u);
+        }
+
+        q4_img_s3_block_params_t sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.mod_va        = (uint64_t)(uintptr_t)mod;
+        sp.attn_norm1_va = (uint64_t)(uintptr_t)an1;
+        sp.attn_norm2_va = (uint64_t)(uintptr_t)an2;
+        sp.ffn_norm1_va  = (uint64_t)(uintptr_t)fn1;
+        sp.ffn_norm2_va  = (uint64_t)(uintptr_t)fn2;
+        sp.kv_mask_va    = (uint64_t)(uintptr_t)kmask;
+        sp.scratch_va    = (uint64_t)(uintptr_t)scr;
+        sp.n_tot         = n_tot;
+        sp.hidden_size   = H;
+        sp.mlp_dim       = M_mlp;
+        sp.n_heads       = nh;
+        sp.head_dim      = 128u;
+        sp.has_adaln     = 1u;
+        sp.attn_mode     = Q4_IMG_ATTN_FULL;
+        sp.norm_eps      = 1e-5f;
+        q4_img_weight_ref_t *wrefs[5] = { &sp.w_qkv, &sp.w_o, &sp.w_w1, &sp.w_w3, &sp.w_w2 };
+        for (int wi = 0; wi < 5; wi++) {
+            wrefs[wi]->base_va64   = (uint64_t)(uintptr_t)wb[wi];
+            wrefs[wi]->n_rows      = wr[wi];
+            wrefs[wi]->k_cols      = wc[wi];
+            wrefs[wi]->qtype       = Q4_IMG_QT_FP8_E4M3;
+            wrefs[wi]->layout_mode = Q4_LAYOUT_ROW_MAJOR;
+        }
+
+        /* 1. Reference C with ZERO_MASKED_X */
+        memcpy(x_ref, x_init, (size_t)n_tot * H * sizeof(float));
+        sp.x_va          = (uint64_t)(uintptr_t)x_ref;
+        sp.scratch_bytes = (uint64_t)scr_big;
+        sp.flags         = Q4_IMG_OP_FLAG_REF_C | Q4_IMG_BLK_FLAG_ZERO_MASKED_X;
+        int rc_ref = q4_img_s3_block_run(sess, &sp);
+
+        /* 2. Single-chunk HMX/HVX direct B6 + ZERO_MASKED_X */
+        memcpy(x_1c, x_init, (size_t)n_tot * H * sizeof(float));
+        sp.x_va          = (uint64_t)(uintptr_t)x_1c;
+        sp.scratch_bytes = (uint64_t)scr_big;
+        sp.flags         = Q4_IMG_BLK_FLAG_ZERO_MASKED_X;
+        int rc_1c = q4_img_s3_block_run(sess, &sp);
+
+        /* 3. Multi-chunk HMX/HVX (tight scratch forces 2 chunks -> 8T HVX copy commit!) */
+        memcpy(x_mc, x_init, (size_t)n_tot * H * sizeof(float));
+        sp.x_va          = (uint64_t)(uintptr_t)x_mc;
+        sp.scratch_bytes = (uint64_t)scr_mc;
+        sp.flags         = Q4_IMG_BLK_FLAG_ZERO_MASKED_X;
+        int rc_mc = q4_img_s3_block_run(sess, &sp);
+
+        /* 4. Multi-chunk preemption on 2nd FFN chunk (check #4): x_pre must stay bit-exact! */
+        memcpy(x_pre, x_init, (size_t)n_tot * H * sizeof(float));
+        sp.x_va                = (uint64_t)(uintptr_t)x_pre;
+        sp.scratch_bytes       = (uint64_t)scr_mc;
+        sp.flags               = Q4_IMG_BLK_FLAG_ZERO_MASKED_X;
+        sess->yield_trigger_after = 4u;
+        sess->yield_checks_seen   = 0u;
+        int rc_pre = q4_img_s3_block_run(sess, &sp);
+        sess->yield_trigger_after = 0u;
+        sess->yield_checks_seen   = 0u;
+        sess->preempt_flags       = 0u;
+
+        double cos_ref = 0.0; float merr_ref = 0.0f; int nans = 0;
+        compute_metrics(x_1c, x_ref, (size_t)48u * H, &cos_ref, &merr_ref, &nans);
+        float diff_1c_mc = 0.0f;
+        for (size_t i = 0u; i < (size_t)n_tot * H; i++) {
+            float e = fabsf(x_1c[i] - x_mc[i]);
+            if (e > diff_1c_mc) diff_1c_mc = e;
+        }
+        int masked_nz = 0;
+        for (uint32_t t = 48u; t < n_tot; t++) {
+            for (uint32_t d = 0u; d < H; d++) {
+                if (x_1c[(size_t)t * H + d] != 0.0f || x_mc[(size_t)t * H + d] != 0.0f) masked_nz++;
+            }
+        }
+        int pre_exact = (memcmp(x_pre, x_init, (size_t)n_tot * H * sizeof(float)) == 0);
+        int ok = (rc_ref == Q4_OK && rc_1c == Q4_OK && rc_mc == Q4_OK &&
+                  rc_pre == Q4_IMG_ERR_PREEMPTED && pre_exact &&
+                  nans == 0 && masked_nz == 0 && cos_ref >= 0.999 && diff_1c_mc < 1e-5f);
+        printf("[V302] %-26s cos=%.6f mc_diff=%.1e mask_nz=%d pre_rc=%d atomic=%d %s\n",
+               "S3_DIRECTB6_MC_MASK_PRE", cos_ref, diff_1c_mc, masked_nz, rc_pre, pre_exact,
+               ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+
+        for (int wi = 0; wi < 5; wi++) free(wb[wi]);
+        free(scr); free(w_f); free(kmask);
+        free(fn2); free(fn1); free(an2); free(an1); free(mod);
+        free(x_pre); free(x_ref); free(x_mc); free(x_1c); free(x_init);
+    }
+
+    return fails;
+}
+
 int main(int argc, char **argv) {
     int ocr_only  = 0;
     int vid_only  = 0;
@@ -5301,6 +5587,7 @@ int main(int argc, char **argv) {
             fails += test_turbo_wave_kernels(&sess);
             fails += test_preempt_and_yield(&sess);
             fails += test_v21_shared_kernels(&sess);
+            fails += test_v302_dsp_perf_kernels(&sess);
         }
         if (!vid_only && !core_only) {
             fails += test_v21_ocr_reader(&sess);

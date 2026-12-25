@@ -595,7 +595,9 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
     const float rope_theta = (te_file->hdr.rope_theta > 10.0f) ? te_file->hdr.rope_theta : QWEN3_TE_ROPE_THETA;
     const float norm_eps   = (te_file->hdr.norm_eps   > 0.0f)  ? te_file->hdr.norm_eps   : QWEN3_TE_NORM_EPS;
 
-    bool x_lives_in_t1 = can_fused_dsp;
+    bool x_lives_in_t1     = can_fused_dsp;
+    bool x_dsp_resident    = false;
+    bool rope_dsp_resident = false;
 
     for (uint32_t l = 0u; l < plan.n_run_layers && rc == Q4_IMG_OK; l++) {
         const uint32_t cur_slot = l & 1u;
@@ -644,7 +646,16 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
             tp.n_kv_heads    = QWEN3_TE_KV_HEADS;
             tp.head_dim      = QWEN3_TE_HEAD_DIM;
             tp.norm_eps      = norm_eps;
-            tp.flags         = 0u;
+            const uint32_t hs_idx = l + 1u;
+            const bool is_tap_layer = (hs_idx == plan.tap_layers[0] ||
+                                       hs_idx == plan.tap_layers[1] ||
+                                       hs_idx == plan.tap_layers[2]);
+            const bool want_x_out_res = (!is_tap_layer &&
+                                         l + 1u < plan.n_run_layers &&
+                                         slabs[nxt_slot].dsp_va != 0ULL);
+            tp.flags         = (x_dsp_resident    ? Q4_IMG_BLK_FLAG_X_IN_DSP_RESIDENT  : 0u) |
+                               (want_x_out_res    ? Q4_IMG_BLK_FLAG_X_OUT_DSP_RESIDENT : 0u) |
+                               (rope_dsp_resident ? Q4_IMG_BLK_FLAG_ROPE_DSP_RESIDENT  : 0u);
 #if defined(Q4_IMG_TE_PACK_VALID_KV)
             if (n_valid < n_tok) tp.flags |= Q4_IMG_TE_PACK_VALID_KV(n_valid);
 #endif
@@ -661,15 +672,20 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
             int trc = q4_img_fastrpc_te_layer(rpc, &tp, &pc);
             if (trc == Q4_IMG_OK) {
                 if (io_pcycles) *io_pcycles += pc;
-                layer_done_dsp = true;
+                x_dsp_resident    = want_x_out_res;
+                rope_dsp_resident = true;
+                layer_done_dsp    = true;
             } else if (trc == Q4_IMG_ERR_PREEMPTED || trc == Q4_IMG_ERR_YIELDED) {
                 rc = trc;
+                x_dsp_resident = false;
                 layer_done_dsp = true;
             } else {
-                /* Seamless fallback: pull current X back to host and continue via split path */
+                /* Seamless fallback: DSP flushed x_va on error; pull current X back to host */
                 memcpy(X, (uint8_t *)t1_buf + off_x, x_elems * sizeof(float));
-                can_fused_dsp = false;
-                x_lives_in_t1 = false;
+                can_fused_dsp     = false;
+                x_lives_in_t1     = false;
+                x_dsp_resident    = false;
+                rope_dsp_resident = false;
             }
         }
 
