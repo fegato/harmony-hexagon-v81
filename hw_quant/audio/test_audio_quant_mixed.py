@@ -80,6 +80,22 @@ class TestAudioMixedPrecisionQuant(unittest.TestCase):
         self.assertGreater(est_2b_s["delta_mb_vs_uniform"], 250.0)
         self.assertLess(est_2b_s["delta_mb_vs_uniform"], 380.0)
 
+        # Promotion policy MUST NEVER silently downgrade higher-precision base qtypes (Q8_0, F16, BF16, F32)!
+        for hi_qt in (qio.QT_Q8_0_G32, qio.QT_F16, qio.QT_BF16, qio.QT_F32):
+            sel_qt = cohere_conv.select_cohere_asr2_qtype(
+                "enc.L0.attn.q.w",
+                (512, 512),
+                enc_qtype=hi_qt,
+                enc_profile="arabic_sensitive",
+                enc_layers=24,
+            )
+            self.assertEqual(sel_qt, hi_qt, f"must not downgrade base enc_qtype={hi_qt}")
+        est_f16 = cohere_conv.estimate_cohere_asr2_bytes(
+            "nano", enc_qtype=qio.QT_F16, enc_profile="arabic_sensitive"
+        )
+        self.assertEqual(est_f16["delta_bytes_vs_uniform"], 0)
+        self.assertEqual(est_f16["enc_q8_tensors"], 0)
+
         # 2. End-to-end 6-layer synthetic Cohere round-trip verifying exact tensor qtypes & SQNR lift
         tmp = Path(tempfile.mkdtemp(prefix="q4aud_coh_mix_"))
         try:
@@ -186,6 +202,13 @@ class TestAudioMixedPrecisionQuant(unittest.TestCase):
         self.assertGreaterEqual(est_sens["m1_bw_reduction_pct"], 24.0)
         self.assertLessEqual(est_sens["m1_bw_reduction_pct"], 27.0)
 
+        # Regression: target_bw_reduction_pct=0.0 MUST select 0 Q4 tensors (0.0% BW reduction)!
+        est_sens0 = audar_conv.estimate_audar_tts_neucodec_bytes(
+            quant_profile="mixed_sensitivity", target_bw_reduction_pct=0.0
+        )
+        self.assertEqual(est_sens0["q4_2d_tensors"], 0)
+        self.assertEqual(est_sens0["m1_bw_reduction_pct"], 0.0)
+
         # 2. End-to-end 8-layer synthetic Audar + 2L NeuCodec round-trip
         tmp = Path(tempfile.mkdtemp(prefix="q4aud_audar_mix_"))
         try:
@@ -248,6 +271,21 @@ class TestAudioMixedPrecisionQuant(unittest.TestCase):
             self.assertGreaterEqual(rep_sens["mean_2d_sqnr_db"], 36.0)
             self.assertGreater(rep_sens["q4_2d_count"], 0)
             qio.read_and_verify_q4aud(p_sens, verify_sha256=True)
+
+            # mixed_midffn_safe records effective boundary_layers=4 in on-disk quant_policy metadata
+            p_safe = tmp / "audar8_safe.q4aud"
+            audar_conv.convert_audar_and_neucodec_state_dicts(
+                llm_sd, codec_sd, p_safe, meta=meta, vocab_bytes=vocab_b,
+                quant_profile="mixed_midffn_safe", boundary_layers=2,
+            )
+            _, m_safe, _, _ = qio.read_and_verify_q4aud(p_safe, verify_sha256=True)
+            self.assertIsNotNone(m_safe)
+            self.assertEqual(m_safe["quant_policy"]["boundary_layers"], 4)
+
+            # Regression: nonexistent --sensitivity-json MUST fail closed with FileNotFoundError!
+            missing_json = tmp / "does_not_exist_sens.json"
+            with self.assertRaises(FileNotFoundError):
+                audar_conv.main(["--dry-run", "--sensitivity-json", str(missing_json)])
 
             # Negative test: strict SQNR gate MUST fail closed & remove output file if unachievable!
             p_fail = tmp / "audar8_gate_fail.q4aud"

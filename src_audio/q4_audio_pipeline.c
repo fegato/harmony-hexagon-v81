@@ -45,9 +45,11 @@ struct q4_audio_pipeline_s {
     pthread_mutex_t   mu;
     pthread_cond_t    cv_not_empty;
     pthread_cond_t    cv_not_full;
+    pthread_cond_t    cv_worker_done;
     bool              mu_init;
     bool              cv_ne_init;
     bool              cv_nf_init;
+    bool              cv_wd_init;
 
     pipe_job_t       *ring;
     uint32_t          ring_cap;
@@ -57,6 +59,7 @@ struct q4_audio_pipeline_s {
     uint32_t          ring_high_water;
     bool              producer_eof;
     bool              finished_called;
+    bool              worker_done;
     int               fatal_err;
 
     /* Dedicated consumer worker thread (ASYNC mode only) */
@@ -73,6 +76,8 @@ struct q4_audio_pipeline_s {
     /* Consumer-only overlap-add Hann crossfade & 50 Hz PCM16 chunker state */
     float            *hann_w;
     float            *prev_tail;
+    size_t            prev_tail_cap;
+    size_t            prev_tail_len;
     float            *xfade_scratch;
     bool              has_prev_tail;
     int16_t          *pcm16_buf;
@@ -122,10 +127,24 @@ static inline int16_t pipe_f32_to_pcm16(float x) {
     return (int16_t)v;
 }
 
-static inline bool pipe_is_aborted(const q4_audio_pipeline_t *p) {
+static inline bool pipe_is_aborted_const(const q4_audio_pipeline_t *p) {
     if (atomic_load_explicit(&p->abort_flag, memory_order_acquire)) return true;
     if (p->cfg.external_abort != NULL &&
         atomic_load_explicit(p->cfg.external_abort, memory_order_acquire)) {
+        return true;
+    }
+    return false;
+}
+
+static inline bool pipe_is_aborted(q4_audio_pipeline_t *p) {
+    if (atomic_load_explicit(&p->abort_flag, memory_order_acquire)) return true;
+    if (p->cfg.external_abort != NULL &&
+        atomic_load_explicit(p->cfg.external_abort, memory_order_acquire)) {
+        uint64_t zero = 0ULL;
+        const uint64_t now = pipe_now_ns();
+        (void)atomic_compare_exchange_strong_explicit(
+            &p->abort_req_ns, &zero, now, memory_order_acq_rel, memory_order_acquire);
+        atomic_store_explicit(&p->abort_flag, true, memory_order_release);
         return true;
     }
     return false;
@@ -243,9 +262,11 @@ static int pipe_process_job(q4_audio_pipeline_t *p, const pipe_job_t *job) {
     const size_t xfade = (size_t)p->cfg.xfade_samples;
     if (job->n_codes == 0u) {
         if (job->is_final) {
-            if (p->has_prev_tail && xfade > 0u) {
+            if (p->has_prev_tail && p->prev_tail_len > 0u) {
+                const size_t flush_n = p->prev_tail_len;
                 p->has_prev_tail = false;
-                return pipe_emit_pcm_samples(p, p->prev_tail, xfade, job->pushed_mark, true);
+                p->prev_tail_len = 0u;
+                return pipe_emit_pcm_samples(p, p->prev_tail, flush_n, job->pushed_mark, true);
             }
             return pipe_emit_pcm_samples(p, NULL, 0u, job->pushed_mark, true);
         }
@@ -263,11 +284,13 @@ static int pipe_process_job(q4_audio_pipeline_t *p, const pipe_job_t *job) {
     }
     need_samps = trim_left + emit_samps;
 
-    const _Atomic bool *abort_ptr = (p->cfg.external_abort != NULL)
-                                  ? p->cfg.external_abort
-                                  : &p->abort_flag;
-    if (atomic_load_explicit(&p->abort_flag, memory_order_acquire)) {
-        abort_ptr = &p->abort_flag;
+    /* In ASYNC mode always pass &p->abort_flag so both q4_aud_pipe_request_abort() /
+     * q4_aud_pipe_destroy() AND mirrored external_abort stop decode_fn within <= 20 ms.
+     * In SYNC mode (no worker thread), pass external_abort directly when configured. */
+    const _Atomic bool *abort_ptr = &p->abort_flag;
+    if (p->cfg.exec_mode == Q4_AUD_PIPE_MODE_SYNC && p->cfg.external_abort != NULL &&
+        !atomic_load_explicit(&p->abort_flag, memory_order_acquire)) {
+        abort_ptr = p->cfg.external_abort;
     }
 
     float *win_pcm = NULL;
@@ -304,19 +327,25 @@ static int pipe_process_job(q4_audio_pipeline_t *p, const pipe_job_t *job) {
         return Q4_AUD_ERR_INTERNAL;
     }
 
-    /* 1. Phase-aligned Hann overlap-add crossfade with stashed previous tail */
-    if (p->has_prev_tail && xfade > 0u) {
-        if (trim_left >= xfade) {
-            const float *lead = win_pcm + (trim_left - xfade);
-            for (size_t j = 0u; j < xfade; j++) {
-                const float w = p->hann_w[j];
-                p->xfade_scratch[j] = (1.0f - w) * p->prev_tail[j] + w * lead[j];
+    /* 1. Flush/crossfade stashed previous tail before current chunk core */
+    if (p->has_prev_tail && p->prev_tail_len > 0u) {
+        const size_t tail_n = p->prev_tail_len;
+        const float *tail_src = p->prev_tail;
+        if (xfade > 0u && tail_n == xfade) {
+            if (trim_left >= xfade) {
+                const float *lead = win_pcm + (trim_left - xfade);
+                for (size_t j = 0u; j < xfade; j++) {
+                    const float w = p->hann_w[j];
+                    p->xfade_scratch[j] = (1.0f - w) * p->prev_tail[j] + w * lead[j];
+                }
+            } else {
+                memcpy(p->xfade_scratch, p->prev_tail, xfade * sizeof(float));
             }
-        } else {
-            memcpy(p->xfade_scratch, p->prev_tail, xfade * sizeof(float));
+            tail_src = p->xfade_scratch;
         }
         p->has_prev_tail = false;
-        rc = pipe_emit_pcm_samples(p, p->xfade_scratch, xfade, job->pushed_mark,
+        p->prev_tail_len = 0u;
+        rc = pipe_emit_pcm_samples(p, tail_src, tail_n, job->pushed_mark,
                                    job->is_final && (emit_samps == 0u));
         if (rc != Q4_AUD_OK || pipe_is_aborted(p)) {
             free(win_pcm);
@@ -324,14 +353,19 @@ static int pipe_process_job(q4_audio_pipeline_t *p, const pipe_job_t *job) {
         }
     }
 
-    /* 2. Emit core [trim_left .. trim_left + emit_samps), stashing final xfade tail if non-EOF */
+    /* 2. Emit core [trim_left .. trim_left + emit_samps), stashing final tail on non-EOF so
+     *    even exact chunk boundaries (R=0, xfade=0) emit a non-empty is_final=true callback. */
     if (emit_samps > 0u) {
         const float *core = win_pcm + trim_left;
-        if (!job->is_final && xfade > 0u && emit_samps > xfade) {
-            const size_t send_n = emit_samps - xfade;
-            memcpy(p->prev_tail, core + send_n, xfade * sizeof(float));
+        const size_t stash_n = (xfade > 0u) ? xfade : (size_t)p->cfg.hop_samples;
+        if (!job->is_final && stash_n > 0u && emit_samps >= stash_n && stash_n <= p->prev_tail_cap) {
+            const size_t send_n = emit_samps - stash_n;
+            memcpy(p->prev_tail, core + send_n, stash_n * sizeof(float));
+            p->prev_tail_len = stash_n;
             p->has_prev_tail = true;
-            rc = pipe_emit_pcm_samples(p, core, send_n, job->pushed_mark, false);
+            if (send_n > 0u) {
+                rc = pipe_emit_pcm_samples(p, core, send_n, job->pushed_mark, false);
+            }
         } else {
             rc = pipe_emit_pcm_samples(p, core, emit_samps, job->pushed_mark, job->is_final);
         }
@@ -409,6 +443,10 @@ static void *pipe_consumer_main(void *arg) {
             break;
         }
     }
+    pthread_mutex_lock(&p->mu);
+    p->worker_done = true;
+    pthread_cond_broadcast(&p->cv_worker_done);
+    pthread_mutex_unlock(&p->mu);
     return NULL;
 }
 
@@ -593,6 +631,11 @@ int q4_aud_pipe_create(const q4_aud_pipe_cfg_t *cfg, q4_audio_pipeline_t **out_p
         return Q4_AUD_ERR_INTERNAL;
     }
     p->cv_nf_init = true;
+    if (pthread_cond_init(&p->cv_worker_done, NULL) != 0) {
+        q4_aud_pipe_destroy(p);
+        return Q4_AUD_ERR_INTERNAL;
+    }
+    p->cv_wd_init = true;
 
     p->ring = (pipe_job_t *)calloc(p->ring_cap, sizeof(pipe_job_t));
     if (!p->ring) {
@@ -600,12 +643,21 @@ int q4_aud_pipe_create(const q4_aud_pipe_cfg_t *cfg, q4_audio_pipeline_t **out_p
         return Q4_AUD_ERR_OOM;
     }
 
+    const size_t stash_cap = (cfg->xfade_samples > 0u)
+                           ? (size_t)cfg->xfade_samples
+                           : (size_t)cfg->hop_samples;
+    p->prev_tail = (float *)calloc(stash_cap, sizeof(float));
+    if (!p->prev_tail) {
+        q4_aud_pipe_destroy(p);
+        return Q4_AUD_ERR_OOM;
+    }
+    p->prev_tail_cap = stash_cap;
+
     if (cfg->xfade_samples > 0u) {
         const size_t xf = (size_t)cfg->xfade_samples;
         p->hann_w        = (float *)malloc(xf * sizeof(float));
-        p->prev_tail     = (float *)calloc(xf, sizeof(float));
         p->xfade_scratch = (float *)malloc(xf * sizeof(float));
-        if (!p->hann_w || !p->prev_tail || !p->xfade_scratch) {
+        if (!p->hann_w || !p->xfade_scratch) {
             q4_aud_pipe_destroy(p);
             return Q4_AUD_ERR_OOM;
         }
@@ -711,6 +763,24 @@ int q4_aud_pipe_finish(q4_audio_pipeline_t *pipe) {
         pthread_mutex_unlock(&pipe->mu);
 
         if (pipe->worker_started && !pipe->worker_joined) {
+            if (pipe->cfg.external_abort != NULL) {
+                pthread_mutex_lock(&pipe->mu);
+                while (!pipe->worker_done) {
+                    if (pipe_is_aborted(pipe)) {
+                        pthread_cond_broadcast(&pipe->cv_not_empty);
+                        pthread_cond_broadcast(&pipe->cv_not_full);
+                    }
+                    struct timespec ts;
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    ts.tv_nsec += 2000000L;
+                    if (ts.tv_nsec >= 1000000000L) {
+                        ts.tv_sec += 1;
+                        ts.tv_nsec -= 1000000000L;
+                    }
+                    (void)pthread_cond_timedwait(&pipe->cv_worker_done, &pipe->mu, &ts);
+                }
+                pthread_mutex_unlock(&pipe->mu);
+            }
             (void)pthread_join(pipe->worker, NULL);
             pipe->worker_joined = true;
         }
@@ -732,7 +802,7 @@ void q4_aud_pipe_request_abort(q4_audio_pipeline_t *pipe) {
 
 bool q4_aud_pipe_is_aborted(const q4_audio_pipeline_t *pipe) {
     if (!pipe) return false;
-    return pipe_is_aborted(pipe);
+    return pipe_is_aborted_const(pipe);
 }
 
 void q4_aud_pipe_get_stats(const q4_audio_pipeline_t *pipe, q4_aud_pipe_stats_t *out_stats) {
@@ -774,7 +844,7 @@ void q4_aud_pipe_get_stats(const q4_audio_pipeline_t *pipe, q4_aud_pipe_stats_t 
 
     const uint64_t areq = atomic_load_explicit(&pipe->abort_req_ns, memory_order_acquire);
     const uint64_t aack = atomic_load_explicit(&pipe->abort_ack_ns, memory_order_acquire);
-    out_stats->aborted = pipe_is_aborted(pipe);
+    out_stats->aborted = pipe_is_aborted_const(pipe);
     if (areq > 0ULL && aack >= areq) {
         out_stats->abort_latency_ms = (double)(aack - areq) * 1e-6;
     } else if (areq > 0ULL && end_t >= areq) {
@@ -806,6 +876,7 @@ void q4_aud_pipe_destroy(q4_audio_pipeline_t *pipe) {
     free(pipe->prev_tail);
     free(pipe->xfade_scratch);
     free(pipe->pcm16_buf);
+    if (pipe->cv_wd_init) pthread_cond_destroy(&pipe->cv_worker_done);
     if (pipe->cv_nf_init) pthread_cond_destroy(&pipe->cv_not_full);
     if (pipe->cv_ne_init) pthread_cond_destroy(&pipe->cv_not_empty);
     if (pipe->mu_init)    pthread_mutex_destroy(&pipe->mu);

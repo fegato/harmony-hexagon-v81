@@ -84,6 +84,8 @@ typedef struct mock_voc_s {
     float        *pcm_f32;
     size_t        f32_len;
     size_t        f32_cap;
+    uint32_t      f32_final_count;
+    bool          f32_nonzero_ok;
 } mock_voc_t;
 
 static void mock_voc_free(mock_voc_t *m) {
@@ -192,8 +194,9 @@ static bool mock_f32_cb(const float *pcm_f32,
                         bool is_final,
                         void *user) {
     (void)sample_rate;
-    (void)is_final;
     mock_voc_t *m = (mock_voc_t *)user;
+    if (n_samples == 0u) m->f32_nonzero_ok = false;
+    if (is_final) m->f32_final_count++;
     if (m->f32_len + n_samples > m->f32_cap) {
         size_t nc = (m->f32_cap > 0u) ? (m->f32_cap * 2u) : 4096u;
         while (nc < m->f32_len + n_samples) nc *= 2u;
@@ -324,6 +327,58 @@ static void test_02_sync_vs_async_exact_parity_and_geometry(void) {
         q4_aud_pipe_destroy(pa);
         mock_voc_free(&m_sync);
         mock_voc_free(&m_async);
+    }
+
+    /* 2b. Exact chunk-boundary EOF regression: R=0, xfade=0 on N={1,16,41,66} MUST emit
+     *     is_final=true exactly once on BOTH pcm16_cb and pcm_f32_cb with n_samples > 0! */
+    const uint32_t boundary_lens[] = { 1u, 16u, 41u, 66u };
+    for (size_t bi = 0u; bi < sizeof(boundary_lens) / sizeof(boundary_lens[0]); bi++) {
+        const uint32_t N = boundary_lens[bi];
+        mock_voc_t ms, ma;
+        memset(&ms, 0, sizeof(ms));
+        memset(&ma, 0, sizeof(ma));
+        ms.hop = 480u; ms.sample_rate = 24000u; ms.pcm16_chunk_sizes_ok = true; ms.f32_nonzero_ok = true;
+        ma.hop = 480u; ma.sample_rate = 24000u; ma.pcm16_chunk_sizes_ok = true; ma.f32_nonzero_ok = true;
+
+        q4_aud_pipe_cfg_t cs, ca;
+        q4_aud_pipe_cfg_default(&cs);
+        cs.first_chunk_toks = (N == 1u) ? 1u : 16u;
+        cs.right_ctx_toks   = 0u;
+        cs.xfade_samples    = 0u;
+        cs.exec_mode        = Q4_AUD_PIPE_MODE_SYNC;
+        cs.decode_fn        = mock_decode_fn;
+        cs.pcm16_cb         = mock_pcm16_cb;
+        cs.pcm_f32_cb       = mock_f32_cb;
+        cs.user             = &ms;
+
+        ca = cs;
+        ca.exec_mode = Q4_AUD_PIPE_MODE_ASYNC;
+        ca.user      = &ma;
+
+        q4_audio_pipeline_t *ps = NULL, *pa = NULL;
+        CHECK(q4_aud_pipe_create(&cs, &ps) == Q4_AUD_OK, "create R=0 XF=0 SYNC pipe");
+        CHECK(q4_aud_pipe_create(&ca, &pa) == Q4_AUD_OK, "create R=0 XF=0 ASYNC pipe");
+        for (uint32_t t = 0u; t < N; t++) {
+            CHECK(q4_aud_pipe_push_code(ps, t) == Q4_AUD_OK, "push R=0 XF=0 SYNC");
+            CHECK(q4_aud_pipe_push_code(pa, t) == Q4_AUD_OK, "push R=0 XF=0 ASYNC");
+        }
+        CHECK(q4_aud_pipe_finish(ps) == Q4_AUD_OK, "finish R=0 XF=0 SYNC");
+        CHECK(q4_aud_pipe_finish(pa) == Q4_AUD_OK, "finish R=0 XF=0 ASYNC");
+
+        const size_t exp = (size_t)N * 480u;
+        CHECK(ms.pcm16_len == exp && ma.pcm16_len == exp, "R=0 XF=0 exact PCM16 sample count");
+        CHECK(ms.f32_len == exp && ma.f32_len == exp, "R=0 XF=0 exact FP32 sample count");
+        CHECK(ms.pcm16_final_count == 1u && ma.pcm16_final_count == 1u, "R=0 XF=0 exact 1 PCM16 is_final=true");
+        CHECK(ms.f32_final_count == 1u && ma.f32_final_count == 1u, "R=0 XF=0 exact 1 FP32 is_final=true");
+        CHECK(ms.pcm16_chunk_sizes_ok && ma.pcm16_chunk_sizes_ok, "R=0 XF=0 valid PCM16 chunk sizes (>0)");
+        CHECK(ms.f32_nonzero_ok && ma.f32_nonzero_ok, "R=0 XF=0 valid FP32 chunk sizes (>0)");
+        CHECK(memcmp(ms.pcm16, ma.pcm16, exp * sizeof(int16_t)) == 0, "R=0 XF=0 0-ULP PCM16 SYNC==ASYNC");
+        CHECK(memcmp(ms.pcm_f32, ma.pcm_f32, exp * sizeof(float)) == 0, "R=0 XF=0 0-ULP FP32 SYNC==ASYNC");
+
+        q4_aud_pipe_destroy(ps);
+        q4_aud_pipe_destroy(pa);
+        mock_voc_free(&ms);
+        mock_voc_free(&ma);
     }
 }
 
@@ -575,6 +630,48 @@ static void test_05_atomic_barge_in_abort_under_20ms(void) {
         q4_aud_pipe_get_stats(p, &st);
         CHECK(st.aborted && mv.pcm16_callbacks == 5u, "pcm16_cb=false stops cleanly at callback 5");
         q4_aud_pipe_destroy(p);
+        mock_voc_free(&mv);
+    }
+
+    /* 5d. Concurrent q4_aud_pipe_request_abort() & q4_aud_pipe_destroy() mid-decode_fn (80 ms)
+     *     when external_abort != NULL MUST both stop decode_fn in <= 20 ms! */
+    for (int mode = 0; mode < 2; mode++) {
+        _Atomic bool ext_abort = false;
+        mock_voc_t mv;
+        memset(&mv, 0, sizeof(mv));
+        mv.hop = 480u; mv.sample_rate = 24000u; mv.decode_delay_ms = 80u; mv.pcm16_chunk_sizes_ok = true;
+
+        q4_aud_pipe_cfg_t cfg;
+        q4_aud_pipe_cfg_default(&cfg);
+        cfg.ring_capacity  = 2u;
+        cfg.decode_fn      = mock_decode_fn;
+        cfg.pcm16_cb       = mock_pcm16_cb;
+        cfg.external_abort = &ext_abort;
+        cfg.user           = &mv;
+
+        q4_audio_pipeline_t *p = NULL;
+        CHECK(q4_aud_pipe_create(&cfg, &p) == Q4_AUD_OK, "create ext-configured internal-abort pipe");
+
+        for (uint32_t t = 0u; t < 20u; t++) {
+            (void)q4_aud_pipe_push_code(p, t);
+        }
+        sleep_ms(10u); /* let worker enter 80 ms mock_decode_fn */
+
+        if (mode == 0) {
+            const uint64_t t0 = mono_now_ns();
+            q4_aud_pipe_request_abort(p);
+            CHECK(q4_aud_pipe_finish(p) == Q4_AUD_OK, "finish after request_abort with external_abort set");
+            const double dt_ms = (double)(mono_now_ns() - t0) * 1e-6;
+            printf("  [BARGE-IN ext+req_abort] stop_latency=%.2fms\n", dt_ms);
+            CHECK(dt_ms <= 20.0, "request_abort stops mid-decode_fn in <= 20 ms even when external_abort != NULL");
+            q4_aud_pipe_destroy(p);
+        } else {
+            const uint64_t t0 = mono_now_ns();
+            q4_aud_pipe_destroy(p);
+            const double dt_ms = (double)(mono_now_ns() - t0) * 1e-6;
+            printf("  [BARGE-IN ext+destroy] stop_latency=%.2fms\n", dt_ms);
+            CHECK(dt_ms <= 20.0, "destroy stops mid-decode_fn in <= 20 ms even when external_abort != NULL");
+        }
         mock_voc_free(&mv);
     }
 }

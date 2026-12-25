@@ -487,7 +487,7 @@ def plan_audar_sensitivity_q4_tensors(
     chosen: List[str] = []
 
     for _score, ck, d_bytes, s8_val, s4_val in candidates:
-        if target_saved > 0 and saved_bytes >= target_saved:
+        if saved_bytes >= target_saved:
             break
         next_mean_sqnr = (cur_sqnr_sum - s8_val + s4_val) / n_2d
         if next_mean_sqnr < float(min_mean_sqnr_db):
@@ -789,9 +789,10 @@ def convert_audar_and_neucodec_state_dicts(
         else 0.0
     )
     if quant_profile != "q8_studio":
+        eff_boundary_layers = 4 if quant_profile == "mixed_midffn_safe" else max(1, int(boundary_layers))
         meta_out["quant_policy"] = {
             "quant_profile": quant_profile,
-            "boundary_layers": int(boundary_layers),
+            "boundary_layers": eff_boundary_layers,
             "q8_2d_count": q8_2d_count,
             "q4_2d_count": q4_2d_count,
             "m1_decode_bytes": int(m1_decode_bytes),
@@ -1357,7 +1358,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     s_qt = QTYPE_BY_NAME[args.speech_head_qtype]
     c_qt = QTYPE_BY_NAME[args.codec_qtype]
     sens_map: Optional[Dict[int, float]] = None
-    if args.sensitivity_json is not None and args.sensitivity_json.is_file():
+    if args.sensitivity_json is not None:
+        if not args.sensitivity_json.is_file():
+            raise FileNotFoundError(f"Sensitivity JSON file not found: {args.sensitivity_json}")
         raw_s = json.loads(args.sensitivity_json.read_text(encoding="utf-8"))
         sens_map = {int(k): float(v) for k, v in raw_s.items()}
 

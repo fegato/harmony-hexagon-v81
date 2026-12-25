@@ -462,18 +462,21 @@ def select_cohere_asr2_qtype(
     if canon_name.startswith("dec."):
         return int(dec_qtype)
     if canon_name.startswith("enc."):
-        promoted, _ = is_cohere_enc_promoted_to_q8(
-            canon_name,
-            enc_profile=enc_profile,
-            enc_layers=enc_layers,
-            boundary_layers=boundary_layers,
-            promote_layers=promote_layers,
-            tensor_arr=tensor_arr,
-            sqnr_floor_db=sqnr_floor_db,
-            kurtosis_floor=kurtosis_floor,
-        )
-        if promoted:
-            return int(promote_qtype)
+        # Only promote compact Q4_0_g32 base weights to Q8_0_g32; never silently downgrade
+        # higher-precision base qtypes (Q8_0_g32, F16, BF16, F32).
+        if int(enc_qtype) == qio.QT_Q4_0_G32:
+            promoted, _ = is_cohere_enc_promoted_to_q8(
+                canon_name,
+                enc_profile=enc_profile,
+                enc_layers=enc_layers,
+                boundary_layers=boundary_layers,
+                promote_layers=promote_layers,
+                tensor_arr=tensor_arr,
+                sqnr_floor_db=sqnr_floor_db,
+                kurtosis_floor=kurtosis_floor,
+            )
+            if promoted:
+                return int(promote_qtype)
         return int(enc_qtype)
     if canon_name.startswith("align."):
         return int(enc_qtype)
@@ -741,7 +744,7 @@ def convert_cohere_asr2_state_dict(
                 sqnr_floor_db=sqnr_floor_db,
                 kurtosis_floor=kurtosis_floor,
             )
-            if promoted and qt == qio.QT_Q8_0_G32:
+            if int(enc_qtype) == qio.QT_Q4_0_G32 and promoted and qt == qio.QT_Q8_0_G32:
                 promoted_enc.append({"name": ck, "reason": reason})
             if qt == qio.QT_Q8_0_G32:
                 enc_q8_count += 1
