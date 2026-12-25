@@ -12378,6 +12378,284 @@ done_col: ;
         fails += k5_fail;
     }
 
+    /* =====================================================================
+     * Wave v302 VIS-HMX: Vision ViT HMX FP16 FlashAttention Softmax,
+     *   Croton Pack (Q/K^T/patch_embed), and HVX pos_embed Parity & Pcycles
+     * ===================================================================== */
+    {
+        int vis302_fail = 0;
+
+        /* (a) Direct interleaved vlut16 exp2_f16_le0_x2 Softmax on exact N_sp=560 (n_kb=18, tail=16) */
+        {
+            static const int16_t exp2_lut16[64] __attribute__((aligned(128))) = {
+                (int16_t)0x2680, 0, (int16_t)0x2113, 0, (int16_t)0x1ba4, 0, (int16_t)0x19b2, 0,
+                (int16_t)0x123f, 0, (int16_t)0x0e49, 0, (int16_t)0x0bd0, 0, (int16_t)0x0456, 0,
+                (int16_t)0xff58, 0, (int16_t)0xfb58, 0, (int16_t)0xf5d5, 0, (int16_t)0xef4f, 0,
+                (int16_t)0xe946, 0, (int16_t)0xe1ba, 0, (int16_t)0xd92b, 0, (int16_t)0xd118, 0,
+                0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
+            };
+            const uint32_t N_sp = 560u, n_kb = 18u;
+            uint8_t *s_buf = (uint8_t *)memalign(128u, (size_t)n_kb * 2048u);
+            static uint16_t ref_in[2][576];
+            static uint16_t tmask[64] __attribute__((aligned(128)));
+            static float sum_eo[64]   __attribute__((aligned(128)));
+            static float tmp_eo[64]   __attribute__((aligned(128)));
+            if (!s_buf) {
+                printf("[FAIL] V302-VIT-SOFTMAX OOM\n");
+                vis302_fail++;
+            } else {
+                memset(s_buf, 0, (size_t)n_kb * 2048u);
+                uint32_t rng_s = 0x12345678u;
+                for (uint32_t kb = 0u; kb < n_kb; kb++) {
+                    uint16_t *vec = (uint16_t *)(s_buf + (size_t)kb * 2048u);
+                    for (uint32_t c = 0u; c < 32u; c++) {
+                        rng_s = rng_s * 1664525u + 1013904223u;
+                        float v0 = ((float)(int16_t)(rng_s >> 16)) * (1.0f / 4096.0f);
+                        rng_s = rng_s * 1664525u + 1013904223u;
+                        float v1 = ((float)(int16_t)(rng_s >> 16)) * (1.0f / 4096.0f);
+                        if (kb == 3u && c == 7u)   v0 = 14.0f; /* realistic sharp logit in [-15,0] */
+                        if (kb == 12u && c == 19u) v1 = 96.0f; /* extreme Arabic doc attention spike */
+                        uint16_t h0 = q4_f32_to_f16_bits(v0);
+                        uint16_t h1 = q4_f32_to_f16_bits(v1);
+                        vec[2u * c + 0u] = h0;
+                        vec[2u * c + 1u] = h1;
+                        ref_in[0][kb * 32u + c] = h0;
+                        ref_in[1][kb * 32u + c] = h1;
+                    }
+                }
+                for (uint32_t c = 0u; c < 32u; c++) {
+                    uint16_t m = (17u * 32u + c >= N_sp) ? 0xFFFFu : 0x0000u;
+                    tmask[2u * c + 0u] = m;
+                    tmask[2u * c + 1u] = m;
+                }
+                /* Exact power-of-2 sc_l2e = 0.25h matching vis_attn_try_hmx_hf_v81 (0-ULP FP16!) */
+                const double sc_l2e_d = 0.25;
+                const uint16_t sc_l2e = 0x3400u; /* exact 0.25h */
+                const HVX_Vector v_lut     = *((const HVX_Vector *)exp2_lut16);
+                const HVX_Vector v_tmask   = *((const HVX_Vector *)tmask);
+                const HVX_Vector v_zero    = Q6_V_vzero();
+                const HVX_Vector v_neg_max = Q6_V_vsplat_R((int32_t)0xfbfffbffu);
+                const HVX_Vector v_sc      = Q6_V_vsplat_R((int32_t)((uint32_t)sc_l2e | ((uint32_t)sc_l2e << 16)));
+                const HVX_Vector v_sign    = Q6_V_vsplat_R((int32_t)0x80008000u);
+                const HVX_Vector v_clamp   = Q6_V_vsplat_R((int32_t)0xcb80cb80u);
+                const HVX_Vector v_e10     = Q6_V_vsplat_R((int32_t)0x28002800u);
+                const HVX_Vector v_one     = Q6_V_vsplat_R((int32_t)0x3c003c00u);
+                const HVX_Vector v_m7f     = Q6_V_vsplat_R((int32_t)0x007f007fu);
+                const HVX_Vector v_m3f     = Q6_V_vsplat_R((int32_t)0x003f003fu);
+                const HVX_VectorPred q_pad = Q6_Q_vcmp_gt_VuhVuh(v_tmask, v_zero);
+
+                unsigned long long t0 = hexagon_sim_read_pcycles();
+                HVX_Vector vmax = v_neg_max;
+                for (uint32_t kb = 0u; kb < n_kb; kb++) {
+                    HVX_Vector v = *((const HVX_Vector *)(s_buf + (size_t)kb * 2048u));
+                    if (kb + 1u == n_kb) v = Q6_V_vmux_QVV(q_pad, v_neg_max, v);
+                    vmax = Q6_Vhf_vmax_VhfVhf(vmax, v);
+                }
+                vmax = Q6_Vhf_vmax_VhfVhf(vmax, Q6_V_vror_VR(vmax, 64));
+                vmax = Q6_Vhf_vmax_VhfVhf(vmax, Q6_V_vror_VR(vmax, 32));
+                vmax = Q6_Vhf_vmax_VhfVhf(vmax, Q6_V_vror_VR(vmax, 16));
+                vmax = Q6_Vhf_vmax_VhfVhf(vmax, Q6_V_vror_VR(vmax, 8));
+                vmax = Q6_Vhf_vmax_VhfVhf(vmax, Q6_V_vror_VR(vmax, 4));
+
+                *((HVX_Vector *)(sum_eo + 0u))  = v_zero;
+                *((HVX_Vector *)(sum_eo + 32u)) = v_zero;
+                for (uint32_t kb = 0u; kb < n_kb; kb += 2u) {
+                    HVX_Vector s0 = *((const HVX_Vector *)(s_buf + (size_t)(kb + 0u) * 2048u));
+                    HVX_Vector s1 = *((const HVX_Vector *)(s_buf + (size_t)(kb + 1u) * 2048u));
+                    HVX_Vector d0 = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_Vqf16Vhf(Q6_Vqf16_vsub_VhfVhf(s0, vmax), v_sc));
+                    HVX_Vector d1 = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_Vqf16Vhf(Q6_Vqf16_vsub_VhfVhf(s1, vmax), v_sc));
+                    d0 = Q6_Vhf_vmin_VhfVhf(d0, v_zero);
+                    d1 = Q6_Vhf_vmin_VhfVhf(d1, v_zero);
+                    HVX_Vector u0 = Q6_Vuh_vmin_VuhVuh(Q6_V_vor_VV(d0, v_sign), v_clamp);
+                    HVX_Vector u1 = Q6_Vuh_vmin_VuhVuh(Q6_V_vor_VV(d1, v_sign), v_clamp);
+                    HVX_Vector q0 = Q6_Vh_equals_Vhf(Q6_Vh_vadd_VhVh(u0, v_e10));
+                    HVX_Vector q1 = Q6_Vh_equals_Vhf(Q6_Vh_vadd_VhVh(u1, v_e10));
+                    HVX_VectorPair wl = Q6_Wh_vlut16_VbVhR_nomatch(
+                        Q6_Vb_vshuffe_VbVb(Q6_Vh_vasr_VhR(q1, 6), Q6_Vh_vasr_VhR(q0, 6)), v_lut, 0);
+                    HVX_Vector c0 = Q6_Vh_vadd_VhVh(Q6_V_vand_VV(Q6_V_lo_W(wl), v_m7f),
+                                                    Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_lo_W(wl), Q6_V_vand_VV(q0, v_m3f)));
+                    HVX_Vector c1 = Q6_Vh_vadd_VhVh(Q6_V_vand_VV(Q6_V_hi_W(wl), v_m7f),
+                                                    Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_hi_W(wl), Q6_V_vand_VV(q1, v_m3f)));
+                    HVX_Vector p0 = Q6_Vh_vsub_VhVh(Q6_Vh_vadd_VhVh(q0, v_one), c0);
+                    HVX_Vector p1 = Q6_Vh_vsub_VhVh(Q6_Vh_vadd_VhVh(q1, v_one), c1);
+                    if (kb + 2u == n_kb) p1 = Q6_V_vmux_QVV(q_pad, v_zero, p1);
+                    *((HVX_Vector *)(s_buf + (size_t)(kb + 0u) * 2048u)) = p0;
+                    *((HVX_Vector *)(s_buf + (size_t)(kb + 1u) * 2048u)) = p1;
+                    HVX_VectorPair sp = Q6_Wqf32_vmpy_Vqf16Vhf(Q6_Vqf16_vadd_VhfVhf(p0, p1), v_one);
+                    *((HVX_Vector *)(tmp_eo + 0u))  = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sp));
+                    *((HVX_Vector *)(tmp_eo + 32u)) = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sp));
+                    q4_hvx_vec_add_f32_v81(sum_eo, sum_eo, tmp_eo, 64u);
+                }
+                float f_se = 0.0f, f_so = 0.0f;
+                for (uint32_t i = 0u; i < 32u; i++) { f_se += sum_eo[i]; f_so += sum_eo[32u + i]; }
+                uint32_t inv_p = (uint32_t)q4_f32_to_f16_bits(1.0f / f_se) |
+                                 ((uint32_t)q4_f32_to_f16_bits(1.0f / f_so) << 16);
+                HVX_Vector v_inv = Q6_V_vsplat_R((int32_t)inv_p);
+                for (uint32_t kb = 0u; kb < n_kb; kb++) {
+                    HVX_Vector p = *((const HVX_Vector *)(s_buf + (size_t)kb * 2048u));
+                    *((HVX_Vector *)(s_buf + (size_t)kb * 2048u)) = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(p, v_inv));
+                }
+                unsigned long long cyc_rp = hexagon_sim_read_pcycles() - t0;
+
+                double max_err = 0.0, sum_got[2] = {0.0, 0.0}, min_cos = 1.0;
+                int tail_nz = 0;
+                for (int r = 0; r < 2; r++) {
+                    double mx = -1e30, ls = 0.0, ref_p[576];
+                    for (uint32_t k = 0u; k < N_sp; k++) {
+                        double v = (double)q4_f16_to_f32_bits(ref_in[r][k]) * sc_l2e_d;
+                        if (v > mx) mx = v;
+                    }
+                    for (uint32_t k = 0u; k < N_sp; k++) {
+                        ref_p[k] = exp2((double)q4_f16_to_f32_bits(ref_in[r][k]) * sc_l2e_d - mx);
+                        ls += ref_p[k];
+                    }
+                    for (uint32_t k = 0u; k < N_sp; k++) ref_p[k] /= ls;
+                    for (uint32_t k = N_sp; k < 576u; k++) ref_p[k] = 0.0;
+                    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+                    for (uint32_t kb = 0u; kb < n_kb; kb++) {
+                        const uint16_t *vec = (const uint16_t *)(s_buf + (size_t)kb * 2048u);
+                        for (uint32_t c = 0u; c < 32u; c++) {
+                            uint16_t h = vec[2u * c + (uint32_t)r];
+                            if (kb * 32u + c >= N_sp && h != 0u) tail_nz++;
+                            double g = (double)q4_f16_to_f32_bits(h);
+                            double rf = ref_p[kb * 32u + c];
+                            sum_got[r] += g;
+                            dot += g * rf; n1 += g * g; n2 += rf * rf;
+                            double e = fabs(g - rf);
+                            if (e > max_err) max_err = e;
+                        }
+                    }
+                    double cs = dot / (sqrt(n1 * n2) + 1e-30);
+                    if (cs < min_cos) min_cos = cs;
+                }
+                int ok_sm = (max_err < 1.5e-3 && min_cos >= 0.99999 &&
+                             fabs(sum_got[0] - 1.0) < 2e-3 && fabs(sum_got[1] - 1.0) < 2e-3 && tail_nz == 0);
+                if (!ok_sm) vis302_fail++;
+                printf("[%s] V302-VIT-SOFTMAX(N=560): rp=%llu pcyc (head_8T=%llu) err=%.2e cos=%.7f sum=(%.5f,%.5f) tnz=%d\n",
+                       ok_sm ? "PASS" : "FAIL", cyc_rp, (cyc_rp * 280ULL) / 8ULL, max_err, min_cos,
+                       sum_got[0], sum_got[1], tail_nz);
+                free(s_buf);
+            }
+        }
+
+        /* (b) Croton-level FP16 patch_embed pack (K=768) + HVX pos_embed (D=1152) parity & pcycles */
+        {
+            const uint32_t D_pe = 1152u;
+            uint16_t *pe_f16 = (uint16_t *)memalign(128u, 4u * D_pe * sizeof(uint16_t));
+            float    *pe_f32 = (float    *)memalign(128u, 4u * D_pe * sizeof(float));
+            float    *x_hvx  = (float    *)memalign(128u, D_pe * sizeof(float));
+            float    *x_ref  = (float    *)memalign(128u, D_pe * sizeof(float));
+            if (!pe_f16 || !pe_f32 || !x_hvx || !x_ref) {
+                vis302_fail++;
+            } else {
+                uint32_t rs = 0x302A1152u;
+                for (uint32_t i = 0u; i < 4u * D_pe; i++) {
+                    rs = rs * 1664525u + 1013904223u;
+                    pe_f16[i] = q4_f32_to_f16_bits(((float)(int16_t)(rs >> 16)) * (1.0f / 8192.0f));
+                }
+                for (uint32_t d = 0u; d < D_pe; d++) {
+                    rs = rs * 1664525u + 1013904223u;
+                    x_hvx[d] = x_ref[d] = ((float)(int16_t)(rs >> 16)) * (1.0f / 4096.0f);
+                }
+                const float w00 = 0.42f, w01 = 0.28f, w10 = 0.18f, w11 = 0.12f;
+                unsigned long long t0 = hexagon_sim_read_pcycles();
+                for (uint32_t c = 0u; c < 4u; c++) {
+                    q4_hvx_f16_to_f32_v81(pe_f16 + (size_t)c * D_pe, pe_f32 + (size_t)c * D_pe, D_pe);
+                }
+                q4_hvx_vec_axpy_f32_v81(x_hvx, pe_f32 + 0u * D_pe, w00, D_pe);
+                q4_hvx_vec_axpy_f32_v81(x_hvx, pe_f32 + 1u * D_pe, w01, D_pe);
+                q4_hvx_vec_axpy_f32_v81(x_hvx, pe_f32 + 2u * D_pe, w10, D_pe);
+                q4_hvx_vec_axpy_f32_v81(x_hvx, pe_f32 + 3u * D_pe, w11, D_pe);
+                unsigned long long cyc_hvx = hexagon_sim_read_pcycles() - t0;
+
+                t0 = hexagon_sim_read_pcycles();
+                for (uint32_t d = 0u; d < D_pe; d++) {
+                    x_ref[d] += w00 * q4_f16_to_f32_bits(pe_f16[0u * D_pe + d])
+                              + w01 * q4_f16_to_f32_bits(pe_f16[1u * D_pe + d])
+                              + w10 * q4_f16_to_f32_bits(pe_f16[2u * D_pe + d])
+                              + w11 * q4_f16_to_f32_bits(pe_f16[3u * D_pe + d]);
+                }
+                unsigned long long cyc_sca = hexagon_sim_read_pcycles() - t0;
+
+                float max_pe = 0.0f;
+                for (uint32_t d = 0u; d < D_pe; d++) {
+                    float e = fabsf(x_hvx[d] - x_ref[d]);
+                    if (e > max_pe) max_pe = e;
+                }
+                if (max_pe > 1e-5f) vis302_fail++;
+                printf("[%s] V302-VIT-POSEMB(D=1152): hvx=%llu vs sca=%llu (%.2fx) max_err=%.2e\n",
+                       (max_pe <= 1e-5f) ? "PASS" : "FAIL", cyc_hvx, cyc_sca,
+                       (double)cyc_sca / (double)(cyc_hvx ? cyc_hvx : 1ULL), (double)max_pe);
+            }
+            free(pe_f16); free(pe_f32); free(x_hvx); free(x_ref);
+        }
+
+        /* (c) FP16 patch_embed scaled pack (q4_hvx_f32_row_to_f16_scaled + pack_row + pack_kt) parity */
+        {
+            const uint32_t K_p = 768u;
+            float    *xp = (float    *)memalign(128u, 32u * K_p * sizeof(float));
+            float    *wp = (float    *)memalign(128u, 32u * K_p * sizeof(float));
+            uint16_t *xf = (uint16_t *)memalign(128u, 32u * K_p * sizeof(uint16_t));
+            uint16_t *wf = (uint16_t *)memalign(128u, 32u * K_p * sizeof(uint16_t));
+            uint8_t  *xc = (uint8_t  *)memalign(128u, 24u * 2048u);
+            uint8_t  *wc = (uint8_t  *)memalign(128u, 24u * 2048u);
+            uint8_t  *kt = (uint8_t  *)memalign(128u, 2048u);
+            float sxp[32], swp[32];
+            if (!xp || !wp || !xf || !wf || !xc || !wc || !kt) {
+                vis302_fail++;
+            } else {
+                uint32_t rp = 0x302B0768u;
+                for (uint32_t i = 0u; i < 32u * K_p; i++) {
+                    rp = rp * 1664525u + 1013904223u;
+                    xp[i] = ((float)(int16_t)(rp >> 16)) * (1.0f / 4096.0f);
+                    rp = rp * 1664525u + 1013904223u;
+                    wp[i] = ((float)(int16_t)(rp >> 16)) * (1.0f / 8192.0f);
+                }
+                unsigned long long t0 = hexagon_sim_read_pcycles();
+                for (uint32_t r = 0u; r < 32u; r++) {
+                    sxp[r] = q4_hvx_f32_row_to_f16_scaled_v81(xp + (size_t)r * K_p, xf + (size_t)r * K_p, K_p);
+                    swp[r] = q4_hvx_f32_row_to_f16_scaled_v81(wp + (size_t)r * K_p, wf + (size_t)r * K_p, K_p);
+                }
+                q4_hmx_pack_row_32xK_hf_v81(xf, xc, K_p);
+                for (uint32_t kc = 0u; kc < 12u; kc++) {
+                    q4_hvx_pack_kt_32x64_crot_v81(wf + (size_t)kc * 64u, K_p * 2u,
+                                                  wc + (size_t)(kc * 2u) * 2048u,
+                                                  wc + (size_t)(kc * 2u + 1u) * 2048u, kt);
+                }
+                unsigned long long cyc_pk = hexagon_sim_read_pcycles() - t0;
+
+                /* Software MAC directly over packed crotons xc[24] x wc[24] vs FP64 oracle! */
+                double num = 0.0, d1 = 0.0, d2 = 0.0;
+                for (uint32_t m = 0u; m < 32u; m += 7u) {
+                    const uint32_t mp = m >> 1, mo = m & 1u;
+                    for (uint32_t n = 0u; n < 32u; n += 5u) {
+                        double acc_c = 0.0, acc_r = 0.0;
+                        for (uint32_t cb = 0u; cb < 24u; cb++) {
+                            const uint16_t *ax = (const uint16_t *)(xc + (size_t)cb * 2048u + (size_t)mp * 128u);
+                            const uint16_t *wx = (const uint16_t *)(wc + (size_t)cb * 2048u);
+                            for (uint32_t k = 0u; k < 32u; k++) {
+                                double xv = (double)q4_f16_to_f32_bits(ax[2u * k + mo]);
+                                double wv = (double)q4_f16_to_f32_bits(wx[(k >> 1) * 64u + 2u * n + (k & 1u)]);
+                                acc_c += xv * wv;
+                                acc_r += (double)xp[(size_t)m * K_p + cb * 32u + k] *
+                                         (double)wp[(size_t)n * K_p + cb * 32u + k];
+                            }
+                        }
+                        acc_c *= (double)sxp[m] * (double)swp[n];
+                        num += acc_c * acc_r; d1 += acc_c * acc_c; d2 += acc_r * acc_r;
+                    }
+                }
+                double cos_pe = num / (sqrt(d1 * d2) + 1e-30);
+                if (cos_pe < 0.99999) vis302_fail++;
+                printf("[%s] V302-VIT-PATCHPACK(32x768): cos=%.7f cyc=%llu\n",
+                       (cos_pe >= 0.99999) ? "PASS" : "FAIL", cos_pe, cyc_pk);
+            }
+            free(xp); free(wp); free(xf); free(wf); free(xc); free(wc); free(kt);
+        }
+
+        fails += vis302_fail;
+    }
+
     printf("SIM SUMMARY: fails=%d dot_i8=%ld dot_u8=%ld dot_f16=%.4f dot_bf16=%.4f dot_f32=%.4f w1=%ld ssq=%.4f stream_cs=0x%08lx\n",
            fails, (long)g_i8, (long)g_u8, got_f16, got_bf, g_f32, (long)g_w1, got_ssq, (unsigned long)cs);
     return fails ? 1 : 0;

@@ -332,11 +332,25 @@ static inline uint32_t inf_take(inf_br_t *br, int n, bool *ok) {
     return v;
 }
 
+#define INF_FAST_BITS 9
+#define INF_FAST_SIZE (1 << INF_FAST_BITS)
+#define INF_FAST_MASK (INF_FAST_SIZE - 1)
+
 typedef struct {
     uint16_t count[16];
     uint16_t sym[288];
+    uint16_t fast[INF_FAST_SIZE]; /* (len << 9) | sym for bit-reversed codes len <= 9, else 0 */
     int max_len;
 } inf_huff_t;
+
+static inline uint32_t inf_rev9(uint32_t v, int bits) {
+    uint32_t r = 0u;
+    for (int i = 0; i < bits; i++) {
+        r = (r << 1) | (v & 1u);
+        v >>= 1;
+    }
+    return r;
+}
 
 static bool inf_huff_build(inf_huff_t *h, const uint8_t *lens, int nsym) {
     memset(h, 0, sizeof(*h));
@@ -360,10 +374,36 @@ static bool inf_huff_build(inf_huff_t *h, const uint8_t *lens, int nsym) {
     for (int i = 0; i < nsym; i++) {
         if (lens[i] > 0u) h->sym[offs[lens[i]]++] = (uint16_t)i;
     }
+    /* Populate 9-bit bit-reversed fast lookup table (exact 0-byte parity with canonical tree) */
+    uint32_t code = 0u;
+    int idx = 0;
+    for (int l = 1; l <= INF_FAST_BITS && l <= h->max_len; l++) {
+        int cnt = h->count[l];
+        uint32_t step = 1u << l;
+        for (int k = 0; k < cnt; k++) {
+            uint16_t entry = (uint16_t)(((uint32_t)l << 9) | (uint32_t)h->sym[idx++]);
+            uint32_t rev = inf_rev9(code, l);
+            for (uint32_t fill = rev; fill < INF_FAST_SIZE; fill += step) {
+                h->fast[fill] = entry;
+            }
+            code++;
+        }
+        code <<= 1;
+    }
     return true;
 }
 
-static int inf_huff_dec(inf_br_t *br, const inf_huff_t *h, bool *ok) {
+static inline int inf_huff_dec(inf_br_t *br, const inf_huff_t *h, bool *ok) {
+    inf_fill(br, INF_FAST_BITS);
+    if (br->nbits > 0) {
+        uint16_t e = h->fast[br->bits & INF_FAST_MASK];
+        int flen = (int)(e >> 9);
+        if (flen > 0 && flen <= br->nbits) {
+            br->bits >>= flen;
+            br->nbits -= flen;
+            return (int)(e & 0x1FFu);
+        }
+    }
     int code = 0, first = 0, idx = 0;
     for (int l = 1; l <= h->max_len; l++) {
         code |= (int)inf_take(br, 1, ok);
@@ -1988,11 +2028,181 @@ static void bic_plan_free(bic_plan_t *p) {
     memset(p, 0, sizeof(*p));
 }
 
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst;
+    uint32_t sw, sh, dw, dh;
+    const bic_plan_t *plan;
+    uint32_t y0, y1;
+} bic_strip_t;
+
+static void bic_horiz_strip(const uint8_t *src, uint8_t *tmp, uint32_t sw, uint32_t dw,
+                            const bic_plan_t *px, uint32_t y0, uint32_t y1) {
+    const int64_t half_fp = 1LL << 21;
+    const int ksize = px->ksize;
+    for (uint32_t y = y0; y < y1; y++) {
+        const uint8_t *sr = src + (size_t)y * sw * 3u;
+        uint8_t *tr = tmp + (size_t)y * dw * 3u;
+        for (uint32_t ox = 0; ox < dw; ox++) {
+            int xm = px->xmin[ox], kl = px->klen[ox];
+            const int32_t *cf = px->coeff + (size_t)ox * (size_t)ksize;
+            const uint8_t *sp = sr + (size_t)xm * 3u;
+            int64_t s0 = half_fp, s1 = half_fp, s2 = half_fp;
+            for (int k = 0; k < kl; k++) {
+                int64_t w = cf[k];
+                s0 += (int64_t)sp[0] * w;
+                s1 += (int64_t)sp[1] * w;
+                s2 += (int64_t)sp[2] * w;
+                sp += 3;
+            }
+            tr[3u*ox + 0u] = vis_clamp_u8((int)(s0 >> 22));
+            tr[3u*ox + 1u] = vis_clamp_u8((int)(s1 >> 22));
+            tr[3u*ox + 2u] = vis_clamp_u8((int)(s2 >> 22));
+        }
+    }
+}
+
+static void bic_vert_strip(const uint8_t *tmp, uint8_t *dst, uint32_t dw, uint32_t sh,
+                           const bic_plan_t *py, uint32_t oy0, uint32_t oy1) {
+    const int64_t half_fp = 1LL << 21;
+    const size_t row_b = (size_t)dw * 3u;
+    const int ksize = py->ksize;
+    for (uint32_t oy = oy0; oy < oy1; oy++) {
+        int ym = py->xmin[oy], kl = py->klen[oy];
+        if (ym < 0 || kl <= 0 || (uint32_t)ym >= sh) continue;
+        if ((uint32_t)kl > sh - (uint32_t)ym) kl = (int)(sh - (uint32_t)ym);
+        if (kl > ksize) kl = ksize;
+        const int32_t *cf = py->coeff + (size_t)oy * (size_t)ksize;
+        uint8_t *dr = dst + (size_t)oy * row_b;
+        size_t x = 0u;
+#if Q4_VIS_HAVE_NEON
+        const int64x2_t vhalf = vdupq_n_s64(half_fp);
+        for (; x + 8u <= row_b; x += 8u) {
+            int64x2_t a0 = vhalf, a1 = vhalf, a2 = vhalf, a3 = vhalf;
+            for (int k = 0; k < kl; k++) {
+                const uint8_t *tp = tmp + (size_t)(uint32_t)(ym + k) * row_b + x;
+                uint8x8_t v8 = vld1_u8(tp);
+                uint16x8_t v16 = vmovl_u8(v8);
+                int32x4_t lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(v16)));
+                int32x4_t hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(v16)));
+                int32x2_t vw = vdup_n_s32(cf[k]);
+                a0 = vmlal_s32(a0, vget_low_s32(lo),  vw);
+                a1 = vmlal_s32(a1, vget_high_s32(lo), vw);
+                a2 = vmlal_s32(a2, vget_low_s32(hi),  vw);
+                a3 = vmlal_s32(a3, vget_high_s32(hi), vw);
+            }
+            int32x4_t rlo = vcombine_s32(vshrn_n_s64(a0, 22), vshrn_n_s64(a1, 22));
+            int32x4_t rhi = vcombine_s32(vshrn_n_s64(a2, 22), vshrn_n_s64(a3, 22));
+            uint16x8_t u16 = vcombine_u16(vqmovun_s32(rlo), vqmovun_s32(rhi));
+            vst1_u8(dr + x, vqmovn_u16(u16));
+        }
+#endif
+        for (; x + 4u <= row_b; x += 4u) {
+            int64_t a0 = half_fp, a1 = half_fp, a2 = half_fp, a3 = half_fp;
+            for (int k = 0; k < kl; k++) {
+                const uint8_t *tp = tmp + (size_t)(uint32_t)(ym + k) * row_b + x;
+                const int64_t wk = (int64_t)cf[k];
+                a0 += (int64_t)tp[0] * wk;
+                a1 += (int64_t)tp[1] * wk;
+                a2 += (int64_t)tp[2] * wk;
+                a3 += (int64_t)tp[3] * wk;
+            }
+            dr[x + 0u] = vis_clamp_u8((int)(a0 >> 22));
+            dr[x + 1u] = vis_clamp_u8((int)(a1 >> 22));
+            dr[x + 2u] = vis_clamp_u8((int)(a2 >> 22));
+            dr[x + 3u] = vis_clamp_u8((int)(a3 >> 22));
+        }
+        for (; x < row_b; x++) {
+            int64_t s = half_fp;
+            for (int k = 0; k < kl; k++) {
+                s += (int64_t)tmp[(size_t)(uint32_t)(ym + k) * row_b + x] * (int64_t)cf[k];
+            }
+            dr[x] = vis_clamp_u8((int)(s >> 22));
+        }
+    }
+}
+
+static void *bic_horiz_thread(void *arg) {
+    bic_strip_t *s = (bic_strip_t *)arg;
+    bic_horiz_strip(s->src, s->dst, s->sw, s->dw, s->plan, s->y0, s->y1);
+    return NULL;
+}
+
+static void *bic_vert_thread(void *arg) {
+    bic_strip_t *s = (bic_strip_t *)arg;
+    bic_vert_strip(s->src, s->dst, s->dw, s->sh, s->plan, s->y0, s->y1);
+    return NULL;
+}
+
+static void bic_run_horiz(const uint8_t *src, uint8_t *dst, uint32_t sw, uint32_t sh,
+                          uint32_t dw, const bic_plan_t *px) {
+    const uint32_t nt = ((uint64_t)sh * (uint64_t)dw >= 1048576ULL && sh >= 64u) ? 4u : 1u;
+    if (nt == 1u) {
+        bic_horiz_strip(src, dst, sw, dw, px, 0u, sh);
+        return;
+    }
+    pthread_t th[4];
+    bic_strip_t st[4];
+    uint32_t created = 0u;
+    for (uint32_t t = 0u; t < nt; t++) {
+        uint32_t r0 = (uint32_t)(((uint64_t)t * sh) / nt);
+        uint32_t r1 = (uint32_t)(((uint64_t)(t + 1u) * sh) / nt);
+        st[t].src = src; st[t].dst = dst; st[t].sw = sw; st[t].sh = sh;
+        st[t].dw = dw; st[t].dh = sh; st[t].plan = px; st[t].y0 = r0; st[t].y1 = r1;
+        if (t + 1u < nt && pthread_create(&th[created], NULL, bic_horiz_thread, &st[t]) == 0) {
+            created++;
+        } else {
+            bic_horiz_strip(src, dst, sw, dw, px, r0, r1);
+        }
+    }
+    for (uint32_t t = 0u; t < created; t++) pthread_join(th[t], NULL);
+}
+
+static void bic_run_vert(const uint8_t *src, uint8_t *dst, uint32_t dw, uint32_t sh,
+                         uint32_t dh, const bic_plan_t *py) {
+    const uint32_t nt = ((uint64_t)dh * (uint64_t)dw >= 1048576ULL && dh >= 64u) ? 4u : 1u;
+    if (nt == 1u) {
+        bic_vert_strip(src, dst, dw, sh, py, 0u, dh);
+        return;
+    }
+    pthread_t th[4];
+    bic_strip_t st[4];
+    uint32_t created = 0u;
+    for (uint32_t t = 0u; t < nt; t++) {
+        uint32_t r0 = (uint32_t)(((uint64_t)t * dh) / nt);
+        uint32_t r1 = (uint32_t)(((uint64_t)(t + 1u) * dh) / nt);
+        st[t].src = src; st[t].dst = dst; st[t].sw = dw; st[t].sh = sh;
+        st[t].dw = dw; st[t].dh = dh; st[t].plan = py; st[t].y0 = r0; st[t].y1 = r1;
+        if (t + 1u < nt && pthread_create(&th[created], NULL, bic_vert_thread, &st[t]) == 0) {
+            created++;
+        } else {
+            bic_vert_strip(src, dst, dw, sh, py, r0, r1);
+        }
+    }
+    for (uint32_t t = 0u; t < created; t++) pthread_join(th[t], NULL);
+}
+
 int q4_vis_resize_bicubic_rgb(const uint8_t *src, uint32_t sw, uint32_t sh,
                               uint8_t *dst, uint32_t dw, uint32_t dh) {
     if (!src || !dst || sw == 0u || sh == 0u || dw == 0u || dh == 0u) return -1;
     if (sw == dw && sh == dh) {
         memcpy(dst, src, (size_t)sw * (size_t)sh * 3u);
+        return 0;
+    }
+    /* Keys bicubic at scale==1.0 is bit-exact identity (w=[1<<22] at center, 0 elsewhere):
+     * bypass the identity axis completely with zero tmp allocation! */
+    if (sw == dw) {
+        bic_plan_t py = {0};
+        if (!bic_plan_init(&py, sh, dh)) return -1;
+        bic_run_vert(src, dst, dw, sh, dh, &py);
+        bic_plan_free(&py);
+        return 0;
+    }
+    if (sh == dh) {
+        bic_plan_t px = {0};
+        if (!bic_plan_init(&px, sw, dw)) return -1;
+        bic_run_horiz(src, dst, sw, sh, dw, &px);
+        bic_plan_free(&px);
         return 0;
     }
     bic_plan_t px = {0}, py = {0};
@@ -2001,51 +2211,30 @@ int q4_vis_resize_bicubic_rgb(const uint8_t *src, uint32_t sw, uint32_t sh,
         free(tmp); bic_plan_free(&px); bic_plan_free(&py);
         return -1;
     }
-    const int64_t half_fp = 1LL << 21;
-    /* Horizontal pass */
-    for (uint32_t y = 0; y < sh; y++) {
-        const uint8_t *sr = src + (size_t)y * sw * 3u;
-        uint8_t *tr = tmp + (size_t)y * dw * 3u;
-        for (uint32_t ox = 0; ox < dw; ox++) {
-            int xm = px.xmin[ox], kl = px.klen[ox];
-            const int32_t *cf = px.coeff + (size_t)ox * (size_t)px.ksize;
-            int64_t s0 = half_fp, s1 = half_fp, s2 = half_fp;
-            for (int k = 0; k < kl; k++) {
-                const uint8_t *sp = sr + (size_t)(xm + k) * 3u;
-                int64_t w = cf[k];
-                s0 += (int64_t)sp[0] * w;
-                s1 += (int64_t)sp[1] * w;
-                s2 += (int64_t)sp[2] * w;
-            }
-            tr[3u*ox + 0u] = vis_clamp_u8((int)(s0 >> 22));
-            tr[3u*ox + 1u] = vis_clamp_u8((int)(s1 >> 22));
-            tr[3u*ox + 2u] = vis_clamp_u8((int)(s2 >> 22));
-        }
-    }
-    /* Vertical pass */
-    for (uint32_t oy = 0; oy < dh; oy++) {
-        int ym = py.xmin[oy], kl = py.klen[oy];
-        const int32_t *cf = py.coeff + (size_t)oy * (size_t)py.ksize;
-        uint8_t *dr = dst + (size_t)oy * dw * 3u;
-        for (uint32_t ox = 0; ox < dw; ox++) {
-            int64_t s0 = half_fp, s1 = half_fp, s2 = half_fp;
-            for (int k = 0; k < kl; k++) {
-                const uint8_t *tp = tmp + ((size_t)(ym + k) * dw + ox) * 3u;
-                int64_t w = cf[k];
-                s0 += (int64_t)tp[0] * w;
-                s1 += (int64_t)tp[1] * w;
-                s2 += (int64_t)tp[2] * w;
-            }
-            dr[3u*ox + 0u] = vis_clamp_u8((int)(s0 >> 22));
-            dr[3u*ox + 1u] = vis_clamp_u8((int)(s1 >> 22));
-            dr[3u*ox + 2u] = vis_clamp_u8((int)(s2 >> 22));
-        }
-    }
+    bic_run_horiz(src, tmp, sw, sh, dw, &px);
+    bic_run_vert(tmp, dst, dw, sh, dh, &py);
     free(tmp);
     bic_plan_free(&px);
     bic_plan_free(&py);
     return 0;
 }
+
+#if Q4_VIS_HAVE_NEON
+static inline void vis_neon_norm16_u8(uint8x16_t v, float32x4_t vinv255,
+                                      float32x4_t vmean, float32x4_t vinvs,
+                                      float *dst) {
+    uint16x8_t lo16 = vmovl_u8(vget_low_u8(v));
+    uint16x8_t hi16 = vmovl_u8(vget_high_u8(v));
+    float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+    float32x4_t f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16)));
+    float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+    float32x4_t f3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16)));
+    vst1q_f32(dst +  0u, vmulq_f32(vsubq_f32(vmulq_f32(f0, vinv255), vmean), vinvs));
+    vst1q_f32(dst +  4u, vmulq_f32(vsubq_f32(vmulq_f32(f1, vinv255), vmean), vinvs));
+    vst1q_f32(dst +  8u, vmulq_f32(vsubq_f32(vmulq_f32(f2, vinv255), vmean), vinvs));
+    vst1q_f32(dst + 12u, vmulq_f32(vsubq_f32(vmulq_f32(f3, vinv255), vmean), vinvs));
+}
+#endif
 
 void q4_vis_normalize_chw(const uint8_t *rgb, uint32_t w, uint32_t h,
                           const float mean[3], const float std[3], float *out_chw) {
@@ -2059,10 +2248,78 @@ void q4_vis_normalize_chw(const uint8_t *rgb, uint32_t w, uint32_t h,
     float *p0 = out_chw;
     float *p1 = out_chw + plane;
     float *p2 = out_chw + 2u * plane;
-    for (size_t i = 0; i < plane; i++) {
+    size_t i = 0u;
+#if Q4_VIS_HAVE_NEON
+    const float32x4_t vinv255 = vdupq_n_f32(inv255);
+    const float32x4_t vm0 = vdupq_n_f32(mean[0]), vs0 = vdupq_n_f32(inv_s[0]);
+    const float32x4_t vm1 = vdupq_n_f32(mean[1]), vs1 = vdupq_n_f32(inv_s[1]);
+    const float32x4_t vm2 = vdupq_n_f32(mean[2]), vs2 = vdupq_n_f32(inv_s[2]);
+    for (; i + 16u <= plane; i += 16u) {
+        uint8x16x3_t px = vld3q_u8(rgb + 3u * i);
+        vis_neon_norm16_u8(px.val[0], vinv255, vm0, vs0, p0 + i);
+        vis_neon_norm16_u8(px.val[1], vinv255, vm1, vs1, p1 + i);
+        vis_neon_norm16_u8(px.val[2], vinv255, vm2, vs2, p2 + i);
+    }
+#endif
+    for (; i < plane; i++) {
         p0[i] = ((float)rgb[3u*i + 0u] * inv255 - mean[0]) * inv_s[0];
         p1[i] = ((float)rgb[3u*i + 1u] * inv255 - mean[1]) * inv_s[1];
         p2[i] = ((float)rgb[3u*i + 2u] * inv255 - mean[2]) * inv_s[2];
+    }
+}
+
+/* Fused single-pass RGB u8 -> normalized 2x2 merge-order patches [N, 3*P*P].
+ * Eliminates the temporary 3*rw*rh*4 B CHW buffer and second full-image pass while
+ * staying 0-ULP bit-exact vs q4_vis_normalize_chw + patch gather! */
+static void vis_normalize_rgb_to_patches(const uint8_t *rgb, uint32_t rw, uint32_t rh,
+                                         uint32_t P, const float mean[3], const float std[3],
+                                         float *p_col, uint32_t *tx_arr, uint32_t *ty_arr) {
+    const uint32_t pw = rw / P;
+    const uint32_t ph = rh / P;
+    const uint32_t nx = pw / 2u;
+    const uint32_t N  = pw * ph;
+    const uint32_t pp = P * P;
+    const uint32_t K_still = 3u * pp;
+    const float inv255 = 1.0f / 255.0f;
+    float inv_s[3] = {
+        (std[0] != 0.0f) ? (1.0f / std[0]) : 1.0f,
+        (std[1] != 0.0f) ? (1.0f / std[1]) : 1.0f,
+        (std[2] != 0.0f) ? (1.0f / std[2]) : 1.0f
+    };
+#if Q4_VIS_HAVE_NEON
+    const float32x4_t vinv255 = vdupq_n_f32(inv255);
+    const float32x4_t vm0 = vdupq_n_f32(mean[0]), vs0 = vdupq_n_f32(inv_s[0]);
+    const float32x4_t vm1 = vdupq_n_f32(mean[1]), vs1 = vdupq_n_f32(inv_s[1]);
+    const float32x4_t vm2 = vdupq_n_f32(mean[2]), vs2 = vdupq_n_f32(inv_s[2]);
+#endif
+    for (uint32_t t = 0u; t < N; t++) {
+        uint32_t tx = 0u, ty = 0u;
+        q4_vis_patch_xy(t, nx, &tx, &ty);
+        if (tx_arr) tx_arr[t] = tx;
+        if (ty_arr) ty_arr[t] = ty;
+        float *pd0 = p_col + (size_t)t * K_still;
+        float *pd1 = pd0 + pp;
+        float *pd2 = pd1 + pp;
+        for (uint32_t ky = 0u; ky < P; ky++) {
+            const uint8_t *row_rgb = rgb + ((size_t)(ty * P + ky) * rw + (size_t)tx * P) * 3u;
+            float *d0 = pd0 + (size_t)ky * P;
+            float *d1 = pd1 + (size_t)ky * P;
+            float *d2 = pd2 + (size_t)ky * P;
+            uint32_t kx = 0u;
+#if Q4_VIS_HAVE_NEON
+            for (; kx + 16u <= P; kx += 16u) {
+                uint8x16x3_t px = vld3q_u8(row_rgb + 3u * kx);
+                vis_neon_norm16_u8(px.val[0], vinv255, vm0, vs0, d0 + kx);
+                vis_neon_norm16_u8(px.val[1], vinv255, vm1, vs1, d1 + kx);
+                vis_neon_norm16_u8(px.val[2], vinv255, vm2, vs2, d2 + kx);
+            }
+#endif
+            for (; kx < P; kx++) {
+                d0[kx] = ((float)row_rgb[3u*kx + 0u] * inv255 - mean[0]) * inv_s[0];
+                d1[kx] = ((float)row_rgb[3u*kx + 1u] * inv255 - mean[1]) * inv_s[1];
+                d2[kx] = ((float)row_rgb[3u*kx + 2u] * inv255 - mean[2]) * inv_s[2];
+            }
+        }
     }
 }
 
@@ -3654,9 +3911,9 @@ static void vis_linear(vis_ocl_t *ocl, vis_pool_t *pool, uint32_t n_threads, uin
     }
 }
 
-static void vis_layernorm(const float *x, const float *w, const float *b,
-                          float *y, uint32_t N, uint32_t D, float eps) {
-    for (uint32_t t = 0; t < N; t++) {
+static void vis_layernorm_range(const float *x, const float *w, const float *b,
+                                float *y, uint32_t t0, uint32_t t1, uint32_t D, float eps) {
+    for (uint32_t t = t0; t < t1; t++) {
         const float *xr = x + (size_t)t * D;
         float *yr = y + (size_t)t * D;
         uint32_t d = 0u;
@@ -3727,6 +3984,116 @@ static void vis_layernorm(const float *x, const float *w, const float *b,
             yr[d] = (xr[d] - mu) * inv * w[d] + b[d];
         }
     }
+}
+
+typedef struct {
+    const float *x, *w, *b;
+    float *y;
+    uint32_t N, D;
+    float eps;
+} vis_ln_task_t;
+
+static void vis_ln_mt_worker(void *varg, uint32_t tid, uint32_t nw) {
+    const vis_ln_task_t *t = (const vis_ln_task_t *)varg;
+    uint32_t r0 = (uint32_t)(((uint64_t)tid * t->N) / nw);
+    uint32_t r1 = (uint32_t)(((uint64_t)(tid + 1u) * t->N) / nw);
+    vis_layernorm_range(t->x, t->w, t->b, t->y, r0, r1, t->D, t->eps);
+}
+
+static void vis_layernorm_mt(vis_pool_t *pool, uint32_t n_threads,
+                             const float *x, const float *w, const float *b,
+                             float *y, uint32_t N, uint32_t D, float eps) {
+    if (!pool || n_threads <= 1u || N < 32u) {
+        vis_layernorm_range(x, w, b, y, 0u, N, D, eps);
+        return;
+    }
+    vis_ln_task_t lt = { x, w, b, y, N, D, eps };
+    uint32_t nw = (n_threads > 8u) ? 8u : n_threads;
+    if (nw > N / 8u) nw = N / 8u;
+    if (nw <= 1u) { vis_layernorm_range(x, w, b, y, 0u, N, D, eps); return; }
+    vis_pool_run(pool, nw, vis_ln_mt_worker, &lt);
+}
+
+typedef struct {
+    float *qkv;
+    const float *rope_c, *rope_s;
+    uint32_t N, N_sp, D, H, HD;
+} vis_rope_task_t;
+
+static void vis_rope_mt_worker(void *varg, uint32_t tid, uint32_t nw) {
+    const vis_rope_task_t *rt = (const vis_rope_task_t *)varg;
+    const uint32_t t0 = (uint32_t)(((uint64_t)tid * rt->N) / nw);
+    const uint32_t t1 = (uint32_t)(((uint64_t)(tid + 1u) * rt->N) / nw);
+    const uint32_t D = rt->D, H = rt->H, HD = rt->HD, half = HD / 2u;
+    const size_t stride3 = (size_t)3u * D;
+    if (rt->N_sp == 0u || half == 0u) return;
+    for (uint32_t t = t0; t < t1; t++) {
+        const uint32_t ts = (rt->N_sp == rt->N) ? t : (t % rt->N_sp);
+        float *qr = rt->qkv + (size_t)t * stride3;
+        float *kr = qr + D;
+        const float *cr = rt->rope_c + (size_t)ts * half;
+        const float *sr = rt->rope_s + (size_t)ts * half;
+        for (uint32_t hi = 0u; hi < H; hi++) {
+            float *qh = qr + (size_t)hi * HD;
+            float *kh = kr + (size_t)hi * HD;
+            uint32_t j = 0u;
+#if Q4_VIS_HAVE_NEON
+            for (; j + 4u <= half; j += 4u) {
+                float32x4_t vc = vld1q_f32(cr + j);
+                float32x4_t vs = vld1q_f32(sr + j);
+                float32x4_t q0 = vld1q_f32(qh + j), q1 = vld1q_f32(qh + j + half);
+                vst1q_f32(qh + j,        vfmsq_f32(vmulq_f32(q0, vc), q1, vs));
+                vst1q_f32(qh + j + half, vfmaq_f32(vmulq_f32(q1, vc), q0, vs));
+                float32x4_t k0 = vld1q_f32(kh + j), k1 = vld1q_f32(kh + j + half);
+                vst1q_f32(kh + j,        vfmsq_f32(vmulq_f32(k0, vc), k1, vs));
+                vst1q_f32(kh + j + half, vfmaq_f32(vmulq_f32(k1, vc), k0, vs));
+            }
+#endif
+            for (; j < half; j++) {
+                float c = cr[j], s = sr[j];
+                float q0 = qh[j], q1 = qh[j + half];
+                qh[j] = q0 * c - q1 * s; qh[j + half] = q1 * c + q0 * s;
+                float k0 = kh[j], k1 = kh[j + half];
+                kh[j] = k0 * c - k1 * s; kh[j + half] = k1 * c + k0 * s;
+            }
+        }
+    }
+}
+
+static void vis_apply_rope_mt(vis_pool_t *pool, uint32_t n_threads,
+                              float *qkv, const float *rope_c, const float *rope_s,
+                              uint32_t N, uint32_t N_sp, uint32_t D, uint32_t H, uint32_t HD) {
+    vis_rope_task_t rt = { qkv, rope_c, rope_s, N, N_sp, D, H, HD };
+    if (!pool || n_threads <= 1u || N < 32u) {
+        vis_rope_mt_worker(&rt, 0u, 1u);
+        return;
+    }
+    uint32_t nw = (n_threads > 8u) ? 8u : n_threads;
+    if (nw > N / 8u) nw = N / 8u;
+    if (nw <= 1u) { vis_rope_mt_worker(&rt, 0u, 1u); return; }
+    vis_pool_run(pool, nw, vis_rope_mt_worker, &rt);
+}
+
+typedef struct {
+    float *buf;
+    size_t n;
+} vis_gelu_erf_task_t;
+
+static void vis_gelu_erf_mt_worker(void *varg, uint32_t tid, uint32_t nw) {
+    const vis_gelu_erf_task_t *gt = (const vis_gelu_erf_task_t *)varg;
+    size_t i0 = (size_t)(((uint64_t)tid * gt->n) / nw);
+    size_t i1 = (size_t)(((uint64_t)(tid + 1u) * gt->n) / nw);
+    for (size_t i = i0; i < i1; i++) gt->buf[i] = vis_gelu_erf(gt->buf[i]);
+}
+
+static void vis_gelu_erf_mt(vis_pool_t *pool, uint32_t n_threads, float *buf, size_t n) {
+    vis_gelu_erf_task_t gt = { buf, n };
+    if (!pool || n_threads <= 1u || n < 16384u) {
+        vis_gelu_erf_mt_worker(&gt, 0u, 1u);
+        return;
+    }
+    uint32_t nw = (n_threads > 8u) ? 8u : n_threads;
+    vis_pool_run(pool, nw, vis_gelu_erf_mt_worker, &gt);
 }
 
 typedef struct {
@@ -4025,35 +4392,19 @@ int q4_vis_prepare_still_patches(const char *q4v_path, const uint8_t *rgb, uint3
     const uint32_t K_still = 3u * P * P;
 
     uint8_t *res_rgb = (uint8_t *)malloc((size_t)rw * rh * 3u);
-    float   *chw     = (float *)malloc((size_t)3u * rw * rh * sizeof(float));
     float   *p_col   = (float *)malloc((size_t)N * K_still * sizeof(float));
-    if (!res_rgb || !chw || !p_col) {
-        free(res_rgb); free(chw); free(p_col);
+    if (!res_rgb || !p_col) {
+        free(res_rgb); free(p_col);
         return -1;
     }
     if (q4_vis_resize_bicubic_rgb(rgb, w, h, res_rgb, rw, rh) != 0) {
-        free(res_rgb); free(chw); free(p_col);
+        free(res_rgb); free(p_col);
         return -1;
     }
-    q4_vis_normalize_chw(res_rgb, rw, rh, hdr.image_mean, hdr.image_std, chw);
+    /* Fused single-pass NEON normalize + exact 2x2 merge-order patch gather (0 CHW buffer!) */
+    vis_normalize_rgb_to_patches(res_rgb, rw, rh, P, hdr.image_mean, hdr.image_std,
+                                 p_col, NULL, NULL);
     free(res_rgb);
-
-    /* Exact 2x2 spatial-merge ordering + [C=3, ky=P, kx=P] patch gather (QWEN4_VISION_SPEC §4.1-4.2) */
-    const size_t plane = (size_t)rw * rh;
-    for (uint32_t t = 0; t < N; t++) {
-        uint32_t tx = 0u, ty = 0u;
-        q4_vis_patch_xy(t, nx, &tx, &ty);
-        float *pd = p_col + (size_t)t * K_still;
-        for (uint32_t c = 0; c < 3u; c++) {
-            const float *cp = chw + (size_t)c * plane;
-            for (uint32_t ky = 0; ky < P; ky++) {
-                memcpy(pd + (c * P + ky) * P,
-                       cp + (size_t)(ty * P + ky) * rw + (size_t)tx * P,
-                       (size_t)P * sizeof(float));
-            }
-        }
-    }
-    free(chw);
 
     out->patches   = p_col;
     out->n_patches = N;
@@ -4167,9 +4518,8 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
     }
 #endif
 
-    /* Scratch buffers */
+    /* Scratch buffers (fused normalize+patchify eliminates temporary CHW allocation!) */
     uint8_t *res_rgb = (uint8_t *)malloc((size_t)rw * rh * 3u);
-    float   *chw     = (float *)malloc((size_t)3u * rw * rh * sizeof(float));
     float   *p_col   = (float *)malloc((size_t)N * K_still * sizeof(float));
     float   *w_still = (float *)malloc((size_t)D * K_still * sizeof(float));
     float   *x       = (float *)malloc((size_t)N * D * sizeof(float));
@@ -4192,32 +4542,16 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
     float   *rope_s  = (float *)malloc((size_t)N * (HD / 2u) * sizeof(float));
 
     int rc = -1;
-    if (!res_rgb || !chw || !p_col || !w_still || !x || !hbuf || !qkv || !ffn_buf ||
+    if (!res_rgb || !p_col || !w_still || !x || !hbuf || !qkv || !ffn_buf ||
         !vec_max || !nw_buf || !nb_buf || !m1 || !y_out || !tx_arr || !ty_arr || !rope_c || !rope_s) {
         goto done;
     }
 
     if (q4_vis_resize_bicubic_rgb(rgb, w, h, res_rgb, rw, rh) != 0) goto done;
-    q4_vis_normalize_chw(res_rgb, rw, rh, hdr.image_mean, hdr.image_std, chw);
+    /* Step 1: Fused single-pass NEON normalize + 2x2 merge-order patch gather */
+    vis_normalize_rgb_to_patches(res_rgb, rw, rh, P, hdr.image_mean, hdr.image_std,
+                                 p_col, tx_arr, ty_arr);
     free(res_rgb); res_rgb = NULL;
-
-    /* Step 1: 2x2 spatial-merge ordering + patch column gather */
-    const size_t plane = (size_t)rw * rh;
-    for (uint32_t t = 0; t < N; t++) {
-        uint32_t tx = 0u, ty = 0u;
-        q4_vis_patch_xy(t, nx, &tx, &ty);
-        tx_arr[t] = tx; ty_arr[t] = ty;
-        float *pd = p_col + (size_t)t * K_still;
-        for (uint32_t c = 0; c < 3u; c++) {
-            const float *cp = chw + (size_t)c * plane;
-            for (uint32_t ky = 0; ky < P; ky++) {
-                memcpy(pd + (c * P + ky) * P,
-                       cp + (size_t)(ty * P + ky) * rw + (size_t)tx * P,
-                       (size_t)P * sizeof(float));
-            }
-        }
-    }
-    free(chw); chw = NULL;
 
     /* Step 2: Conv3D patch embedding (still image sums temporal taps t=0 + t=1!) */
     const q4_vis_tensor_desc_t *d_pw = q4v_find_tensor(dir, hdr.tensor_count, Q4_VTID_PATCH_EMBED_W, Q4_VIS_LAYER_GLOBAL);
@@ -4342,29 +4676,12 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
             goto done;
         }
 
-        vis_layernorm(x, nw_buf, nb_buf, hbuf, N, D, hdr.norm_eps);
+        vis_layernorm_mt(&pool, n_threads, x, nw_buf, nb_buf, hbuf, N, D, hdr.norm_eps);
         vis_linear(&ocl, &pool, n_threads, qkvw->dtype, hbuf, base + qkvw->file_offset,
                    (size_t)qkvw->byte_size, rs_qkv, vec_max, qkv, N, 3u * D, D, false, false);
 
         /* Apply 2D NeoX RoPE in-place to contiguous Q [0..D-1] and K [D..2D-1] */
-        const uint32_t half = HD / 2u;
-        for (uint32_t t = 0; t < N; t++) {
-            float *qr = qkv + (size_t)t * 3u * D;
-            float *kr = qr + D;
-            const float *cr = rope_c + (size_t)t * half;
-            const float *sr = rope_s + (size_t)t * half;
-            for (uint32_t hi = 0; hi < H; hi++) {
-                float *qh = qr + (size_t)hi * HD;
-                float *kh = kr + (size_t)hi * HD;
-                for (uint32_t j = 0; j < half; j++) {
-                    float c = cr[j], s = sr[j];
-                    float q0 = qh[j], q1 = qh[j + half];
-                    qh[j] = q0 * c - q1 * s; qh[j + half] = q1 * c + q0 * s;
-                    float k0 = kh[j], k1 = kh[j + half];
-                    kh[j] = k0 * c - k1 * s; kh[j + half] = k1 * c + k0 * s;
-                }
-            }
-        }
+        vis_apply_rope_mt(&pool, n_threads, qkv, rope_c, rope_s, N, N, D, H, HD);
 
         /* Global bidirectional multi-head attention (reuse hbuf as ctx [N, D]) */
         attn_task_t at = { qkv, hbuf, N, D, H, HD, 1.0f / sqrtf((float)HD), 0 };
@@ -4380,7 +4697,7 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
         /* MLP sub-block (fc1 + tanh-GELU, then fc2 [D, 4304] w/ Q8_0 135-blk tail zpad!) */
         if (!load_vec1d(base, n2w, D, nw_buf) || !load_vec1d(base, n2b, D, nb_buf) ||
             !load_vec1d(base, fc1b, FFN, vec_max)) goto done;
-        vis_layernorm(x, nw_buf, nb_buf, hbuf, N, D, hdr.norm_eps);
+        vis_layernorm_mt(&pool, n_threads, x, nw_buf, nb_buf, hbuf, N, D, hdr.norm_eps);
         vis_linear(&ocl, &pool, n_threads, fc1w->dtype, hbuf, base + fc1w->file_offset,
                    (size_t)fc1w->byte_size, rs_fc1, vec_max, ffn_buf, N, FFN, D, false, true);
 
@@ -4419,13 +4736,12 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
         if (!load_vec1d(base, mnw, mn_dim, nw_buf) || !load_vec1d(base, mnb, mn_dim, nb_buf) ||
             !check_mat2d(m1w, MH, MI, &rs_m1) || !load_vec1d(base, m1b, MH, vec_max) ||
             !check_mat2d(m2w, DO, MH, &rs_m2)) goto done;
-        vis_layernorm(x, nw_buf, nb_buf, hbuf, post_norm ? M : N, mn_dim, hdr.norm_eps);
+        vis_layernorm_mt(&pool, n_threads, x, nw_buf, nb_buf, hbuf, post_norm ? M : N, mn_dim, hdr.norm_eps);
         vis_linear(&ocl, &pool, n_threads, m1w->dtype, hbuf, base + m1w->file_offset,
                    (size_t)m1w->byte_size, rs_m1, vec_max, m1, M, MH, MI, false,
                    o.merger_gelu_tanh);
         if (!o.merger_gelu_tanh) {
-            const size_t n_m1 = (size_t)M * (size_t)MH;
-            for (size_t i = 0; i < n_m1; i++) m1[i] = vis_gelu_erf(m1[i]);
+            vis_gelu_erf_mt(&pool, n_threads, m1, (size_t)M * (size_t)MH);
         }
         if (!load_vec1d(base, m2b, DO, vec_max)) goto done;
         vis_linear(&ocl, &pool, n_threads, m2w->dtype, m1, base + m2w->file_offset,
@@ -4461,7 +4777,7 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
 done:
     vis_pool_destroy(&pool);
     vis_ocl_close(&ocl);
-    free(res_rgb); free(chw); free(p_col); free(w_still);
+    free(res_rgb); free(p_col); free(w_still);
     free(x); free(hbuf); free(qkv); free(ffn_buf);
     free(vec_max); free(nw_buf); free(nb_buf); free(m1); free(y_out);
     free(tx_arr); free(ty_arr); free(rope_c); free(rope_s);
@@ -5516,7 +5832,6 @@ int q4_vis_encode_video_patches(const char *q4v_path,
             }
         }
 
-        const uint32_t half = HD / 2u;
         for (uint32_t L = 0; L < hdr.depth; L++) {
 #if defined(__ANDROID__)
             int64_t t_blk0 = vis_now_ns();
@@ -5542,31 +5857,12 @@ int q4_vis_encode_video_patches(const char *q4v_path,
                 goto done;
             }
 
-            vis_layernorm(x, nw_buf, nb_buf, hbuf, nc, D, hdr.norm_eps);
+            vis_layernorm_mt(&pool, n_threads, x, nw_buf, nb_buf, hbuf, nc, D, hdr.norm_eps);
             vis_linear(&ocl, &pool, n_threads, qkvw->dtype, hbuf, base + qkvw->file_offset,
                        (size_t)qkvw->byte_size, rs_qkv, vec_max, qkv, nc, 3u * D, D, false, false);
 
             /* Apply shared 2D NeoX RoPE per temporal pair */
-            for (uint32_t ti = 0; ti < tc; ti++) {
-                float *qkv_ti = qkv + (size_t)ti * N_sp * 3u * D;
-                for (uint32_t s = 0; s < N_sp; s++) {
-                    float *qr = qkv_ti + (size_t)s * 3u * D;
-                    float *kr = qr + D;
-                    const float *cr = rope_c + (size_t)s * half;
-                    const float *sr = rope_s + (size_t)s * half;
-                    for (uint32_t hi = 0; hi < H; hi++) {
-                        float *qh = qr + (size_t)hi * HD;
-                        float *kh = kr + (size_t)hi * HD;
-                        for (uint32_t j = 0; j < half; j++) {
-                            float c = cr[j], sv = sr[j];
-                            float q0 = qh[j], q1 = qh[j + half];
-                            qh[j] = q0 * c - q1 * sv; qh[j + half] = q1 * c + q0 * sv;
-                            float k0 = kh[j], k1 = kh[j + half];
-                            kh[j] = k0 * c - k1 * sv; kh[j + half] = k1 * c + k0 * sv;
-                        }
-                    }
-                }
-            }
+            vis_apply_rope_mt(&pool, n_threads, qkv, rope_c, rope_s, nc, N_sp, D, H, HD);
 
             /* Per-pair block-diagonal FlashAttention (cu_seqlens = N_sp per temporal pair!) */
             for (uint32_t ti = 0; ti < tc; ti++) {
@@ -5586,7 +5882,7 @@ int q4_vis_encode_video_patches(const char *q4v_path,
 
             if (!load_vec1d(base, n2w, D, nw_buf) || !load_vec1d(base, n2b, D, nb_buf) ||
                 !load_vec1d(base, fc1b, FFN, vec_max)) goto done;
-            vis_layernorm(x, nw_buf, nb_buf, hbuf, nc, D, hdr.norm_eps);
+            vis_layernorm_mt(&pool, n_threads, x, nw_buf, nb_buf, hbuf, nc, D, hdr.norm_eps);
             vis_linear(&ocl, &pool, n_threads, fc1w->dtype, hbuf, base + fc1w->file_offset,
                        (size_t)fc1w->byte_size, rs_fc1, vec_max, ffn_buf, nc, FFN, D, false, true);
 
@@ -5601,13 +5897,12 @@ int q4_vis_encode_video_patches(const char *q4v_path,
 
         if (!load_vec1d(base, mnw, mn_dim, nw_buf) || !load_vec1d(base, mnb, mn_dim, nb_buf) ||
             !load_vec1d(base, m1b, MH, vec_max)) goto done;
-        vis_layernorm(x, nw_buf, nb_buf, hbuf, post_norm ? mc : nc, mn_dim, hdr.norm_eps);
+        vis_layernorm_mt(&pool, n_threads, x, nw_buf, nb_buf, hbuf, post_norm ? mc : nc, mn_dim, hdr.norm_eps);
         vis_linear(&ocl, &pool, n_threads, m1w->dtype, hbuf, base + m1w->file_offset,
                    (size_t)m1w->byte_size, rs_m1, vec_max, m1, mc, MH, MI, false,
                    o.merger_gelu_tanh);
         if (!o.merger_gelu_tanh) {
-            const size_t n_m1 = (size_t)mc * (size_t)MH;
-            for (size_t i = 0; i < n_m1; i++) m1[i] = vis_gelu_erf(m1[i]);
+            vis_gelu_erf_mt(&pool, n_threads, m1, (size_t)mc * (size_t)MH);
         }
         if (!load_vec1d(base, m2b, DO, vec_max)) goto done;
         vis_linear(&ocl, &pool, n_threads, m2w->dtype, m1, base + m2w->file_offset,
