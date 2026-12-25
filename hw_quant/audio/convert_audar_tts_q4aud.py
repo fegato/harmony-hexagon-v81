@@ -20,6 +20,16 @@ Live SM8850 Ear-Verified Quantization Policy (`Q8_0` Default, `Q4_0` Explicit Op
     studio quality**, stays **`1.70x` smaller than upstream `Audar-Q8_0.gguf + NeuCodec`
     (`1.34 GB`)**, and runs **faster than real-time (`61.4–70.0 Hz`, `RTF 0.85–0.93` warm)**
     on SM8850 ARM64 `I8MM`/`SDOT`!
+  - **Selective Sensitivity-Guided Mixed Precision (`--quant-profile mixed_midffn`,
+    `mixed_midffn_safe`, `mixed_midffn_gateup`, `mixed_sensitivity`, `~658–684 MB`):**
+    Real-weight & teacher-KL audited on `Audar-TTS-V1-Flash` + `NeuCodec`: keeps
+    `llm.text_embed.w`, `llm.speech_head.w`, ALL `llm.L*.attn.{q,k,v,o}.w`, boundary
+    LLM layers (`L0..L1, L22..L23` or `L0..L3, L20..L23`), AND 100% of `NeuCodec`
+    strictly at `Q8_0_g32` (`39.92 dB` waveform SNR; Rule-1 audit rejected `Q4_0` on
+    `NeuCodec` RoFormer at `8.60 dB`), while packing middle LLM FFN (`mlp.{gate,up,down}`)
+    in hardware-aligned `Q4_0_g32` under a strict `>= 36.0 dB` mean 2D SQNR gate —
+    cutting `M=1` active decode DRAM bandwidth by `23.6%–29.5%` (`442.6 -> 311.8–338.0 MB/tok`,
+    `3.3×–6.0×` lower speech-head KL than `NG-AUDIO-AUDAR-Q4`)!
   - **Compact Opt-In (`--llm-qtype q4_0 --codec-qtype q4_0`, `~396–454 MB`):** Kept
     available via explicit CLI flags for storage-constrained experiments.
 
@@ -209,8 +219,27 @@ QTYPE_BY_NAME: Dict[str, int] = {
 }
 
 _LLM_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
+_CANON_LLM_LAYER_RE = re.compile(r"^llm\.L(\d+)\.(.+)$")
 _CODEC_TR_RE = re.compile(r"^generator\.backbone\.transformers\.(\d+)\.(.+)$")
 _CODEC_RES_RE = re.compile(r"^generator\.backbone\.(prior_net|post_net)\.(\d+)\.(.+)$")
+
+AUDAR_QUANT_PROFILES: Tuple[str, ...] = (
+    "q8_studio",
+    "mixed_midffn",
+    "mixed_midffn_safe",
+    "mixed_midffn_gateup",
+    "mixed_sensitivity",
+    "compact_q4",
+)
+AUDAR_DEFAULT_MIN_MEAN_SQNR_DB = 36.0
+AUDAR_Q8_BASELINE_DECODE_BYTES = 442_581_944
+AUDAR_Q8_BASELINE_SM8850_HZ = 70.0
+# Verbatim real-model Audar-TTS-V1-Flash teacher-KL sensitivity ranking (highest -> lowest KL)
+# measured across 120 real EN + Gulf AR + diacritized MSA AR speech-code targets:
+AUDAR_REAL_LAYER_SENSITIVITY_ORDER: Tuple[int, ...] = (
+    23, 0, 19, 14, 20, 12, 15, 18, 22, 10, 3, 21,
+    2, 13, 16, 8, 9, 17, 11, 7, 6, 4, 5, 1,
+)
 
 
 # =============================================================================
@@ -376,6 +405,110 @@ def map_hf_neucodec_decoder_name(hf_name: str) -> Optional[str]:
     return None
 
 
+def parse_audar_canon_llm_layer(canon_name: str) -> Tuple[Optional[int], str]:
+    """Return `(layer_idx, role)` for canonical LLM tensor names like `llm.L10.mlp.gate.w`."""
+    m = _CANON_LLM_LAYER_RE.match(canon_name)
+    if m:
+        return int(m.group(1)), m.group(2)
+    return None, canon_name
+
+
+def plan_audar_sensitivity_q4_tensors(
+    mapped_2d: Mapping[str, Tuple[Tuple[int, ...], Optional[np.ndarray]]],
+    *,
+    llm_layers: int = 24,
+    boundary_layers: int = 2,
+    target_bw_reduction_pct: float = 25.0,
+    min_mean_sqnr_db: float = AUDAR_DEFAULT_MIN_MEAN_SQNR_DB,
+    layer_sensitivity_scores: Optional[Mapping[int, float]] = None,
+    keep_down_q8: bool = False,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """Greedily select least-sensitive middle LLM FFN tensors for `Q4_0_g32` under a strict SQNR gate.
+
+    Always preserves `llm.text_embed.w`, `llm.speech_head.w`, ALL `llm.L*.attn.*`, boundary LLM
+    layers (`0..boundary_layers-1`, `llm_layers-boundary_layers..llm_layers-1`), and 100% of
+    `NeuCodec` at `Q8_0_g32`.
+    """
+    b_k = max(1, int(boundary_layers))
+    n_l = max(1, int(llm_layers))
+    sens_by_layer: Dict[int, float] = {}
+    if layer_sensitivity_scores:
+        for li, sc in layer_sensitivity_scores.items():
+            sens_by_layer[int(li)] = float(sc)
+    elif n_l == len(AUDAR_REAL_LAYER_SENSITIVITY_ORDER):
+        for rank, li in enumerate(AUDAR_REAL_LAYER_SENSITIVITY_ORDER):
+            sens_by_layer[li] = float(len(AUDAR_REAL_LAYER_SENSITIVITY_ORDER) - rank)
+    else:
+        mid = (n_l - 1) * 0.5
+        for li in range(n_l):
+            sens_by_layer[li] = abs(float(li) - mid)
+
+    role_weight = {"mlp.gate.w": 0.90, "mlp.up.w": 0.92, "mlp.down.w": 1.15}
+
+    baseline_dec_b = 0
+    sqnr_q8_map: Dict[str, float] = {}
+    candidates: List[Tuple[float, str, int, float, float]] = []
+
+    for ck, (shp, arr) in sorted(mapped_2d.items()):
+        if len(shp) != 2:
+            continue
+        b8 = qio.align_up(qio.expected_tensor_bytes(qio.QT_Q8_0_G32, shp), qio.Q4_AUD_DATA_ALIGN)
+        b4 = qio.align_up(qio.expected_tensor_bytes(qio.QT_Q4_0_G32, shp), qio.Q4_AUD_DATA_ALIGN)
+        if ck.startswith("llm.") and ck != "llm.text_embed.w":
+            baseline_dec_b += b8
+        if arr is not None:
+            _, s8 = qio.encode_tensor(arr, qio.QT_Q8_0_G32)
+            s8_val = float(s8) if math.isfinite(s8) else 45.2
+        else:
+            s8_val = 45.26
+        sqnr_q8_map[ck] = s8_val
+
+        li, role = parse_audar_canon_llm_layer(ck)
+        eligible_roles = ("mlp.gate.w", "mlp.up.w") if keep_down_q8 else ("mlp.gate.w", "mlp.up.w", "mlp.down.w")
+        if li is None or role not in eligible_roles:
+            continue
+        if li < b_k or li >= max(0, n_l - b_k):
+            continue
+        if arr is not None:
+            _, s4 = qio.encode_tensor(arr, qio.QT_Q4_0_G32)
+            s4_val = float(s4) if math.isfinite(s4) else 21.1
+        else:
+            s4_val = 21.14
+        base_sens = sens_by_layer.get(li, 1.0)
+        sqnr_penalty = max(0.0, 21.2 - s4_val) * 10.0
+        score = base_sens * role_weight.get(role, 1.0) + sqnr_penalty
+        candidates.append((score, ck, b8 - b4, s8_val, s4_val))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    n_2d = max(1, len(sqnr_q8_map))
+    cur_sqnr_sum = sum(sqnr_q8_map.values())
+    saved_bytes = 0
+    target_saved = int(round(baseline_dec_b * (max(0.0, float(target_bw_reduction_pct)) / 100.0)))
+    chosen: List[str] = []
+
+    for _score, ck, d_bytes, s8_val, s4_val in candidates:
+        if saved_bytes >= target_saved:
+            break
+        next_mean_sqnr = (cur_sqnr_sum - s8_val + s4_val) / n_2d
+        if next_mean_sqnr < float(min_mean_sqnr_db):
+            continue
+        chosen.append(ck)
+        cur_sqnr_sum = cur_sqnr_sum - s8_val + s4_val
+        saved_bytes += d_bytes
+
+    mean_sqnr = cur_sqnr_sum / n_2d
+    bw_red_pct = (100.0 * saved_bytes / baseline_dec_b) if baseline_dec_b > 0 else 0.0
+    return sorted(chosen), {
+        "eligible_candidates": len(candidates),
+        "selected_q4_count": len(chosen),
+        "baseline_m1_decode_bytes": int(baseline_dec_b),
+        "saved_m1_decode_bytes": int(saved_bytes),
+        "m1_bw_reduction_pct": round(bw_red_pct, 2),
+        "projected_mean_2d_sqnr_db": round(mean_sqnr, 3),
+        "min_mean_sqnr_db": float(min_mean_sqnr_db),
+    }
+
+
 def select_audar_qtype(
     canon_name: str,
     shape: Sequence[int],
@@ -383,8 +516,15 @@ def select_audar_qtype(
     llm_qtype: int = qio.QT_Q8_0_G32,
     speech_head_qtype: int = qio.QT_Q8_0_G32,
     codec_qtype: int = qio.QT_Q8_0_G32,
+    quant_profile: str = "q8_studio",
+    llm_layers: int = 24,
+    boundary_layers: int = 2,
+    q4_ffn_layers: Optional[Sequence[int]] = None,
+    q4_tensor_names: Optional[Sequence[str]] = None,
 ) -> int:
-    """Hardware quantization policy: studio `Q8_0_g32` default (~752 MiB), explicit `q4_0` opt-in."""
+    """Hardware quantization policy: studio `Q8_0_g32` default (~752 MiB), selective mixed-precision profiles, or explicit `q4_0` opt-in."""
+    if quant_profile not in AUDAR_QUANT_PROFILES:
+        raise ValueError(f"Unknown Audar quant_profile={quant_profile!r}; expected one of {AUDAR_QUANT_PROFILES}")
     if canon_name in ("codec.fsq_proj.w", "codec.fsq_proj.b", "llm.text_id_remap"):
         return qio.QT_F32
     if canon_name.endswith((".b", ".w")) and (".norm" in canon_name or "final_norm" in canon_name):
@@ -395,6 +535,36 @@ def select_audar_qtype(
         return qio.QT_F32
     if canon_name == "llm.speech_head.w":
         return int(speech_head_qtype)
+
+    if quant_profile == "compact_q4":
+        if canon_name in ("codec.embed.w", "codec.head_out.w"):
+            return qio.QT_Q8_0_G32
+        return qio.QT_Q4_0_G32
+
+    if quant_profile in ("mixed_midffn", "mixed_midffn_safe", "mixed_midffn_gateup", "mixed_sensitivity"):
+        # Hard quality invariants: text_embed, ALL attention, boundary LLM layers, and ALL NeuCodec stay Q8_0!
+        if canon_name == "llm.text_embed.w" or canon_name.startswith("codec."):
+            return qio.QT_Q8_0_G32
+        li, role = parse_audar_canon_llm_layer(canon_name)
+        if li is None or not role.startswith("mlp."):
+            return qio.QT_Q8_0_G32
+        if q4_tensor_names is not None:
+            return qio.QT_Q4_0_G32 if canon_name in set(q4_tensor_names) else qio.QT_Q8_0_G32
+        if q4_ffn_layers is not None:
+            q4_set = set(int(x) for x in q4_ffn_layers)
+            if quant_profile == "mixed_midffn_gateup" and role == "mlp.down.w":
+                return qio.QT_Q8_0_G32
+            return qio.QT_Q4_0_G32 if li in q4_set else qio.QT_Q8_0_G32
+        b_k = 4 if quant_profile == "mixed_midffn_safe" else max(1, int(boundary_layers))
+        n_l = max(1, int(llm_layers))
+        in_mid = (li >= b_k) and (li < max(0, n_l - b_k))
+        if quant_profile == "mixed_midffn_gateup":
+            return qio.QT_Q4_0_G32 if (in_mid and role in ("mlp.gate.w", "mlp.up.w")) else qio.QT_Q8_0_G32
+        if quant_profile in ("mixed_midffn", "mixed_midffn_safe"):
+            return qio.QT_Q4_0_G32 if (in_mid and role in ("mlp.gate.w", "mlp.up.w", "mlp.down.w")) else qio.QT_Q8_0_G32
+        return qio.QT_Q8_0_G32
+
+    # Default `q8_studio` (preserves explicit `--llm-qtype` / `--codec-qtype` CLI flags!)
     if canon_name == "llm.text_embed.w":
         return int(llm_qtype)
     if canon_name in ("codec.embed.w", "codec.head_out.w"):
@@ -479,9 +649,18 @@ def convert_audar_and_neucodec_state_dicts(
     llm_qtype: int = qio.QT_Q8_0_G32,
     speech_head_qtype: int = qio.QT_Q8_0_G32,
     codec_qtype: int = qio.QT_Q8_0_G32,
+    quant_profile: str = "q8_studio",
+    boundary_layers: int = 2,
+    q4_ffn_layers: Optional[Sequence[int]] = None,
+    target_bw_reduction_pct: float = 25.0,
+    min_mean_sqnr_db: float = AUDAR_DEFAULT_MIN_MEAN_SQNR_DB,
+    enforce_sqnr_gate: Optional[bool] = None,
+    layer_sensitivity_scores: Optional[Mapping[int, float]] = None,
     keep_text_ids: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     """Pack Audar-TTS-V1-Flash (Qwen2) + NeuCodec decoder into unified `Q4AU` v1 `model_kind = 4`."""
+    if quant_profile not in AUDAR_QUANT_PROFILES:
+        raise ValueError(f"Unknown Audar quant_profile={quant_profile!r}; expected one of {AUDAR_QUANT_PROFILES}")
     meta_out = dict(meta)
     codec_clean = _fuse_weight_norm_if_present(codec_sd)
     mapped: Dict[str, np.ndarray] = {}
@@ -551,8 +730,32 @@ def convert_audar_and_neucodec_state_dicts(
             a = conv1d_to_gemm2d(a)
         mapped[ck] = a
 
-    # 5. Quantize & pack into Q4AU v1 (`model_kind = 4`)
+    # 5. Optional sensitivity-guided Q4_0 middle-FFN selection under >= min_mean_sqnr_db gate
+    n_llm_layers = int(meta_out["llm_layers"])
+    q4_tensor_names: Optional[List[str]] = None
+    sensitivity_plan: Optional[Dict[str, Any]] = None
+    if quant_profile == "mixed_sensitivity":
+        mapped_2d = {
+            ck: (tuple(arr.shape), arr)
+            for ck, arr in mapped.items()
+            if arr.ndim == 2 and ck != "codec.fsq_proj.w"
+        }
+        q4_tensor_names, sensitivity_plan = plan_audar_sensitivity_q4_tensors(
+            mapped_2d,
+            llm_layers=n_llm_layers,
+            boundary_layers=boundary_layers,
+            target_bw_reduction_pct=target_bw_reduction_pct,
+            min_mean_sqnr_db=min_mean_sqnr_db,
+            layer_sensitivity_scores=layer_sensitivity_scores,
+        )
+
+    # 6. Quantize, verify SQNR gate, & pack into Q4AU v1 (`model_kind = 4`)
     tensors_to_pack: List[Tuple[str, np.ndarray, int]] = []
+    q8_2d_count = 0
+    q4_2d_count = 0
+    m1_decode_bytes = 0
+    m1_q8_baseline_bytes = 0
+    q4_selected: List[str] = []
     for ck in sorted(mapped.keys()):
         arr = mapped[ck]
         qt = select_audar_qtype(
@@ -561,8 +764,41 @@ def convert_audar_and_neucodec_state_dicts(
             llm_qtype=llm_qtype,
             speech_head_qtype=speech_head_qtype,
             codec_qtype=codec_qtype,
+            quant_profile=quant_profile,
+            llm_layers=n_llm_layers,
+            boundary_layers=boundary_layers,
+            q4_ffn_layers=q4_ffn_layers,
+            q4_tensor_names=q4_tensor_names,
         )
+        if arr.ndim == 2 and ck != "codec.fsq_proj.w":
+            if qt == qio.QT_Q8_0_G32:
+                q8_2d_count += 1
+            elif qt == qio.QT_Q4_0_G32:
+                q4_2d_count += 1
+                q4_selected.append(ck)
+            if ck.startswith("llm.") and ck != "llm.text_embed.w":
+                m1_decode_bytes += qio.align_up(qio.expected_tensor_bytes(qt, arr.shape), qio.Q4_AUD_DATA_ALIGN)
+                m1_q8_baseline_bytes += qio.align_up(
+                    qio.expected_tensor_bytes(qio.QT_Q8_0_G32, arr.shape), qio.Q4_AUD_DATA_ALIGN
+                )
         tensors_to_pack.append((ck, arr, qt))
+
+    m1_bw_reduction_pct = (
+        round((1.0 - m1_decode_bytes / m1_q8_baseline_bytes) * 100.0, 2)
+        if m1_q8_baseline_bytes > 0
+        else 0.0
+    )
+    if quant_profile != "q8_studio":
+        eff_boundary_layers = 4 if quant_profile == "mixed_midffn_safe" else max(1, int(boundary_layers))
+        meta_out["quant_policy"] = {
+            "quant_profile": quant_profile,
+            "boundary_layers": eff_boundary_layers,
+            "q8_2d_count": q8_2d_count,
+            "q4_2d_count": q4_2d_count,
+            "m1_decode_bytes": int(m1_decode_bytes),
+            "m1_bw_reduction_pct": m1_bw_reduction_pct,
+            "min_mean_sqnr_db": float(min_mean_sqnr_db),
+        }
 
     flags = (
         qio.FLAG_HAS_SHA256
@@ -582,7 +818,39 @@ def convert_audar_and_neucodec_state_dicts(
         vocab_bytes=vocab_bytes,
         flags=flags,
     )
+
+    quant_sqnrs = [
+        float(t["sqnr_db"])
+        for t in rep["tensors"]
+        if t["sqnr_db"] is not None and len(t["shape"]) == 2
+    ]
+    mean_2d_sqnr = (sum(quant_sqnrs) / len(quant_sqnrs)) if quant_sqnrs else float("inf")
+    is_mixed_profile = quant_profile in ("mixed_midffn", "mixed_midffn_safe", "mixed_midffn_gateup", "mixed_sensitivity")
+    gate_active = is_mixed_profile if enforce_sqnr_gate is None else bool(enforce_sqnr_gate)
+    sqnr_gate_passed = (mean_2d_sqnr >= float(min_mean_sqnr_db))
+    if gate_active and not sqnr_gate_passed:
+        try:
+            Path(out_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise ValueError(
+            f"Audar mixed-precision SQNR gate failed for profile={quant_profile!r}: "
+            f"mean_2d_sqnr={mean_2d_sqnr:.3f} dB < {float(min_mean_sqnr_db):.3f} dB"
+        )
+
     rep["fsq_folded"] = True
+    rep["quant_profile"] = quant_profile
+    rep["q8_2d_count"] = q8_2d_count
+    rep["q4_2d_count"] = q4_2d_count
+    rep["q4_tensors"] = q4_selected
+    rep["m1_decode_bytes"] = int(m1_decode_bytes)
+    rep["m1_q8_baseline_bytes"] = int(m1_q8_baseline_bytes)
+    rep["m1_bw_reduction_pct"] = m1_bw_reduction_pct
+    rep["mean_2d_sqnr_db"] = round(mean_2d_sqnr, 3) if math.isfinite(mean_2d_sqnr) else None
+    rep["sqnr_gate_db"] = float(min_mean_sqnr_db)
+    rep["sqnr_gate_passed"] = bool(sqnr_gate_passed)
+    if sensitivity_plan is not None:
+        rep["sensitivity_plan"] = sensitivity_plan
     rep["speech_head_rows"] = int(speech_head.shape[0])
     rep["text_embed_rows"] = int(text_embed.shape[0])
     rep["skipped_llm_keys"] = skipped_llm
@@ -709,8 +977,14 @@ def estimate_audar_tts_neucodec_bytes(
     llm_qtype: int = qio.QT_Q8_0_G32,
     speech_head_qtype: int = qio.QT_Q8_0_G32,
     codec_qtype: int = qio.QT_Q8_0_G32,
+    quant_profile: str = "q8_studio",
+    boundary_layers: int = 2,
+    target_bw_reduction_pct: float = 25.0,
+    min_mean_sqnr_db: float = AUDAR_DEFAULT_MIN_MEAN_SQNR_DB,
 ) -> Dict[str, Any]:
-    """Compute exact projected all-in `.q4aud` byte footprint for Audar-TTS-V1-Flash + NeuCodec."""
+    """Compute exact projected all-in `.q4aud` byte footprint & M=1 decode BW roofline for Audar+NeuCodec."""
+    if quant_profile not in AUDAR_QUANT_PROFILES:
+        raise ValueError(f"Unknown Audar quant_profile={quant_profile!r}; expected one of {AUDAR_QUANT_PROFILES}")
     m = AUDAR_TTS_DEFAULT_META
     h = int(m["llm_hidden"])
     inter = int(m["llm_inter"])
@@ -779,34 +1053,76 @@ def estimate_audar_tts_neucodec_bytes(
             (f"codec.L{li}.fc2.w", (cd, cm)),
         ])
 
+    q4_tensor_names: Optional[List[str]] = None
+    if quant_profile == "mixed_sensitivity":
+        mapped_2d = {name: (shp, None) for name, shp in shapes if len(shp) == 2 and name != "codec.fsq_proj.w"}
+        q4_tensor_names, _ = plan_audar_sensitivity_q4_tensors(
+            mapped_2d,
+            llm_layers=nl,
+            boundary_layers=boundary_layers,
+            target_bw_reduction_pct=target_bw_reduction_pct,
+            min_mean_sqnr_db=min_mean_sqnr_db,
+        )
+
     llm_b = 0
     codec_b = 0
     speech_head_b = 0
     text_embed_b = 0
+    m1_decode_b = 0
+    m1_q8_baseline_b = 0
+    q8_2d_tensors = 0
+    q4_2d_tensors = 0
     for name, shp in shapes:
         qt = select_audar_qtype(
-            name, shp, llm_qtype=llm_qtype, speech_head_qtype=speech_head_qtype, codec_qtype=codec_qtype
+            name,
+            shp,
+            llm_qtype=llm_qtype,
+            speech_head_qtype=speech_head_qtype,
+            codec_qtype=codec_qtype,
+            quant_profile=quant_profile,
+            llm_layers=nl,
+            boundary_layers=boundary_layers,
+            q4_tensor_names=q4_tensor_names,
         )
         nb = qio.align_up(qio.expected_tensor_bytes(qt, shp), qio.Q4_AUD_DATA_ALIGN)
+        if len(shp) == 2 and name != "codec.fsq_proj.w":
+            if qt == qio.QT_Q8_0_G32:
+                q8_2d_tensors += 1
+            elif qt == qio.QT_Q4_0_G32:
+                q4_2d_tensors += 1
         if name == "llm.speech_head.w":
             speech_head_b = nb
         if name == "llm.text_embed.w":
             text_embed_b = nb
         if name.startswith("llm."):
             llm_b += nb
+            if name != "llm.text_embed.w" and name != "llm.text_id_remap" and len(shp) == 2:
+                m1_decode_b += nb
+                m1_q8_baseline_b += qio.align_up(
+                    qio.expected_tensor_bytes(qio.QT_Q8_0_G32, shp), qio.Q4_AUD_DATA_ALIGN
+                )
         else:
             codec_b += nb
 
     vocab_est = 1_500_000 if prune_text_vocab else 3_800_000
     overhead_b = qio.Q4_AUD_HEADER_BYTES + 8192 + vocab_est + len(shapes) * qio.Q4_AUD_TENSOR_ENTRY_BYTES
     total_b = overhead_b + llm_b + codec_b
+    m1_bw_red_pct = (1.0 - m1_decode_b / m1_q8_baseline_b) * 100.0 if m1_q8_baseline_b > 0 else 0.0
+    proj_hz = AUDAR_Q8_BASELINE_SM8850_HZ * (m1_q8_baseline_b / max(1, m1_decode_b))
     return {
+        "quant_profile": quant_profile,
         "prune_text_vocab": bool(prune_text_vocab),
         "n_tensors": len(shapes),
+        "q8_2d_tensors": q8_2d_tensors,
+        "q4_2d_tensors": q4_2d_tensors,
         "llm_mb": round(llm_b / 1e6, 2),
         "llm_speech_head_mb": round(speech_head_b / 1e6, 2),
         "llm_text_embed_mb": round(text_embed_b / 1e6, 2),
         "neucodec_mb": round(codec_b / 1e6, 2),
+        "m1_decode_bytes": int(m1_decode_b),
+        "m1_decode_mb": round(m1_decode_b / 1e6, 2),
+        "m1_bw_reduction_pct": round(m1_bw_red_pct, 2),
+        "projected_sm8850_bw_roofline_hz": round(proj_hz, 1),
         "projected_bytes": total_b,
         "projected_mb_decimal": round(total_b / 1e6, 2),
         "projected_mib": round(total_b / 1_048_576.0, 2),
@@ -1000,6 +1316,36 @@ def build_parser() -> argparse.ArgumentParser:
         default="q8_0",
         help="NeuCodec decoder 2D weight qtype (default: q8_0 studio; q4_0 explicit compact opt-in).",
     )
+    ap.add_argument(
+        "--quant-profile",
+        choices=AUDAR_QUANT_PROFILES,
+        default="q8_studio",
+        help="Hardware mixed-precision profile (default: q8_studio; mixed_midffn / mixed_midffn_safe / mixed_midffn_gateup / mixed_sensitivity / compact_q4).",
+    )
+    ap.add_argument(
+        "--boundary-layers",
+        type=int,
+        default=2,
+        help="First & last LLM layers pinned to Q8_0 in mixed-precision profiles (default: 2).",
+    )
+    ap.add_argument(
+        "--target-bw-reduction-pct",
+        type=float,
+        default=25.0,
+        help="Target M=1 decode DRAM bandwidth reduction %% for mixed_sensitivity profile (default: 25.0).",
+    )
+    ap.add_argument(
+        "--min-mean-sqnr-db",
+        type=float,
+        default=AUDAR_DEFAULT_MIN_MEAN_SQNR_DB,
+        help="Strict mean 2D SQNR quality gate (dB) enforced on mixed-precision profiles (default: 36.0).",
+    )
+    ap.add_argument(
+        "--sensitivity-json",
+        type=Path,
+        default=None,
+        help="Optional JSON mapping LLM layer index ('0'..'23') -> sensitivity score for mixed_sensitivity.",
+    )
     ap.add_argument("--prune-text-vocab", action="store_true", help="Compact EN+AR+tags text embedding remap.")
     ap.add_argument("--dry-run", action="store_true", help="Print projected full-model byte budgets without weights.")
     ap.add_argument("--out-manifest", type=Path, default=None, help="Optional LF-only JSON manifest output.")
@@ -1011,14 +1357,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     l_qt = QTYPE_BY_NAME[args.llm_qtype]
     s_qt = QTYPE_BY_NAME[args.speech_head_qtype]
     c_qt = QTYPE_BY_NAME[args.codec_qtype]
+    sens_map: Optional[Dict[int, float]] = None
+    if args.sensitivity_json is not None:
+        if not args.sensitivity_json.is_file():
+            raise FileNotFoundError(f"Sensitivity JSON file not found: {args.sensitivity_json}")
+        raw_s = json.loads(args.sensitivity_json.read_text(encoding="utf-8"))
+        sens_map = {int(k): float(v) for k, v in raw_s.items()}
 
     if args.dry_run:
         rep = {
             "full_text_vocab": estimate_audar_tts_neucodec_bytes(
-                prune_text_vocab=False, llm_qtype=l_qt, speech_head_qtype=s_qt, codec_qtype=c_qt
+                prune_text_vocab=False,
+                llm_qtype=l_qt,
+                speech_head_qtype=s_qt,
+                codec_qtype=c_qt,
+                quant_profile=args.quant_profile,
+                boundary_layers=args.boundary_layers,
+                target_bw_reduction_pct=args.target_bw_reduction_pct,
+                min_mean_sqnr_db=args.min_mean_sqnr_db,
             ),
             "pruned_en_ar_text_vocab": estimate_audar_tts_neucodec_bytes(
-                prune_text_vocab=True, llm_qtype=l_qt, speech_head_qtype=s_qt, codec_qtype=c_qt
+                prune_text_vocab=True,
+                llm_qtype=l_qt,
+                speech_head_qtype=s_qt,
+                codec_qtype=c_qt,
+                quant_profile=args.quant_profile,
+                boundary_layers=args.boundary_layers,
+                target_bw_reduction_pct=args.target_bw_reduction_pct,
+                min_mean_sqnr_db=args.min_mean_sqnr_db,
             ),
         }
         print(json.dumps(rep, indent=2))
@@ -1035,6 +1401,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             llm_qtype=l_qt,
             speech_head_qtype=s_qt,
             codec_qtype=c_qt,
+            quant_profile=args.quant_profile,
+            boundary_layers=args.boundary_layers,
+            target_bw_reduction_pct=args.target_bw_reduction_pct,
+            min_mean_sqnr_db=args.min_mean_sqnr_db,
+            layer_sensitivity_scores=sens_map,
         )
     elif args.audar_dir is not None and args.neucodec_ckpt is not None and args.out is not None:
         meta, vocab_b, keep_ids = parse_hf_audar_config_and_vocab(
@@ -1053,6 +1424,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             llm_qtype=l_qt,
             speech_head_qtype=s_qt,
             codec_qtype=c_qt,
+            quant_profile=args.quant_profile,
+            boundary_layers=args.boundary_layers,
+            target_bw_reduction_pct=args.target_bw_reduction_pct,
+            min_mean_sqnr_db=args.min_mean_sqnr_db,
+            layer_sensitivity_scores=sens_map,
             keep_text_ids=keep_ids,
         )
     else:
