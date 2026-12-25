@@ -3190,6 +3190,16 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_pred_carry_init(&pred_carry);
     q4_sys_info_t init_sys;
     q4_read_sys_info(&init_sys);
+    /* Harmony V7 8 GB AL-Gated Adaptive K in {8, 4, 2, 1} UFS-spill controller
+     * (strictly NO-OP / K=8 unchanged on 16 GB full-resident runs!) */
+    q4_8gb_adapt_k_cfg_t adapt_8gb_cfg;
+    q4_8gb_adapt_k_cfg_default(&adapt_8gb_cfg);
+    adapt_8gb_cfg.ram_budget_mb    = q4_engine_ram_budget_mb(eng);
+    adapt_8gb_cfg.mem_total_mb     = init_sys.mem_total_mb;
+    adapt_8gb_cfg.has_expert_spill = q4_engine_is_ufs_spill_mode(eng);
+    adapt_8gb_cfg.full_resident    = !adapt_8gb_cfg.has_expert_spill;
+    q4_8gb_adapt_k_t adapt_8gb;
+    q4_8gb_adapt_k_init(&adapt_8gb, &adapt_8gb_cfg);
     /* v2.1 W4B-2: Opt-in zero-allocation JSON / CUA Action-FSM grammar sampler (default OFF = 0 overhead!) */
     q4_grammar_fsm_t *fsm = (gp.grammar_mode != Q4_GRAMMAR_OFF && tok)
                           ? q4_grammar_fsm_create(tok, gp.grammar_mode, gp.think_effort != Q4_THINK_OFF)
@@ -3723,7 +3733,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         /* Select mode and draft length for this step */
         uint32_t dn = 0;
         double cur_hit_pct = 0.0;
-        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || may_ngram || gp.draft_adaptive) &&
+        if ((gp.spec_mode == Q4_SPEC_AUTO || gp.hybrid_spec || may_ngram ||
+             gp.draft_adaptive || adapt_8gb.ufs_spill_active) &&
             q4_engine_ecache(eng)) {
             q4_expert_cache_stats_t ecs;
             q4_ecache_get_stats(q4_engine_ecache(eng), &ecs);
@@ -3901,6 +3912,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 moe_budget.budget_trims++;
             }
         }
+        /* Harmony V7 8 GB AL-Gated Adaptive K in {8, 4, 2, 1} UFS-spill guard
+         * (active ONLY in UFS-spill / <= 8 GB budget mode; 100% untouched on 16 GB full-resident!) */
+        if (adapt_8gb.ufs_spill_active && dn > 0u && gp.draft_n == 0 &&
+            (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
+            dn = q4_8gb_adapt_k_cap_draft_n(&adapt_8gb, cur_hit_pct, dn);
+        }
 
         if (cur_mode == Q4_SPEC_OFF || dn == 0) {
             pf_df2_valid     = false;
@@ -3924,6 +3941,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             double k1_ms = (double)(q4_now_ns() - t_k1_0) * 1e-6;
             if (gp.draft_adaptive) {
                 q4_hazard_k_guard_record(&hazard_guard, q4_hazard_k_occ_bucket(cur_hit_pct), 0u, 0u, k1_ms);
+            }
+            if (adapt_8gb.ufs_spill_active &&
+                (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_DFLY2 || gp.spec_mode == Q4_SPEC_AUTO)) {
+                q4_8gb_adapt_k_observe_ar_step(&adapt_8gb, cur_hit_pct);
             }
             if (gp.spec_mode == Q4_SPEC_AUTO) {
                 if (hw->has_dflash2 && !scost.df_disabled &&
@@ -5032,6 +5053,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                             if (use_dspark && nd > 0u) {
                                 nd = q4_adapt_spec_cap_draft_n(&adapt_ctrl, nd);
                             }
+                            if (adapt_8gb.ufs_spill_active && nd > 0u && gp.draft_n == 0) {
+                                q4_8gb_adapt_k_t tmp_adapt_8gb = adapt_8gb;
+                                if (!used_ngram && !used_tier0 &&
+                                    (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
+                                    (void)q4_8gb_adapt_k_observe_step(&tmp_adapt_8gb, actual_dn, accepted, cur_hit_pct);
+                                }
+                                nd = q4_8gb_adapt_k_cap_draft_n(&tmp_adapt_8gb, next_hit_pct, nd);
+                            }
                             /* Check whether SAM will skip DFlash2 on the next step */
                             if (nd > 0u && gp.ngram_first && greedy) {
                                 uint32_t ng_cap = sam_cap;
@@ -5186,6 +5215,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 }
                 if (cur_mode == Q4_SPEC_DFLASH2) {
                     q4_sam_ev_gate_record_df2(&sam_ev_gate, accepted, step_draft_ms + step_ver_ms);
+                }
+                if (adapt_8gb.ufs_spill_active &&
+                    (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
+                    (void)q4_8gb_adapt_k_observe_step(&adapt_8gb, actual_dn, accepted, cur_hit_pct);
                 }
                 if (gp.spec_mode == Q4_SPEC_AUTO) {
                     q4_spec_cost_record(&scost, cur_mode, step_draft_ms, step_ver_ms, actual_dn, accepted);

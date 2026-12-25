@@ -11009,6 +11009,18 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     eng->frspec_vocab.vocab_size, eng->frspec_vocab.v_eff,
                     eng->frspec_vocab.m_static, eng->frspec_vocab.p3_max_slots,
                     eng->frspec_vocab.p1_arabic);
+            if (eng->tok) {
+                q4_8gb_arabic_vocab_audit_t ar_audit;
+                int arc = q4_engine_frspec_audit_arabic(eng, &ar_audit);
+                fprintf(stderr,
+                        "[q4-npu] frspec_arabic_audit: %s (arabic=%u/%u cold=%u tashkeel=%u/%u bidi=%u/%u bytes=%u/%u w6_saved=%.2f MiB)\n",
+                        (arc == 0) ? "PASS" : "WARN_COLD_ARABIC",
+                        ar_audit.arabic_hot, ar_audit.arabic_total, ar_audit.arabic_cold_misses,
+                        ar_audit.tashkeel_hot, ar_audit.tashkeel_total,
+                        ar_audit.bidi_hot, ar_audit.bidi_total,
+                        ar_audit.byte_hot, ar_audit.byte_total,
+                        (double)ar_audit.saved_vs_full_w6_bytes / (1024.0 * 1024.0));
+            }
         }
     }
 
@@ -21071,6 +21083,35 @@ void q4_engine_frspec_get_stats(const q4_engine_t *eng, q4_frspec_stats_t *out) 
     out->n_prompt_oov     = eng->frspec_dyn.n_prompt;
     out->prefill_observed = eng->frspec_dyn.prefill_observed;
     out->decode_observed  = eng->frspec_dyn.decode_observed;
+}
+
+uint32_t q4_engine_ram_budget_mb(const q4_engine_t *eng) {
+    return eng ? eng->cfg.ram_budget_mb : 0u;
+}
+
+bool q4_engine_is_ufs_spill_mode(const q4_engine_t *eng) {
+    if (!eng) return false;
+    if (eng->cfg.ram_budget_mb > 0u &&
+        eng->cfg.ram_budget_mb <= Q4_8GB_STREAM_BUDGET_CEIL_MB) {
+        return true;
+    }
+    if (eng->ecache != NULL) {
+        q4_expert_cache_stats_t ecs;
+        q4_ecache_get_stats(eng->ecache, &ecs);
+        const uint64_t total_exp = (uint64_t)ecs.num_layers * (uint64_t)ecs.experts_per_layer;
+        const uint64_t cap_exp   = (uint64_t)ecs.total_slots + (uint64_t)ecs.t2_total_slots;
+        if (total_exp > 0ULL && cap_exp < total_exp) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int q4_engine_frspec_audit_arabic(const q4_engine_t *eng,
+                                  q4_8gb_arabic_vocab_audit_t *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!eng || !eng->frspec_active || !eng->tok) return -1;
+    return q4_8gb_frspec_verify_arabic_tokenizer(&eng->frspec_vocab, eng->tok, out);
 }
 
 /* ============================================================================

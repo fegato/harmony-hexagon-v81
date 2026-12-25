@@ -19,6 +19,7 @@
 #include "q4_format.h"
 #include "q4_ipc.h"
 #include "q4_agent_pool.h"
+#include "q4_8gb_stream.h"
 #include "vision_enc.h"
 
 #ifdef __cplusplus
@@ -1262,6 +1263,8 @@ uint32_t         q4_engram_embd_vocab(const q4_engram_ctx_t *ctx);
 
 void             q4_engram_get_stats(const q4_engram_ctx_t *ctx, q4_engram_stats_t *out);
 void             q4_engram_reset_turn_stats(q4_engram_ctx_t *ctx);
+void             q4_engram_get_demand_gate_stats(const q4_engram_ctx_t *ctx,
+                                                 q4_demand_gate_stats_t *out);
 /* #281/#456: max(4096, pagesize) mid-file O_DIRECT vs buffered memcmp self-test */
 bool             q4_odirect_verify_fd(const char *path, int od_fd);
 int              q4_engram_verify_odirect_file(const char *path);
@@ -5166,6 +5169,11 @@ void     q4_engine_frspec_reset_turn(q4_engine_t *eng);
 uint32_t q4_engine_frspec_observe(q4_engine_t *eng, const int32_t *toks,
                                   uint32_t n_toks, bool is_prefill);
 void     q4_engine_frspec_get_stats(const q4_engine_t *eng, q4_frspec_stats_t *out);
+/* Harmony V7 8 GB UFS Streaming & Arabic-Pinned 64K FR-Spec Hot lm_head helpers */
+uint32_t q4_engine_ram_budget_mb(const q4_engine_t *eng);
+bool     q4_engine_is_ufs_spill_mode(const q4_engine_t *eng);
+int      q4_engine_frspec_audit_arabic(const q4_engine_t *eng,
+                                       q4_8gb_arabic_vocab_audit_t *out);
 
 /* ============================================================================
  * 6f. v2.1 Wave-4E (#1452): Host <-> DSP Multi-Slot Q4State Arenas,
