@@ -70,7 +70,8 @@ def _make_synthetic_fitq2_moe_records(
 
         for e in range(n_experts):
             cname = codes[e]
-            spec = f2r.FQ2_CODES[cname]
+            is_plain8 = (cname == "plain8")
+            spec = None if is_plain8 else f2r.FQ2_CODES[cname]
             sig_dn = rng.integers(0, 1 << 32, size=(inter // 32,), dtype=np.uint64).astype("<u4")
             recs.append({
                 "name": f"L{lid}.in.e{e}.dn",
@@ -79,30 +80,50 @@ def _make_synthetic_fitq2_moe_records(
             })
             if fused_gate_up:
                 gu_name = f"model.language_model.layers.{lid}.mlp.experts.{e}.gate_up_proj.weight"
-                st_gu = rng.integers(
-                    0, 1 << 32, size=(hidden // 16, (2 * inter) // 16, spec.W), dtype=np.uint64
-                ).astype("<u4")
                 sr_gu = np.linspace(0.02, 0.15, 2 * inter, dtype="<f4")
-                recs.append({
-                    "name": gu_name,
-                    "record": {
-                        "kind": "packed",
-                        "layer": lid,
-                        "role": "experts",
-                        "shape": [2 * inter, hidden],
-                        "code": cname,
-                        "effort": "1x",
-                        "rot_in": 32,
-                        "rot_out": 1,
-                        "sign_in": f"L{lid}.in.mlp",
-                        "tile_order": "input_major",
-                        "unit": spec.default_unit_f32,
-                    },
-                    "part_blobs": {
-                        "streams": (f"{gu_name}.streams", "U32", st_gu.shape, st_gu.tobytes()),
-                        "s_row": (f"{gu_name}.s_row", "F32", sr_gu.shape, sr_gu.tobytes()),
-                    },
-                })
+                if is_plain8:
+                    u8_gu = rng.integers(0, 256, size=(2 * inter, hidden), dtype=np.uint8)
+                    recs.append({
+                        "name": gu_name,
+                        "record": {
+                            "kind": "plain8",
+                            "layer": lid,
+                            "role": "experts",
+                            "shape": [2 * inter, hidden],
+                            "rot_in": 32,
+                            "rot_out": 1,
+                            "sign_in": f"L{lid}.in.mlp",
+                        },
+                        "part_blobs": {
+                            "u8": (f"{gu_name}.u8", "U8", u8_gu.shape, u8_gu.tobytes()),
+                            "s_row": (f"{gu_name}.s_row", "F32", sr_gu.shape, sr_gu.tobytes()),
+                        },
+                    })
+                else:
+                    assert spec is not None
+                    st_gu = rng.integers(
+                        0, 1 << 32, size=(hidden // 16, (2 * inter) // 16, spec.W), dtype=np.uint64
+                    ).astype("<u4")
+                    recs.append({
+                        "name": gu_name,
+                        "record": {
+                            "kind": "packed",
+                            "layer": lid,
+                            "role": "experts",
+                            "shape": [2 * inter, hidden],
+                            "code": cname,
+                            "effort": "1x",
+                            "rot_in": 32,
+                            "rot_out": 1,
+                            "sign_in": f"L{lid}.in.mlp",
+                            "tile_order": "input_major",
+                            "unit": spec.default_unit_f32,
+                        },
+                        "part_blobs": {
+                            "streams": (f"{gu_name}.streams", "U32", st_gu.shape, st_gu.tobytes()),
+                            "s_row": (f"{gu_name}.s_row", "F32", sr_gu.shape, sr_gu.tobytes()),
+                        },
+                    })
                 proj_list = (("down_proj", hidden, inter, f"L{lid}.in.e{e}.dn", 32, 32),)
             else:
                 proj_list = (
@@ -112,32 +133,56 @@ def _make_synthetic_fitq2_moe_records(
                 )
             for proj, n_r, k_c, sin_k, r_in, r_out in proj_list:
                 tname = f"model.language_model.layers.{lid}.mlp.experts.{e}.{proj}.weight"
-                st = rng.integers(0, 1 << 32, size=(k_c // 16, n_r // 16, spec.W), dtype=np.uint64).astype("<u4")
                 sr = np.linspace(0.02, 0.15, n_r, dtype="<f4")
-                pblobs = {
-                    "streams": (f"{tname}.streams", "U32", st.shape, st.tobytes()),
-                    "s_row": (f"{tname}.s_row", "F32", sr.shape, sr.tobytes()),
-                }
-                if r_out > 1:
-                    osig = rng.integers(0, 1 << 32, size=(n_r // 32,), dtype=np.uint64).astype("<u4")
-                    pblobs["out_signs"] = (f"{tname}.out_signs", "U32", osig.shape, osig.tobytes())
-                recs.append({
-                    "name": tname,
-                    "record": {
-                        "kind": "packed",
-                        "layer": lid,
-                        "role": "experts",
-                        "shape": [n_r, k_c],
-                        "code": cname,
-                        "effort": "1x",
-                        "rot_in": r_in,
-                        "rot_out": r_out,
-                        "sign_in": sin_k,
-                        "tile_order": "input_major",
-                        "unit": spec.default_unit_f32,
-                    },
-                    "part_blobs": pblobs,
-                })
+                if is_plain8:
+                    u8_m = rng.integers(0, 256, size=(n_r, k_c), dtype=np.uint8)
+                    pblobs = {
+                        "u8": (f"{tname}.u8", "U8", u8_m.shape, u8_m.tobytes()),
+                        "s_row": (f"{tname}.s_row", "F32", sr.shape, sr.tobytes()),
+                    }
+                    if r_out > 1:
+                        osig = rng.integers(0, 1 << 32, size=(n_r // 32,), dtype=np.uint64).astype("<u4")
+                        pblobs["out_signs"] = (f"{tname}.out_signs", "U32", osig.shape, osig.tobytes())
+                    recs.append({
+                        "name": tname,
+                        "record": {
+                            "kind": "plain8",
+                            "layer": lid,
+                            "role": "experts",
+                            "shape": [n_r, k_c],
+                            "rot_in": r_in,
+                            "rot_out": r_out,
+                            "sign_in": sin_k,
+                        },
+                        "part_blobs": pblobs,
+                    })
+                else:
+                    assert spec is not None
+                    st = rng.integers(0, 1 << 32, size=(k_c // 16, n_r // 16, spec.W), dtype=np.uint64).astype("<u4")
+                    pblobs = {
+                        "streams": (f"{tname}.streams", "U32", st.shape, st.tobytes()),
+                        "s_row": (f"{tname}.s_row", "F32", sr.shape, sr.tobytes()),
+                    }
+                    if r_out > 1:
+                        osig = rng.integers(0, 1 << 32, size=(n_r // 32,), dtype=np.uint64).astype("<u4")
+                        pblobs["out_signs"] = (f"{tname}.out_signs", "U32", osig.shape, osig.tobytes())
+                    recs.append({
+                        "name": tname,
+                        "record": {
+                            "kind": "packed",
+                            "layer": lid,
+                            "role": "experts",
+                            "shape": [n_r, k_c],
+                            "code": cname,
+                            "effort": "1x",
+                            "rot_in": r_in,
+                            "rot_out": r_out,
+                            "sign_in": sin_k,
+                            "tile_order": "input_major",
+                            "unit": spec.default_unit_f32,
+                        },
+                        "part_blobs": pblobs,
+                    })
     return recs
 
 
@@ -487,6 +532,45 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
             vr_ban_ok = p2q.verify_fitq2_q4rm(out_q4rm, max_expert_codes=3, ban_codes=("fq2p5",))
             self.assertTrue(vr_ban_ok["passed"], vr_ban_ok["issues"])
 
+            # F) Bit-exact verifier MUST check `plain8` u8 payload AND `in_signs`/`out_signs` bytes!
+            ckpt_p8 = tdp / "ckpt_plain8"
+            recs_p8 = _make_synthetic_fitq2_moe_records(
+                n_layers=1, n_experts=2, hidden=64, inter=32,
+                codes_per_expert=["plain8", "fq3"],
+                fused_gate_up=True,
+                seed=777,
+            )
+            f2r.write_fitq2_checkpoint(ckpt_p8, recs_p8, max_shard_bytes=0)
+            q4_p8 = tdp / "v7_plain8.q4rm"
+            rep_p8 = p2q.pack_fitq2_to_q4rm(ckpt_p8, q4_p8, max_expert_codes=3, verify_bitexact=True)
+            self.assertTrue(rep_p8["passed"])
+            self.assertEqual(rep_p8["bitexact_matrices_checked"], 6)
+            reader_p8 = f2r.Fitq2CheckpointReader(ckpt_p8, verify_all_tensors=True)
+            inv_p8 = p2q.discover_fitq2_experts(reader_p8, max_expert_codes=3)
+
+            # Locate expert 0 (plain8) down_proj offsets inside q4_p8 and verify 1-bit tamper fails closed
+            raw_q4 = bytearray(q4_p8.read_bytes())
+            segs = struct.unpack_from("<16Q", raw_q4, 192)
+            et0 = struct.unpack_from(p2q._EDESC_FMT, raw_q4, segs[2])
+            fo0, do0 = et0[0], et0[7]
+            mh0 = struct.unpack_from(p2q._FTQ2_HDR_FMT, raw_q4, fo0 + do0)
+            toff0, _soff0, ioff0, ooff0 = mh0[12], mh0[13], mh0[14], mh0[15]
+            self.assertEqual(toff0, 128)
+            self.assertGreaterEqual(ioff0, 128)
+            self.assertGreaterEqual(ooff0, 128)
+
+            for label, byte_pos in (
+                ("plain8_u8", fo0 + do0 + toff0),
+                ("in_signs", fo0 + do0 + ioff0),
+                ("out_signs", fo0 + do0 + ooff0),
+            ):
+                bad_buf = bytearray(raw_q4)
+                bad_buf[byte_pos] ^= 0x01
+                bad_p = tdp / f"tamper_{label}.q4rm"
+                bad_p.write_bytes(bytes(bad_buf))
+                with self.assertRaises(f2r.Fitq2FormatError, msg=f"Tampered {label} must fail bit-exact check"):
+                    p2q.verify_q4rm_bitexact_vs_fitq2(bad_p, reader_p8, inv_p8)
+
     def test_06_cli_and_run_v7_fitq2_master_sh_syntax_and_dry_run(self) -> None:
         # 1. CLI self-tests & verify-only
         r_rd = subprocess.run(
@@ -595,6 +679,80 @@ class TestFitq2ManifestReaderAndPacker(unittest.TestCase):
         self.assertEqual(res_auto.returncode, 0, f"Auto-select-parent dry-run failed: {res_auto.stderr}")
         self.assertIn("auto_select_parent=1", res_auto.stdout)
         self.assertIn("Parent Shootout", res_auto.stdout)
+
+        # Verify zero unquoted bash-to-Python interpolation inside inline `python -c` blocks
+        # and verify Stage 0 auto-select fallback resets PROFILE_LABEL & IS_AGENT_VENUS cleanly
+        # while quoting shell metacharacters (`$(...)`) safely without command execution!
+        self.assertNotIn("snapshot_download('${", txt)
+        self.assertNotIn("Path('${", txt)
+        with tempfile.TemporaryDirectory(prefix="fitq2_shootout_") as td:
+            tdp = Path(td)
+            p_dir = tdp / "primary"
+            f_dir = tdp / "fallback"
+            p_dir.mkdir()
+            f_dir.mkdir()
+            cfg = {
+                "model_type": "qwen4_moe",
+                "text_config": {
+                    "num_hidden_layers": 40,
+                    "num_experts": 256,
+                    "hidden_size": 2048,
+                    "vocab_size": 248320,
+                },
+            }
+            (p_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (f_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            sentinel = tdp / "INJECTED_MARKER"
+            out_json = tdp / "shootout.json"
+            out_env = tdp / "selected_parent.env"
+
+            def _to_bash_path(p: Path) -> str:
+                if os.name == "nt":
+                    rs = str(p.resolve())
+                    return f"/mnt/{rs[0].lower()}{rs[2:].replace(chr(92), '/')}"
+                return str(p.resolve())
+
+            # Extract the exact Stage 0 Parent Shootout python snippet & run it with an adversarial
+            # `$(touch ...)` fallback model string to prove shlex.quote prevents injection and resets
+            # PROFILE_LABEL/IS_AGENT_VENUS on fallback!
+            py_start = txt.index("import json, pathlib, shlex, sys")
+            py_end = txt.index("\n' \"${PRIMARY_MODEL}\"", py_start)
+            py_snippet = txt[py_start:py_end]
+            evil_fallback = f"Qwen/Qwen4-35B-A3B-$(touch {_to_bash_path(sentinel)})"
+            r_sh = subprocess.run(
+                [
+                    sys.executable, "-B", "-c", py_snippet,
+                    "inclusionAI/Agent-Venus-35BA3B",
+                    evil_fallback,
+                    str(p_dir),
+                    str(f_dir),
+                    "low",
+                    "",
+                    "1.0",
+                    "3.0",
+                    str(out_json),
+                    str(out_env),
+                    "",
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
+            rep_so = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertFalse(rep_so["primary_passed"])
+            self.assertFalse(rep_so["is_agent_venus"])
+            self.assertEqual(rep_so["selected_profile_label"], "Q4-RM11-FITQ2-V7")
+
+            # Source selected_parent.env in real bash -> sentinel MUST NOT be created and vars MUST match!
+            src_cmd = (
+                f"IS_AGENT_VENUS=1; PROFILE_LABEL=Q4-RM11-FITQ2-V7-VENUS; "
+                f"source {_to_bash_path(out_env)}; "
+                "printf '%s|%s|%s\\n' \"$IS_AGENT_VENUS\" \"$PROFILE_LABEL\" \"$BASE_MODEL\""
+            )
+            exec_prefix = [prefix[0], "-e", "bash"] if os.name == "nt" else prefix
+            r_src = subprocess.run(exec_prefix + ["-c", src_cmd], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_src.returncode, 0, r_src.stderr)
+            self.assertFalse(sentinel.exists(), "Shell injection occurred while sourcing selected_parent.env!")
+            self.assertEqual(r_src.stdout.strip(), f"0|Q4-RM11-FITQ2-V7|{evil_fallback}")
 
     def test_07_harmony_v7_core_pack_manifest_emitter_and_strict_mode(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fitq2_corepack_") as td:

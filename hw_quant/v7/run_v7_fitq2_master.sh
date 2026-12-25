@@ -223,14 +223,17 @@ esac
 # Detect optional Agent-Venus-35BA3B Phase A gating or automated Stage 0 parent shootout
 IS_AGENT_VENUS=0
 MODEL_SLUG="qwen4_35b_a3b"
-PROFILE_LABEL="${PROFILE_LABEL:-Q4-RM11-FITQ2-V7}"
+USER_PROFILE_LABEL="${PROFILE_LABEL:-}"
+PROFILE_LABEL="${USER_PROFILE_LABEL:-Q4-RM11-FITQ2-V7}"
 if [[ "${AUTO_SELECT_PARENT}" -eq 1 ]]; then
   BASE_MODEL="${PRIMARY_MODEL}"
 fi
 if [[ "${BASE_MODEL}" == *"Agent-Venus-35BA3B"* ]]; then
   IS_AGENT_VENUS=1
   MODEL_SLUG="agent_venus_35ba3b"
-  PROFILE_LABEL="Q4-RM11-FITQ2-V7-VENUS"
+  if [[ -z "${USER_PROFILE_LABEL}" ]]; then
+    PROFILE_LABEL="Q4-RM11-FITQ2-V7-VENUS"
+  fi
 fi
 if [[ -z "${MODEL_DIR}" ]]; then
   MODEL_DIR="/content/hf_cache/${MODEL_SLUG}"
@@ -414,79 +417,109 @@ if should_run "0"; then
     # Download base checkpoint(s) if not already local
     if [[ "${AUTO_SELECT_PARENT}" -eq 1 ]]; then
       if [[ ! -f "${PRIMARY_MODEL_DIR}/config.json" ]]; then
-        run_cmd "${PYTHON_BIN}" -c "from huggingface_hub import snapshot_download; snapshot_download('${PRIMARY_MODEL}', local_dir='${PRIMARY_MODEL_DIR}')"
+        run_cmd "${PYTHON_BIN}" -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2])' "${PRIMARY_MODEL}" "${PRIMARY_MODEL_DIR}"
       fi
       if [[ ! -f "${FALLBACK_MODEL_DIR}/config.json" ]]; then
-        run_cmd "${PYTHON_BIN}" -c "from huggingface_hub import snapshot_download; snapshot_download('${FALLBACK_MODEL}', local_dir='${FALLBACK_MODEL_DIR}')"
+        run_cmd "${PYTHON_BIN}" -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2])' "${FALLBACK_MODEL}" "${FALLBACK_MODEL_DIR}"
       fi
       log "[Stage 0 | Parent Shootout] Auto-selecting ONE mandatory V7 parent (${PRIMARY_MODEL} vs ${FALLBACK_MODEL}, matched reasoning_effort=${PARENT_SHOOTOUT_EFFORT}) ..."
-      run_cmd "${PYTHON_BIN}" -c "
-import hashlib, json, pathlib
-p_dir = pathlib.Path('${PRIMARY_MODEL_DIR}')
-f_dir = pathlib.Path('${FALLBACK_MODEL_DIR}')
-effort = '${PARENT_SHOOTOUT_EFFORT}'
-assert effort in ('off', 'low', 'high', 'xhigh'), f'Unsupported Qwen4 HF reasoning_effort={effort!r} (never pass medium!)'
-p_cfg = json.loads((p_dir / 'config.json').read_text(encoding='utf-8'))
-f_cfg = json.loads((f_dir / 'config.json').read_text(encoding='utf-8'))
-ptc, ftc = p_cfg.get('text_config', p_cfg), f_cfg.get('text_config', f_cfg)
+      run_cmd "${PYTHON_BIN}" -c '
+import json, pathlib, shlex, sys
+
+(
+    primary_model,
+    fallback_model,
+    primary_dir_s,
+    fallback_dir_s,
+    effort,
+    metrics_s,
+    max_gen_drop_s,
+    max_benign_drop_s,
+    shootout_json_s,
+    selected_env_s,
+    user_profile_label,
+) = sys.argv[1:12]
+
+p_dir = pathlib.Path(primary_dir_s)
+f_dir = pathlib.Path(fallback_dir_s)
+assert effort in ("off", "low", "high", "xhigh"), f"Unsupported Qwen4 HF reasoning_effort={effort!r} (never pass medium!)"
+p_cfg = json.loads((p_dir / "config.json").read_text(encoding="utf-8"))
+f_cfg = json.loads((f_dir / "config.json").read_text(encoding="utf-8"))
+ptc, ftc = p_cfg.get("text_config", p_cfg), f_cfg.get("text_config", f_cfg)
 arch_ok = (
-    p_cfg.get('model_type') in ('qwen4_moe', 'qwen4_exp')
-    and ptc.get('num_hidden_layers') == ftc.get('num_hidden_layers') == 40
-    and ptc.get('num_experts') == ftc.get('num_experts') == 256
-    and ptc.get('hidden_size') == ftc.get('hidden_size') == 2048
-    and ptc.get('vocab_size') == ftc.get('vocab_size') == 248320
+    p_cfg.get("model_type") in ("qwen4_moe", "qwen4_exp")
+    and ptc.get("num_hidden_layers") == ftc.get("num_hidden_layers") == 40
+    and ptc.get("num_experts") == ftc.get("num_experts") == 256
+    and ptc.get("hidden_size") == ftc.get("hidden_size") == 2048
+    and ptc.get("vocab_size") == ftc.get("vocab_size") == 248320
 )
 # Compare PLE/Vision tensor key parity & sidecar hash deltas (reuse .q4e2/.q4v if identical; always rebuild .q4d!)
 ple_repack, vis_repack = False, False
-p_idx_p, f_idx_p = p_dir / 'model.safetensors.index.json', f_dir / 'model.safetensors.index.json'
+p_idx_p, f_idx_p = p_dir / "model.safetensors.index.json", f_dir / "model.safetensors.index.json"
 if p_idx_p.is_file() and f_idx_p.is_file():
-    p_wm = json.loads(p_idx_p.read_text(encoding='utf-8')).get('weight_map', {})
-    f_wm = json.loads(f_idx_p.read_text(encoding='utf-8')).get('weight_map', {})
+    p_wm = json.loads(p_idx_p.read_text(encoding="utf-8")).get("weight_map", {})
+    f_wm = json.loads(f_idx_p.read_text(encoding="utf-8")).get("weight_map", {})
     keys_match = (set(p_wm.keys()) == set(f_wm.keys()))
 else:
     keys_match = True
-metrics_p = pathlib.Path('${PARENT_SHOOTOUT_METRICS_JSON}') if '${PARENT_SHOOTOUT_METRICS_JSON}' else None
+metrics_p = pathlib.Path(metrics_s) if metrics_s else None
 gate_reasons = []
 if not arch_ok or not keys_match:
-    gate_reasons.append(f'arch_or_keys_mismatch(arch_ok={arch_ok},keys_match={keys_match})')
+    gate_reasons.append(f"arch_or_keys_mismatch(arch_ok={arch_ok},keys_match={keys_match})")
 if metrics_p is not None and metrics_p.is_file():
-    m = json.loads(metrics_p.read_text(encoding='utf-8'))
-    if not m.get('arabic_parity_passed', False):
-        gate_reasons.append('arabic_parity_failed')
-    if float(m.get('general_lm_eval_drop_pp', 99.0)) > float('${PARENT_MAX_GENERAL_DROP_PP}'):
-        gate_reasons.append(f'general_drop_exceeded({m.get(\"general_lm_eval_drop_pp\")})')
-    if float(m.get('benign_refusal_drop_pp', 99.0)) > float('${PARENT_MAX_BENIGN_DROP_PP}'):
-        gate_reasons.append(f'benign_refusal_drop_exceeded({m.get(\"benign_refusal_drop_pp\")})')
-    ple_repack = bool(m.get('ple_weights_changed', False))
-    vis_repack = bool(m.get('visual_weights_changed', False))
+    m = json.loads(metrics_p.read_text(encoding="utf-8"))
+    if not m.get("arabic_parity_passed", False):
+        gate_reasons.append("arabic_parity_failed")
+    gdrop = m.get("general_lm_eval_drop_pp", 99.0)
+    bdrop = m.get("benign_refusal_drop_pp", 99.0)
+    if float(gdrop) > float(max_gen_drop_s):
+        gate_reasons.append(f"general_drop_exceeded({gdrop})")
+    if float(bdrop) > float(max_benign_drop_s):
+        gate_reasons.append(f"benign_refusal_drop_exceeded({bdrop})")
+    ple_repack = bool(m.get("ple_weights_changed", False))
+    vis_repack = bool(m.get("visual_weights_changed", False))
 else:
-    gate_reasons.append('missing_shootout_metrics_json_defaulting_to_verified_fallback')
+    gate_reasons.append("missing_shootout_metrics_json_defaulting_to_verified_fallback")
 use_primary = (len(gate_reasons) == 0)
-winner_id = '${PRIMARY_MODEL}' if use_primary else '${FALLBACK_MODEL}'
+winner_id = primary_model if use_primary else fallback_model
 winner_dir = str(p_dir if use_primary else f_dir)
-winner_slug = 'agent_venus_35ba3b' if use_primary else 'qwen4_35b_a3b'
+winner_is_venus = ("Agent-Venus-35BA3B" in winner_id)
+winner_slug = "agent_venus_35ba3b" if winner_is_venus else "qwen4_35b_a3b"
+winner_profile = user_profile_label if user_profile_label else ("Q4-RM11-FITQ2-V7-VENUS" if winner_is_venus else "Q4-RM11-FITQ2-V7")
 rep = {
-    'primary_model': '${PRIMARY_MODEL}',
-    'fallback_model': '${FALLBACK_MODEL}',
-    'matched_reasoning_effort': effort,
-    'selected_model': winner_id,
-    'selected_dir': winner_dir,
-    'selected_slug': winner_slug,
-    'primary_passed': use_primary,
-    'reasons': gate_reasons,
-    'ple_repack_required': ple_repack if use_primary else False,
-    'vision_repack_required': vis_repack if use_primary else False,
-    'drafter_rebuild_required': True,
+    "primary_model": primary_model,
+    "fallback_model": fallback_model,
+    "matched_reasoning_effort": effort,
+    "selected_model": winner_id,
+    "selected_dir": winner_dir,
+    "selected_slug": winner_slug,
+    "selected_profile_label": winner_profile,
+    "is_agent_venus": winner_is_venus,
+    "primary_passed": use_primary,
+    "reasons": gate_reasons,
+    "ple_repack_required": ple_repack if use_primary else False,
+    "vision_repack_required": vis_repack if use_primary else False,
+    "drafter_rebuild_required": True,
 }
-pathlib.Path('${PARENT_SHOOTOUT_JSON}').write_text(json.dumps(rep, indent=2) + '\n', encoding='utf-8')
-pathlib.Path('${SELECTED_PARENT_ENV}').write_text(
-    f'BASE_MODEL=\"{winner_id}\"\nMODEL_DIR=\"{winner_dir}\"\nMODEL_SLUG=\"{winner_slug}\"\n'
-    f'PLE_REPACK_REQUIRED={1 if rep[\"ple_repack_required\"] else 0}\n'
-    f'VISION_REPACK_REQUIRED={1 if rep[\"vision_repack_required\"] else 0}\n',
-    encoding='utf-8',
+pathlib.Path(shootout_json_s).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8", newline="\n")
+ple_i = 1 if rep["ple_repack_required"] else 0
+vis_i = 1 if rep["vision_repack_required"] else 0
+pathlib.Path(selected_env_s).write_text(
+    f"BASE_MODEL={shlex.quote(winner_id)}\n"
+    f"MODEL_DIR={shlex.quote(winner_dir)}\n"
+    f"MODEL_SLUG={shlex.quote(winner_slug)}\n"
+    f"IS_AGENT_VENUS={1 if winner_is_venus else 0}\n"
+    f"PROFILE_LABEL={shlex.quote(winner_profile)}\n"
+    f"PLE_REPACK_REQUIRED={ple_i}\n"
+    f"VISION_REPACK_REQUIRED={vis_i}\n",
+    encoding="utf-8",
+    newline="\n",
 )
 print(json.dumps(rep, indent=2))
-"
+' "${PRIMARY_MODEL}" "${FALLBACK_MODEL}" "${PRIMARY_MODEL_DIR}" "${FALLBACK_MODEL_DIR}" \
+  "${PARENT_SHOOTOUT_EFFORT}" "${PARENT_SHOOTOUT_METRICS_JSON}" \
+  "${PARENT_MAX_GENERAL_DROP_PP}" "${PARENT_MAX_BENIGN_DROP_PP}" \
+  "${PARENT_SHOOTOUT_JSON}" "${SELECTED_PARENT_ENV}" "${USER_PROFILE_LABEL}"
       if [[ "${DRY_RUN}" -eq 0 && -f "${SELECTED_PARENT_ENV}" ]]; then
         # shellcheck disable=SC1090
         source "${SELECTED_PARENT_ENV}"
@@ -495,33 +528,35 @@ print(json.dumps(rep, indent=2))
         PLAN_TXT="${PLAN_DIR}/fitq_plan_${MODEL_SLUG}.txt"
       fi
     elif [[ ! -f "${MODEL_DIR}/config.json" ]]; then
-      run_cmd "${PYTHON_BIN}" -c "from huggingface_hub import snapshot_download; snapshot_download('${BASE_MODEL}', local_dir='${MODEL_DIR}')"
+      run_cmd "${PYTHON_BIN}" -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2])' "${BASE_MODEL}" "${MODEL_DIR}"
     fi
     if [[ "${RUN_DRAFTER}" -eq 1 && ! -f "${DRAFTER_SRC_DIR}/config.json" ]]; then
-      run_cmd "${PYTHON_BIN}" -c "from huggingface_hub import snapshot_download; snapshot_download('${DRAFTER_ID}', local_dir='${DRAFTER_SRC_DIR}')"
+      run_cmd "${PYTHON_BIN}" -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2])' "${DRAFTER_ID}" "${DRAFTER_SRC_DIR}"
     fi
 
     # Phase A Step 4: Optional standalone Agent-Venus-35BA3B compatibility pre-quant gate
     if [[ "${IS_AGENT_VENUS}" -eq 1 && "${AUTO_SELECT_PARENT}" -eq 0 ]]; then
       log "[Stage 0 | Phase A Gate] Inspecting inclusionAI/Agent-Venus-35BA3B config & tensor parity before quantizing ..."
-      run_cmd "${PYTHON_BIN}" -c "
-import json, pathlib
-cfg = json.loads(pathlib.Path('${MODEL_DIR}/config.json').read_text(encoding='utf-8'))
-tc = cfg.get('text_config', cfg)
-assert cfg.get('model_type') in ('qwen4_moe', 'qwen4_exp'), f'Unexpected model_type: {cfg.get(\"model_type\")}'
-assert tc.get('num_hidden_layers') == 40 and tc.get('num_experts') == 256 and tc.get('hidden_size') == 2048
+      run_cmd "${PYTHON_BIN}" -c '
+import json, pathlib, sys
+model_dir_s, base_model, out_json_s = sys.argv[1:4]
+cfg = json.loads((pathlib.Path(model_dir_s) / "config.json").read_text(encoding="utf-8"))
+tc = cfg.get("text_config", cfg)
+mt = cfg.get("model_type")
+assert mt in ("qwen4_moe", "qwen4_exp"), f"Unexpected model_type: {mt}"
+assert tc.get("num_hidden_layers") == 40 and tc.get("num_experts") == 256 and tc.get("hidden_size") == 2048
 rep = {
-  'base_model': '${BASE_MODEL}',
-  'model_type': cfg.get('model_type'),
-  'num_hidden_layers': tc.get('num_hidden_layers'),
-  'num_experts': tc.get('num_experts'),
-  'hidden_size': tc.get('hidden_size'),
-  'vocab_size': tc.get('vocab_size'),
-  'gate_note': 'Verify Arabic KL, 9-task lm_eval, OR-Bench benign compliance, and PLE/ViT/MTP shard delta before shipping as primary trunk.'
+  "base_model": base_model,
+  "model_type": cfg.get("model_type"),
+  "num_hidden_layers": tc.get("num_hidden_layers"),
+  "num_experts": tc.get("num_experts"),
+  "hidden_size": tc.get("hidden_size"),
+  "vocab_size": tc.get("vocab_size"),
+  "gate_note": "Verify Arabic KL, 9-task lm_eval, OR-Bench benign compliance, and PLE/ViT/MTP shard delta before shipping as primary trunk.",
 }
-pathlib.Path('${VENUS_GATE_JSON}').write_text(json.dumps(rep, indent=2) + '\n', encoding='utf-8')
+pathlib.Path(out_json_s).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8", newline="\n")
 print(json.dumps(rep, indent=2))
-"
+' "${MODEL_DIR}" "${BASE_MODEL}" "${VENUS_GATE_JSON}"
     fi
 
     # Export Phase E held-out agentic suite FIRST so build_v7_calib.py enforces --eval-guard against it!

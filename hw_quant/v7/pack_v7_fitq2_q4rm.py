@@ -1508,16 +1508,19 @@ def verify_q4rm_bitexact_vs_fitq2(
                 for m_off, tname, half in sub_specs:
                     f.seek(fo + m_off)
                     mh = struct.unpack(_FTQ2_HDR_FMT, f.read(128))
-                    cid, flg, _a8b, _ri, _ro, nr, nc, unit_f, _cf, tw, toff, soff, _ioff, _ooff, _tb, _res = mh[2:]
+                    cid, flg, _a8b, _ri, _ro, nr, nc, unit_f, _cf, tw, toff, soff, ioff, ooff, _tb, _res = mh[2:]
                     rec = reader.tensors[tname]
-                    if rec["kind"] == "packed":
+                    kind = rec["kind"]
+                    src_sr = reader.read_part_numpy(tname, "s_row")
+                    if half is not None:
+                        h_rows = src_sr.shape[0] // 2
+                        src_sr = src_sr[:h_rows] if half == 0 else src_sr[h_rows:]
+
+                    if kind == "packed":
                         src_st = reader.read_part_numpy(tname, "streams")
-                        src_sr = reader.read_part_numpy(tname, "s_row")
                         if half is not None:
-                            h_tiles = (src_st.shape[1]) // 2
-                            h_rows = src_sr.shape[0] // 2
+                            h_tiles = src_st.shape[1] // 2
                             src_st = src_st[:, :h_tiles, :] if half == 0 else src_st[:, h_tiles:, :]
-                            src_sr = src_sr[:h_rows] if half == 0 else src_sr[h_rows:]
                         r_bands = (nr + 511) // 512
                         kt = nc // 16
                         f.seek(fo + m_off + toff)
@@ -1533,12 +1536,61 @@ def verify_q4rm_bitexact_vs_fitq2(
                         q_rec = decode_ring_u8(cname, recov[0, 0], 256)
                         if not np.array_equal(q_src, q_rec):
                             raise Fitq2FormatError(f"Decoded q mismatch on {tname}")
-                        f.seek(fo + m_off + soff)
-                        got_sr = np.frombuffer(f.read(nr * 4), dtype="<f4")
-                        if not np.array_equal(got_sr.view("<u4"), src_sr.astype("<f4").view("<u4")):
-                            raise Fitq2FormatError(f"FP32 s_row bit mismatch on {tname}")
                         if struct.pack("<f", unit_f) != struct.pack("<f", float(rec["unit"])):
                             raise Fitq2FormatError(f"unit_f32 bit mismatch on {tname}")
+                    elif kind == "plain8":
+                        if cid != Q4_FITQ2_PLAIN8_CODE_ID or tw != Q4_FITQ2_PLAIN8_TILE_WORDS:
+                            raise Fitq2FormatError(
+                                f"plain8 FTQ2 header cid/tw mismatch on {tname}: cid={cid} tw={tw}"
+                            )
+                        src_u8 = reader.read_part_numpy(tname, "u8")
+                        if half is not None:
+                            h_rows = src_u8.shape[0] // 2
+                            src_u8 = src_u8[:h_rows, :] if half == 0 else src_u8[h_rows:, :]
+                        f.seek(fo + m_off + toff)
+                        got_u8 = np.frombuffer(f.read(nr * nc), dtype=np.uint8).reshape(nr, nc)
+                        if not np.array_equal(got_u8, src_u8):
+                            raise Fitq2FormatError(f"Bit-exact plain8 u8 mismatch on {tname} (half={half})")
+                        if struct.pack("<f", unit_f) != struct.pack("<f", 1.0):
+                            raise Fitq2FormatError(f"plain8 unit_f32 bit mismatch on {tname}: {unit_f!r}")
+                    else:
+                        raise Fitq2FormatError(f"Unsupported matrix kind={kind!r} in bit-exact check for {tname!r}")
+
+                    # Verify FP32 s_row bit-for-bit for both packed and plain8
+                    f.seek(fo + m_off + soff)
+                    got_sr = np.frombuffer(f.read(nr * 4), dtype="<f4")
+                    if not np.array_equal(got_sr.view("<u4"), src_sr.astype("<f4").view("<u4")):
+                        raise Fitq2FormatError(f"FP32 s_row bit mismatch on {tname}")
+
+                    # Verify in_signs bit-for-bit against source signs shard
+                    if rec["sign_in"] is not None:
+                        if (flg & Q4_FITQ2_FLAG_IN_SIGNS) == 0 or ioff < 128:
+                            raise Fitq2FormatError(f"Missing IN_SIGNS flag/offset on {tname}: flg={flg:#x} ioff={ioff}")
+                        src_in = reader.read_part_numpy(rec["sign_in"], "bits").astype("<u4", copy=False)
+                        n_in_w = (nc + 31) // 32
+                        f.seek(fo + m_off + ioff)
+                        got_in = np.frombuffer(f.read(n_in_w * 4), dtype="<u4")
+                        if not np.array_equal(got_in, src_in):
+                            raise Fitq2FormatError(f"Bit-exact in_signs mismatch on {tname} (half={half})")
+                    elif (flg & Q4_FITQ2_FLAG_IN_SIGNS) != 0 or ioff != 0:
+                        raise Fitq2FormatError(f"Unexpected IN_SIGNS on {tname}: flg={flg:#x} ioff={ioff}")
+
+                    # Verify out_signs bit-for-bit against source out_signs shard
+                    if "out_signs" in rec["parts"]:
+                        if (flg & Q4_FITQ2_FLAG_OUT_SIGNS) == 0 or ooff < 128:
+                            raise Fitq2FormatError(f"Missing OUT_SIGNS flag/offset on {tname}: flg={flg:#x} ooff={ooff}")
+                        src_out = reader.read_part_numpy(tname, "out_signs").astype("<u4", copy=False)
+                        if half is not None:
+                            h_w = (nr) // 32
+                            src_out = src_out[:h_w] if half == 0 else src_out[h_w : 2 * h_w]
+                        n_out_w = (nr + 31) // 32
+                        f.seek(fo + m_off + ooff)
+                        got_out = np.frombuffer(f.read(n_out_w * 4), dtype="<u4")
+                        if not np.array_equal(got_out, src_out):
+                            raise Fitq2FormatError(f"Bit-exact out_signs mismatch on {tname} (half={half})")
+                    elif (flg & Q4_FITQ2_FLAG_OUT_SIGNS) != 0 or ooff != 0:
+                        raise Fitq2FormatError(f"Unexpected OUT_SIGNS on {tname}: flg={flg:#x} ooff={ooff}")
+
                     checked += 1
     return checked
 
