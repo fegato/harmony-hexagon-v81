@@ -59,6 +59,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -417,11 +418,23 @@ def parse_audar_canon_llm_layer(canon_name: str) -> Tuple[Optional[int], str]:
     return None, canon_name
 
 
+_DRY_RUN_SQNR_EST_BY_QTYPE: Dict[int, Optional[float]] = {
+    qio.QT_F32: None,
+    qio.QT_F16: 72.0,
+    qio.QT_BF16: 50.8,
+    qio.QT_Q8_0_G32: 45.26,
+    qio.QT_Q5_0_G32: 27.3,
+    qio.QT_Q5_0_4X4: 27.3,
+    qio.QT_Q4_0_G32: 21.14,
+}
+
+
 def plan_audar_sensitivity_q4_tensors(
     mapped_2d: Mapping[str, Tuple[Tuple[int, ...], Optional[np.ndarray]]],
     *,
     llm_layers: int = 24,
     boundary_layers: int = 2,
+    speech_head_qtype: int = qio.QT_Q8_0_G32,
     target_bw_reduction_pct: float = 25.0,
     min_mean_sqnr_db: float = AUDAR_DEFAULT_MIN_MEAN_SQNR_DB,
     layer_sensitivity_scores: Optional[Mapping[int, float]] = None,
@@ -429,9 +442,11 @@ def plan_audar_sensitivity_q4_tensors(
 ) -> Tuple[List[str], Dict[str, Any]]:
     """Greedily select least-sensitive middle LLM FFN tensors for `Q4_0_g32` under a strict SQNR gate.
 
-    Always preserves `llm.text_embed.w`, `llm.speech_head.w`, ALL `llm.L*.attn.*`, boundary LLM
-    layers (`0..boundary_layers-1`, `llm_layers-boundary_layers..llm_layers-1`), and 100% of
-    `NeuCodec` at `Q8_0_g32`.
+    Always preserves `llm.text_embed.w`, `llm.speech_head.w` (at `speech_head_qtype`), ALL
+    `llm.L*.attn.*`, boundary LLM layers (`0..boundary_layers-1`,
+    `llm_layers-boundary_layers..llm_layers-1`), and 100% of `NeuCodec` at `Q8_0_g32`.
+    Matches the enforcement SQNR gate 1:1 by excluding non-finite (`inf`) SQNR tensors
+    from both numerator and denominator.
     """
     b_k = max(1, int(boundary_layers))
     n_l = max(1, int(llm_layers))
@@ -450,8 +465,8 @@ def plan_audar_sensitivity_q4_tensors(
     role_weight = {"mlp.gate.w": 0.90, "mlp.up.w": 0.92, "mlp.down.w": 1.15}
 
     baseline_dec_b = 0
-    sqnr_q8_map: Dict[str, float] = {}
-    candidates: List[Tuple[float, str, int, float, float]] = []
+    finite_sqnrs: Dict[str, float] = {}
+    candidates: List[Tuple[float, str, int, Optional[float], Optional[float]]] = []
 
     for ck, (shp, arr) in sorted(mapped_2d.items()):
         if len(shp) != 2:
@@ -460,12 +475,14 @@ def plan_audar_sensitivity_q4_tensors(
         b4 = qio.align_up(qio.expected_tensor_bytes(qio.QT_Q4_0_G32, shp), qio.Q4_AUD_DATA_ALIGN)
         if ck.startswith("llm.") and ck != "llm.text_embed.w":
             baseline_dec_b += b8
+        base_qt = int(speech_head_qtype) if ck == "llm.speech_head.w" else qio.QT_Q8_0_G32
         if arr is not None:
-            _, s8 = qio.encode_tensor(arr, qio.QT_Q8_0_G32)
-            s8_val = float(s8) if math.isfinite(s8) else 45.2
+            _, s_base = qio.encode_tensor(arr, base_qt)
+            s_base_val: Optional[float] = round(float(s_base), 3) if math.isfinite(s_base) else None
         else:
-            s8_val = 45.26
-        sqnr_q8_map[ck] = s8_val
+            s_base_val = _DRY_RUN_SQNR_EST_BY_QTYPE.get(base_qt, 45.26)
+        if s_base_val is not None:
+            finite_sqnrs[ck] = s_base_val
 
         li, role = parse_audar_canon_llm_layer(ck)
         eligible_roles = ("mlp.gate.w", "mlp.up.w") if keep_down_q8 else ("mlp.gate.w", "mlp.up.w", "mlp.down.w")
@@ -475,32 +492,35 @@ def plan_audar_sensitivity_q4_tensors(
             continue
         if arr is not None:
             _, s4 = qio.encode_tensor(arr, qio.QT_Q4_0_G32)
-            s4_val = float(s4) if math.isfinite(s4) else 21.1
+            s4_val: Optional[float] = round(float(s4), 3) if math.isfinite(s4) else None
         else:
             s4_val = 21.14
         base_sens = sens_by_layer.get(li, 1.0)
-        sqnr_penalty = max(0.0, 21.2 - s4_val) * 10.0
+        sqnr_penalty = max(0.0, 21.2 - s4_val) * 10.0 if s4_val is not None else 0.0
         score = base_sens * role_weight.get(role, 1.0) + sqnr_penalty
-        candidates.append((score, ck, b8 - b4, s8_val, s4_val))
+        candidates.append((score, ck, b8 - b4, s_base_val, s4_val))
 
     candidates.sort(key=lambda item: (item[0], item[1]))
-    n_2d = max(1, len(sqnr_q8_map))
-    cur_sqnr_sum = sum(sqnr_q8_map.values())
     saved_bytes = 0
     target_saved = int(round(baseline_dec_b * (max(0.0, float(target_bw_reduction_pct)) / 100.0)))
     chosen: List[str] = []
 
-    for _score, ck, d_bytes, s8_val, s4_val in candidates:
+    for _score, ck, d_bytes, _s_base_val, s4_val in candidates:
         if saved_bytes >= target_saved:
             break
-        next_mean_sqnr = (cur_sqnr_sum - s8_val + s4_val) / n_2d
+        prev_val = finite_sqnrs.pop(ck, None)
+        if s4_val is not None:
+            finite_sqnrs[ck] = s4_val
+        next_mean_sqnr = (sum(finite_sqnrs.values()) / len(finite_sqnrs)) if finite_sqnrs else float("inf")
         if next_mean_sqnr < float(min_mean_sqnr_db):
+            finite_sqnrs.pop(ck, None)
+            if prev_val is not None:
+                finite_sqnrs[ck] = prev_val
             continue
         chosen.append(ck)
-        cur_sqnr_sum = cur_sqnr_sum - s8_val + s4_val
         saved_bytes += d_bytes
 
-    mean_sqnr = cur_sqnr_sum / n_2d
+    mean_sqnr = (sum(finite_sqnrs.values()) / len(finite_sqnrs)) if finite_sqnrs else float("inf")
     bw_red_pct = (100.0 * saved_bytes / baseline_dec_b) if baseline_dec_b > 0 else 0.0
     return sorted(chosen), {
         "eligible_candidates": len(candidates),
@@ -508,7 +528,7 @@ def plan_audar_sensitivity_q4_tensors(
         "baseline_m1_decode_bytes": int(baseline_dec_b),
         "saved_m1_decode_bytes": int(saved_bytes),
         "m1_bw_reduction_pct": round(bw_red_pct, 2),
-        "projected_mean_2d_sqnr_db": round(mean_sqnr, 3),
+        "projected_mean_2d_sqnr_db": round(mean_sqnr, 3) if math.isfinite(mean_sqnr) else None,
         "min_mean_sqnr_db": float(min_mean_sqnr_db),
     }
 
@@ -759,6 +779,7 @@ def convert_audar_and_neucodec_state_dicts(
             mapped_2d,
             llm_layers=n_llm_layers,
             boundary_layers=boundary_layers,
+            speech_head_qtype=speech_head_qtype,
             target_bw_reduction_pct=target_bw_reduction_pct,
             min_mean_sqnr_db=min_mean_sqnr_db,
             layer_sensitivity_scores=layer_sensitivity_scores,
@@ -827,44 +848,53 @@ def convert_audar_and_neucodec_state_dicts(
         | qio.FLAG_HAS_VOCOS
         | qio.FLAG_BILINGUAL_AR_EN
     )
-    rep = qio.write_q4aud(
-        out_path,
-        model_kind=qio.MODEL_KIND_AUDAR_TTS_NEUCODEC,
-        sample_rate=int(meta_out["sample_rate"]),
-        n_mel_bins=0,
-        n_fft=int(meta_out["n_fft"]),
-        hop_length=int(meta_out["hop_length"]),
-        tensors=tensors_to_pack,
-        meta_dict=meta_out,
-        vocab_bytes=vocab_bytes,
-        flags=flags,
-    )
-
-    quant_sqnrs = [
-        float(t["sqnr_db"])
-        for t in rep["tensors"]
-        if t["sqnr_db"] is not None and len(t["shape"]) == 2
-    ]
-    mean_2d_sqnr = (sum(quant_sqnrs) / len(quant_sqnrs)) if quant_sqnrs else float("inf")
-    is_mixed_profile = quant_profile in (
-        "mixed_midffn",
-        "mixed_midffn_safe",
-        "mixed_midffn_gateup",
-        "mixed_midffn_q5",
-        "mixed_midffn_q5_4x4",
-        "mixed_sensitivity",
-    )
-    gate_active = is_mixed_profile if enforce_sqnr_gate is None else bool(enforce_sqnr_gate)
-    sqnr_gate_passed = (mean_2d_sqnr >= float(min_mean_sqnr_db))
-    if gate_active and not sqnr_gate_passed:
-        try:
-            Path(out_path).unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise ValueError(
-            f"Audar mixed-precision SQNR gate failed for profile={quant_profile!r}: "
-            f"mean_2d_sqnr={mean_2d_sqnr:.3f} dB < {float(min_mean_sqnr_db):.3f} dB"
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_stage = out_p.parent / f".{out_p.name}.{os.getpid()}.stage.tmp"
+    try:
+        rep = qio.write_q4aud(
+            tmp_stage,
+            model_kind=qio.MODEL_KIND_AUDAR_TTS_NEUCODEC,
+            sample_rate=int(meta_out["sample_rate"]),
+            n_mel_bins=0,
+            n_fft=int(meta_out["n_fft"]),
+            hop_length=int(meta_out["hop_length"]),
+            tensors=tensors_to_pack,
+            meta_dict=meta_out,
+            vocab_bytes=vocab_bytes,
+            flags=flags,
         )
+
+        quant_sqnrs = [
+            float(t["sqnr_db"])
+            for t in rep["tensors"]
+            if t["sqnr_db"] is not None and len(t["shape"]) == 2
+        ]
+        mean_2d_sqnr = (sum(quant_sqnrs) / len(quant_sqnrs)) if quant_sqnrs else float("inf")
+        is_mixed_profile = quant_profile in (
+            "mixed_midffn",
+            "mixed_midffn_safe",
+            "mixed_midffn_gateup",
+            "mixed_midffn_q5",
+            "mixed_midffn_q5_4x4",
+            "mixed_sensitivity",
+        )
+        gate_active = is_mixed_profile if enforce_sqnr_gate is None else bool(enforce_sqnr_gate)
+        sqnr_gate_passed = (mean_2d_sqnr >= float(min_mean_sqnr_db))
+        if gate_active and not sqnr_gate_passed:
+            raise ValueError(
+                f"Audar mixed-precision SQNR gate failed for profile={quant_profile!r}: "
+                f"mean_2d_sqnr={mean_2d_sqnr:.3f} dB < {float(min_mean_sqnr_db):.3f} dB"
+            )
+        os.replace(tmp_stage, out_p)
+        rep["path"] = str(out_p.name)
+    except Exception:
+        for p_cleanup in (tmp_stage, tmp_stage.with_suffix(tmp_stage.suffix + ".tmp")):
+            try:
+                p_cleanup.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
     rep["fsq_folded"] = True
     rep["quant_profile"] = quant_profile
@@ -1090,6 +1120,7 @@ def estimate_audar_tts_neucodec_bytes(
             mapped_2d,
             llm_layers=nl,
             boundary_layers=boundary_layers,
+            speech_head_qtype=speech_head_qtype,
             target_bw_reduction_pct=target_bw_reduction_pct,
             min_mean_sqnr_db=min_mean_sqnr_db,
         )
