@@ -12,6 +12,8 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_v8_orchestrator.h"
+#include "q4_v8_endpoints.h"
 #include "cli_file_attach.h"
 #include "thermal_guard.h"
 
@@ -99,6 +101,11 @@ static void print_usage(const char *prog) {
         "  --host <ip>                 Bind address (default: 127.0.0.1)\n"
         "  --port <port>               Bind port (default: 8080)\n"
         "  --api-key <key>             Opt-in Bearer API key for /v1/* endpoints (default: open)\n"
+        "  --v8-reflex-fastpath        Opt-in Harmony V8 Tier-0 bilingual reflex bypass (<1 ms, 0 NPU; def: off)\n"
+        "  --auto-effort               Opt-in Harmony V8 bilingual fail-upward auto reasoning_effort (def: off)\n"
+        "  --v8-noise-gate             Opt-in Harmony V8 Regime-3 prefill ambient noise filter (def: off)\n"
+        "  --notes-db <path>           Opt-in Harmony V8 editable bilingual notes DB (mode 0600; env HARMONY_NOTES_DB)\n"
+        "  --auto-notes                Opt-in Harmony V8 <user_notes> auto-injection in chat (def: off)\n"
         "  --prompt <text>             Single-shot prompt\n"
         "  --prompt-file <path>        Read single-shot prompt from file\n"
         "  --file <path>               Attach text/MD/code/JSON/CSV/HTML file (repeatable, <=2MiB/file, <=4MiB total)\n"
@@ -964,6 +971,11 @@ int main(int argc, char **argv) {
     const char *host = "127.0.0.1";
     uint16_t port = 8080;
     const char *api_key = NULL;
+    bool v8_reflex_explicit = false, v8_reflex_val = false;
+    bool v8_auto_effort_explicit = false, v8_auto_effort_val = false;
+    bool v8_noise_gate_explicit = false, v8_noise_gate_val = false;
+    bool v8_auto_notes_explicit = false, v8_auto_notes_val = false;
+    const char *v8_notes_db = NULL;
     const char *prompt = NULL;
     const char *prompt_file = NULL;
     const char *attach_files[Q4_CLI_MAX_ATTACH_FILES];
@@ -1497,6 +1509,15 @@ int main(int argc, char **argv) {
             port = (uint16_t)pv;
         }
         else if (strcmp(a, "--api-key") == 0) { NEED_ARG(); api_key = argv[++i]; }
+        else if (strcmp(a, "--v8-reflex-fastpath") == 0) { v8_reflex_explicit = true; v8_reflex_val = true; }
+        else if (strcmp(a, "--no-v8-reflex-fastpath") == 0) { v8_reflex_explicit = true; v8_reflex_val = false; }
+        else if (strcmp(a, "--auto-effort") == 0) { v8_auto_effort_explicit = true; v8_auto_effort_val = true; }
+        else if (strcmp(a, "--no-auto-effort") == 0) { v8_auto_effort_explicit = true; v8_auto_effort_val = false; }
+        else if (strcmp(a, "--v8-noise-gate") == 0) { v8_noise_gate_explicit = true; v8_noise_gate_val = true; }
+        else if (strcmp(a, "--no-v8-noise-gate") == 0) { v8_noise_gate_explicit = true; v8_noise_gate_val = false; }
+        else if (strcmp(a, "--notes-db") == 0) { NEED_ARG(); v8_notes_db = argv[++i]; }
+        else if (strcmp(a, "--auto-notes") == 0) { v8_auto_notes_explicit = true; v8_auto_notes_val = true; }
+        else if (strcmp(a, "--no-auto-notes") == 0) { v8_auto_notes_explicit = true; v8_auto_notes_val = false; }
         else if (strcmp(a, "--prompt") == 0 || strcmp(a, "-p") == 0) { NEED_ARG(); prompt = argv[++i]; }
         else if (strcmp(a, "--prompt-file") == 0) { NEED_ARG(); prompt_file = argv[++i]; }
         else if (strcmp(a, "--file") == 0) {
@@ -1989,6 +2010,25 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[q4-npu] ERROR: failed to bind http://%s:%u\n", host, port);
             rc = 1;
         } else {
+            if (v8_reflex_explicit || v8_auto_effort_explicit) {
+                q4_v8_orch_cfg_t v8cfg;
+                q4_v8_orchestrator_get_config(q4_http_v8_orchestrator(srv), &v8cfg);
+                if (v8_reflex_explicit)      v8cfg.enable_reflex_fastpath = v8_reflex_val;
+                if (v8_auto_effort_explicit) v8cfg.enable_auto_effort     = v8_auto_effort_val;
+                (void)q4_http_v8_set_config(srv, &v8cfg);
+            }
+            if (v8_noise_gate_explicit || v8_auto_notes_explicit || v8_notes_db != NULL) {
+                q4_v8_ep_cfg_t epcfg;
+                q4_v8_ep_cfg_default(&epcfg);
+                q4_v8_ep_cfg_apply_env(&epcfg);
+                if (v8_noise_gate_explicit) epcfg.enable_noise_gate = v8_noise_gate_val;
+                if (v8_auto_notes_explicit) epcfg.enable_auto_notes = v8_auto_notes_val;
+                if (v8_notes_db != NULL)    epcfg.notes_db_path     = v8_notes_db;
+                if (q4_http_v8_endpoints_init(srv, &epcfg) != 0) {
+                    fprintf(stderr, "[q4-npu] WARN: failed to configure V8 endpoints (notes_db=%s)\n",
+                            v8_notes_db ? v8_notes_db : "(none)");
+                }
+            }
             fprintf(stderr, "[q4-npu] serving UI & OpenAI API at http://%s:%u (backend=%s, Ctrl-C to stop)\n",
                     host, q4_http_port(srv), q4_engine_hw_info(eng)->backend);
             rc = q4_http_serve_blocking(srv) == 0 ? 0 : 1;
