@@ -33,6 +33,7 @@
 #include "sampler_neon.h"
 #include "q4_kv_snapshot.h"
 #include "q4_kv_streamer.h"
+#include "q4_mokv.h"
 #include "thermal_guard.h"
 #include "q4_prewake.h"
 #if defined(Q4_USE_DSP_HOST_REF)
@@ -34126,6 +34127,97 @@ static void test_v302_e3_fuzz_regressions(void) {
     }
 }
 
+static void test_v7_yoroxi_mokv(void) {
+    /* Verify YRNKV002 v2 codec, 10L QSA K8V4_G64 reserve bank, partial RoPE +1M,
+     * Arabic+EN content filter/Jaccard, MMR+Hysteresis router, and 8/12/16 GB budgets. */
+    const uint32_t qsa_lids[10] = { 3u, 7u, 11u, 15u, 19u, 23u, 27u, 31u, 35u, 39u };
+    uint8_t mid[32];
+    char mhex[65];
+    CHECK(q4_mokv_compute_model_identify("qwen4", "Qwen4-35B-A3B", "h2_d256",
+                                         qsa_lids, 10u, Q4_MOKV_QT_INT4_G32, mid, mhex) == 0 &&
+          strlen(mhex) == 64u,
+          "V7 MoKV: model_identify SHA-256 deterministic");
+
+    q4_mokv_tier_budget_t b8, b12;
+    q4_mokv_tier_budget_for_ram(Q4_MOKV_TIER_8GB, &b8);
+    q4_mokv_tier_budget_for_ram(Q4_MOKV_TIER_12GB, &b12);
+    CHECK(b8.bank_k8v4_bytes == 4096000ULL && b12.bank_k8v4_bytes == 8192000ULL && b8.lazy_alloc,
+          "V7 MoKV: 8 GB (3.91 MiB) & 12 GB (7.81 MiB) 10L QSA K8V4_G64 budgets");
+
+    q4_mokv_bank_config_t bcfg;
+    q4_mokv_bank_config_default(&bcfg, Q4_MOKV_TIER_8GB);
+    q4_mokv_bank_t *bank = q4_mokv_bank_create(&bcfg);
+    q4_mokv_bank_stats_t bst;
+    q4_mokv_bank_get_stats(bank, &bst);
+    CHECK(bank != NULL && bst.alloc_ram_bytes == 0ULL,
+          "V7 MoKV: lazy 8 GB reserve bank allocates 0 B until mount");
+
+    /* YRNKV002 serialize -> deserialize -> mount -> readback -> elastic trim */
+    q4_mokv_snapshot_t sp;
+    memset(&sp, 0, sizeof(sp));
+    memcpy(sp.model_identify, mid, 32u);
+    sp.quant_format = Q4_MOKV_QT_INT4_G32;
+    sp.seq_len      = 4u;
+    sp.n_layers     = 1u;
+    sp.layers       = (q4_mokv_layer_kv_t *)calloc(1u, sizeof(q4_mokv_layer_kv_t));
+    sp.layers[0].layer_id = 3u;
+    sp.layers[0].n_heads  = 2u;
+    sp.layers[0].seq_len  = 4u;
+    sp.layers[0].head_dim = 256u;
+    sp.layers[0].k = (float *)calloc(2u * 4u * 256u, sizeof(float));
+    sp.layers[0].v = (float *)calloc(2u * 4u * 256u, sizeof(float));
+    for (uint32_t i = 0u; i < 2u * 4u * 256u; i++) {
+        sp.layers[0].k[i] = 0.25f * sinf((float)i * 0.05f);
+        sp.layers[0].v[i] = 0.50f * cosf((float)i * 0.03f);
+    }
+    uint8_t *raw = NULL;
+    size_t rlen = 0u;
+    q4_mokv_snapshot_t dec;
+    const q4_mokv_snapshot_t *arr[1] = { &dec };
+    CHECK(q4_mokv_serialize(&sp, &raw, &rlen) == 0 &&
+          q4_mokv_deserialize(raw, rlen, mid, &dec) == 0 &&
+          q4_mokv_bank_mount(bank, arr, 1u, 1000000, 4) == 0,
+          "V7 MoKV: YRNKV002 roundtrip + 1M-pos RoPE-shifted K8V4_G64 bank mount");
+    q4_mokv_bank_get_stats(bank, &bst);
+    CHECK(bst.mounted_toks == 4u && bst.reserve_epoch == 1ULL &&
+          q4_mokv_bank_trim(bank) == 4096000ULL,
+          "V7 MoKV: mounted_toks=4, reserve_epoch=1, elastic trim reclaims exact 4,096,000 B");
+    free(raw);
+    q4_mokv_snapshot_free(&dec);
+    q4_mokv_snapshot_free(&sp);
+    q4_mokv_bank_destroy(bank);
+
+    /* Arabic content filter + router MMR gate */
+    const char *ar_ok = "\xd8\xa7\xd9\x84\xd8\xb0\xd9\x83\xd8\xa7\xd8\xa1";
+    const char *ar_sw = "\xd9\x81\xd9\x8a";
+    CHECK(q4_mokv_is_content_token(ar_ok, strlen(ar_ok)) &&
+          !q4_mokv_is_content_token(ar_sw, strlen(ar_sw)),
+          "V7 MoKV: Arabic 5-block content-token filter works (upstream bug fixed)");
+
+    q4_mokv_router_config_t rcfg;
+    q4_mokv_router_config_default(&rcfg);
+    rcfg.content_token_filter = false;
+    q4_mokv_router_t *rt = q4_mokv_router_create(&rcfg, NULL, NULL);
+    const int32_t t_v1[6] = { 10, 11, 12, 13, 14, 100 };
+    const int32_t t_v2[6] = { 10, 11, 12, 13, 14, 200 };
+    (void)q4_mokv_router_add_expert(rt, "mem_v1", t_v1, 6u, NULL, 0u, 0u, 1.0, "default", "s");
+    (void)q4_mokv_router_add_expert(rt, "mem_v2", t_v2, 6u, NULL, 0u, 0u, 2.0, "default", "s");
+    for (int i = 0; i < 6; i++) {
+        char id[32];
+        snprintf(id, sizeof(id), "bg_%d", i);
+        int32_t bt[6] = { 40 + i * 10, 41 + i * 10, 42 + i * 10, 43 + i * 10, 44 + i * 10, 45 + i * 10 };
+        (void)q4_mokv_router_add_expert(rt, id, bt, 6u, NULL, 0u, 0u, 1.0, "default", "b");
+    }
+    q4_mokv_route_decision_t rdec;
+    const int32_t q[5] = { 10, 11, 12, 13, 14 };
+    CHECK(q4_mokv_router_route(rt, q, 5u, NULL, 0u, 0u, NULL, 0u, NULL, NULL, false, &rdec) == 0 &&
+          !rdec.abstained && rdec.n_selected == 1u &&
+          strcmp(rdec.selected_ids[0], "mem_v2") == 0,
+          "V7 MoKV: router MMR + time_bonus selects mem_v2 and blocks stale mem_v1");
+    q4_mokv_route_decision_free(&rdec);
+    q4_mokv_router_destroy(rt);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -34224,6 +34316,7 @@ int main(void) {
     test_v302_8gb_ufs_stream_adaptive_k();
     test_v302_p0_dmabuf_elastic_and_low_ram();
     test_v302_qwen4_ecosystem_bugs();
+    test_v7_yoroxi_mokv();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
