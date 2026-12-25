@@ -34,19 +34,21 @@ Bilingual Non-Regression Guarantee (`--max-flip-regress 0` default):
 from __future__ import annotations
 
 import argparse
+import gc
 import gzip
 import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import struct
 import sys
 import tempfile
 import time
 import zlib
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, BinaryIO, Mapping, Sequence
 
 import numpy as np
 
@@ -69,6 +71,17 @@ FP32_MIN_NORMAL = float(np.ldexp(1.0, -126))
 Q4_MAGIC_RM = 0x4D523451
 Q4_FORMAT_VERSION = 0x00010000
 Q4_HEADER_BYTES = 4096
+Q4_ALIGN_HVX = 128
+Q4_ALIGN_PAGE = 4096
+PAGE_2M = 2 * 1024 * 1024
+V7_MAX_Q4RM_BYTES = 12_168_454_144
+_STREAM_CHUNK = 8 * 1024 * 1024
+
+Q4_MODEL_FLAG_NORM_PLUS_ONE = 1 << 3
+Q4_MODEL_FLAG_HAS_CRC32 = 1 << 6
+Q4_TFLAG_PAGE_ALIGNED = 1 << 4
+Q4_TFLAG_NORM_PLUS_ONE = 1 << 9
+
 Q4_QT_F32 = 0
 Q4_QT_F16 = 1
 Q4_QT_BF16 = 2
@@ -83,21 +96,58 @@ Q4_FITQ2_FLAG_SROW_FP32 = 1 << 2
 Q4_P12_FLAG_EX_SPLIT256 = 1 << 2
 Q4_LAYER_GLOBAL = 0xFFFF
 
+Q4_TID_OUTPUT_LM_HEAD = 2
 Q4_TID_OUTPUT_HC_NORM = 3
+Q4_TID_OUTPUT_HC_DOWN = 4
+Q4_TID_OUTPUT_HC_UP = 5
 Q4_TID_HC_ATTN_NORM = 10
+Q4_TID_HC_ATTN_UP = 12
 Q4_TID_HC_FFN_NORM = 13
+Q4_TID_HC_FFN_UP = 15
+Q4_TID_HC_ATTN_DOWN = 16
 Q4_TID_HC_ATTN_INJECT = 17
+Q4_TID_HC_FFN_DOWN = 18
 Q4_TID_HC_FFN_INJECT = 19
 Q4_TID_SSM_NORM = 25
+Q4_TID_SSM_OUT = 26
+Q4_TID_GDN_QKV = 27
+Q4_TID_GDN_GATE = 28
+Q4_TID_ATTN_Q = 40
+Q4_TID_ATTN_K = 41
+Q4_TID_ATTN_V = 42
 Q4_TID_ATTN_Q_NORM = 43
 Q4_TID_ATTN_K_NORM = 44
+Q4_TID_ATTN_OUTPUT = 45
+Q4_TID_INDEXER_Q_PROJ = 46
+Q4_TID_INDEXER_K_PROJ = 47
 Q4_TID_INDEXER_Q_NORM = 48
 Q4_TID_INDEXER_K_NORM = 49
+Q4_TID_PLE_KEY = 60
+Q4_TID_PLE_VALUE = 61
 Q4_TID_PLE_NORM_KEY = 62
 Q4_TID_PLE_NORM_QUERY = 63
 Q4_TID_PLE_NORM_CONV = 65
 Q4_TID_FFN_GATE_INP = 70
 Q4_TID_FFN_GATE_INP_SHEXP = 71
+Q4_TID_FFN_GATE_SHEXP = 72
+Q4_TID_FFN_UP_SHEXP = 73
+Q4_TID_FFN_DOWN_SHEXP = 74
+
+# All 10 Gemma RMSNorm TIDs pre-folded with `(1 + w)` by `pack_v7_fitq2_q4rm.py`
+# when `Q4_MODEL_FLAG_NORM_PLUS_ONE == 0` and `Q4_TFLAG_NORM_PLUS_ONE == 0`.
+# (`Q4_TID_SSM_NORM = 25` is direct and MUST NOT add +1.0!)
+GEMMA_NORM_TIDS: frozenset[int] = frozenset({
+    Q4_TID_OUTPUT_HC_NORM,
+    Q4_TID_HC_ATTN_NORM,
+    Q4_TID_HC_FFN_NORM,
+    Q4_TID_ATTN_Q_NORM,
+    Q4_TID_ATTN_K_NORM,
+    Q4_TID_INDEXER_Q_NORM,
+    Q4_TID_INDEXER_K_NORM,
+    Q4_TID_PLE_NORM_KEY,
+    Q4_TID_PLE_NORM_QUERY,
+    Q4_TID_PLE_NORM_CONV,
+})
 
 _TDESC_FMT = "<QQ4I6I6I4I4H4BIbB14s"
 _EDESC_FMT = "<Q8I5I5I5I4HBbHIIfI"
@@ -429,45 +479,176 @@ class BilingualKLFlipGuard:
 
 
 # =============================================================================
-# 3. Direct +0 B Patchers for `.q4rm` (`FTQ2`) and FITQ 2.0 `safetensors`
+# 3. Direct +0 B Streaming Patchers for `.q4rm` (`FTQ2`) and FITQ 2.0 `safetensors`
 # =============================================================================
 
-def _encode_fp_blob(arr_f32: np.ndarray, qtype: int, layout_mode: int, orig_blob: bytes) -> tuple[bytes, dict[str, Any]]:
+def _align_up(x: int, a: int) -> int:
+    return ((int(x) + int(a) - 1) // int(a)) * int(a)
+
+
+def _stream_copy_range(fi: BinaryIO, fo: BinaryIO, src_off: int, nbytes: int) -> int:
+    """Stream-copy `[src_off, src_off + nbytes)` from `fi` to `fo` in 8 MiB chunks; return CRC32."""
+    fi.seek(int(src_off))
+    rem = int(nbytes)
+    crc = 0
+    while rem > 0:
+        chunk = fi.read(min(_STREAM_CHUNK, rem))
+        if not chunk:
+            raise EOFError(f"Unexpected EOF reading offset {src_off}, remaining {rem}")
+        fo.write(chunk)
+        crc = zlib.crc32(chunk, crc)
+        rem -= len(chunk)
+    return crc & 0xFFFFFFFF
+
+
+def _stream_crc32_range(f: BinaryIO, off: int, nbytes: int) -> int:
+    """Compute CRC32 over `[off, off + nbytes)` streaming in 8 MiB chunks."""
+    f.seek(int(off))
+    rem = int(nbytes)
+    crc = 0
+    while rem > 0:
+        chunk = f.read(min(_STREAM_CHUNK, rem))
+        if not chunk:
+            raise EOFError(f"Unexpected EOF hashing CRC32 at offset {off}, remaining {rem}")
+        crc = zlib.crc32(chunk, crc)
+        rem -= len(chunk)
+    return crc & 0xFFFFFFFF
+
+
+def _stream_sha256_spans(f: BinaryIO, spans: Sequence[tuple[int, int]]) -> str:
+    """Compute SHA-256 over an ordered sequence of `(file_offset, byte_len)` spans in 8 MiB chunks."""
+    h = hashlib.sha256()
+    for off, nbytes in spans:
+        rem = int(nbytes)
+        if rem <= 0:
+            continue
+        f.seek(int(off))
+        while rem > 0:
+            chunk = f.read(min(_STREAM_CHUNK, rem))
+            if not chunk:
+                raise EOFError(f"Unexpected EOF hashing SHA-256 at offset {off}, remaining {rem}")
+            h.update(chunk)
+            rem -= len(chunk)
+    return h.hexdigest()
+
+
+def _stream_copy_file_with_sha256(src: Path, dst: Path) -> tuple[int, str]:
+    """Stream-copy a whole file in 8 MiB chunks, returning `(total_bytes, sha256_hex)`."""
+    h = hashlib.sha256()
+    tot = 0
+    with src.open("rb") as fi, dst.open("wb") as fo:
+        while True:
+            chunk = fi.read(_STREAM_CHUNK)
+            if not chunk:
+                break
+            fo.write(chunk)
+            h.update(chunk)
+            tot += len(chunk)
+    return tot, h.hexdigest()
+
+
+def _f32_to_bf16_u16_checked(a32: np.ndarray, *, label: str) -> np.ndarray:
+    """Convert finite FP32 array to canonical BF16 uint16 (RNE, -0 -> +0) rejecting NaN/Inf overflow."""
+    if not np.all(np.isfinite(a32)):
+        raise ValueError(f"Non-finite value (NaN/Inf) in {label!r}")
+    u32 = np.ascontiguousarray(a32, dtype="<f4").view("<u4")
+    u16 = ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
+    if np.any((u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+        raise ValueError(f"BF16 overflow (Inf/NaN) encoding {label!r}")
+    return np.where(u16 == np.uint16(0x8000), np.uint16(0), u16)
+
+
+def _validate_dense_fp_shape(arr: np.ndarray, td: Sequence[Any], *, label: str) -> np.ndarray:
+    """Validate exact rank, shape (catching transposes & >2D), and finiteness against `.q4rm` descriptor."""
+    a = np.asarray(arr)
+    tid = int(td[22])
+    n_dims = int(td[27])
+    d0, d1, d2, d3 = int(td[2]), int(td[3]), int(td[4]), int(td[5])
+    if a.ndim == 0:
+        raise ValueError(f"Scalar array rejected for {label!r} (tid={tid}, dims=({d0},{d1}))")
+
+    if n_dims == 1 or (n_dims == 2 and d1 == 0):
+        # 1D tensors store `dims=(N, 0, 0, 0)`. HF `shared_expert_gate.weight` (`tid=71`) is `[1, hidden]`
+        # flattened to `[hidden]` by `pack_v7_fitq2_q4rm.py`.
+        if a.shape == (d0,):
+            a_checked = a
+        elif tid == Q4_TID_FFN_GATE_INP_SHEXP and a.shape == (1, d0):
+            a_checked = a.reshape(d0)
+        else:
+            raise ValueError(
+                f"Shape mismatch patching 1D {label!r} (tid={tid}): got {a.shape}, expected ({d0},)"
+            )
+    elif n_dims == 2:
+        # 2D row-major `.q4rm` tensors store `dims=(k_cols, n_rows, 0, 0)` for logical shape `(n_rows, k_cols)`.
+        if a.ndim == 2 and a.shape == (d1, d0):
+            a_checked = a
+        elif tid == Q4_TID_FFN_GATE_INP_SHEXP and d1 == 1 and a.shape == (d0,):
+            a_checked = a.reshape(1, d0)
+        else:
+            raise ValueError(
+                f"Shape mismatch patching 2D {label!r} (tid={tid}): got {a.shape}, expected ({d1}, {d0})"
+            )
+    else:
+        exp_shape = tuple(reversed([d for d in (d0, d1, d2, d3)[:n_dims]]))
+        if tuple(a.shape) != exp_shape:
+            raise ValueError(
+                f"Shape mismatch patching {n_dims}D {label!r} (tid={tid}): got {a.shape}, expected {exp_shape}"
+            )
+        a_checked = a
+
+    a32 = np.ascontiguousarray(a_checked, dtype="<f4")
+    if not np.all(np.isfinite(a32)):
+        raise ValueError(f"Non-finite value (NaN/Inf) in dense tensor {label!r}")
+    return a32
+
+
+def _encode_fp_blob(
+    arr_f32: np.ndarray,
+    qtype: int,
+    layout_mode: int,
+    orig_blob: bytes,
+    *,
+    label: str = "dense_fp",
+) -> tuple[bytes, dict[str, Any]]:
     """Re-encode an updated unquantized FP tensor matching its exact `.q4rm` `qtype` & `layout_mode`."""
     a32 = np.ascontiguousarray(arr_f32, dtype="<f4")
+    if not np.all(np.isfinite(a32)):
+        raise ValueError(f"Non-finite value (NaN/Inf) encoding {label!r}")
     if qtype == Q4_QT_F32 and layout_mode == Q4_LAYOUT_ROW_MAJOR:
         raw = a32.tobytes()
         tail = orig_blob[len(raw):] if len(orig_blob) > len(raw) else b""
         nb = raw + tail
-        return nb, {"plane_off": [0] * 6, "plane_size": [len(nb)] + [0] * 5}
+        return nb, {"plane_off": [0] * 6, "plane_size": [len(raw)] + [0] * 5}
     if qtype == Q4_QT_F16 and layout_mode == Q4_LAYOUT_ROW_MAJOR:
-        raw = a32.astype("<f2").tobytes()
+        if a32.size > 0 and float(np.max(np.abs(a32))) > 65504.0:
+            raise ValueError(f"FP16 overflow (|x| > 65504) encoding {label!r}")
+        a16 = a32.astype("<f2")
+        if not np.all(np.isfinite(a16)):
+            raise ValueError(f"FP16 overflow (Inf/NaN) encoding {label!r}")
+        raw = a16.tobytes()
         tail = orig_blob[len(raw):] if len(orig_blob) > len(raw) else b""
         nb = raw + tail
-        return nb, {"plane_off": [0] * 6, "plane_size": [len(nb)] + [0] * 5}
+        return nb, {"plane_off": [0] * 6, "plane_size": [len(raw)] + [0] * 5}
     if qtype == Q4_QT_BF16 and layout_mode == Q4_LAYOUT_ROW_MAJOR:
-        u32 = a32.view("<u4")
-        u16 = ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
-        u16 = np.where(u16 == 0x8000, np.uint16(0), u16)
+        u16 = _f32_to_bf16_u16_checked(a32, label=label)
         raw = u16.tobytes()
         tail = orig_blob[len(raw):] if len(orig_blob) > len(raw) else b""
         nb = raw + tail
-        return nb, {"plane_off": [0] * 6, "plane_size": [len(nb)] + [0] * 5}
+        return nb, {"plane_off": [0] * 6, "plane_size": [len(raw)] + [0] * 5}
     if qtype == Q4_QT_HVX_P12_BF16 and layout_mode == Q4_LAYOUT_HVX_P12:
         import pack_p12_q4rm as p12
 
         _orig_u16, dec_info = p12.decode_p12_bf16(orig_blob, use_vlut32_sim=False)
-        u32 = a32.view("<u4")
-        u16 = ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
-        u16 = np.where(u16 == 0x8000, np.uint16(0), u16)
+        u16 = _f32_to_bf16_u16_checked(a32, label=label)
         split256 = bool(int(dec_info["flags"]) & Q4_P12_FLAG_EX_SPLIT256)
         nb, enc_info = p12.encode_p12_bf16(u16, split256=split256)
         return nb, {"plane_off": enc_info["plane_off"], "plane_size": enc_info["plane_size"]}
-    raise ValueError(f"Unsupported unquantized tensor format: qtype={qtype}, layout_mode={layout_mode}")
+    raise ValueError(f"Unsupported unquantized tensor format for {label!r}: qtype={qtype}, layout_mode={layout_mode}")
 
 
 _Q4RM_EXPERT_SROW_RE = re.compile(
-    r"(?:^|\.)layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj|gate|up|down|w1|w2|w3)(?:\.weight)?\.s_row$"
+    r"(?:^|\.)layers\.(\d+)\.mlp\.experts\.(\d+)\."
+    r"(gate_up_proj|gate_up|w13|gate_proj|up_proj|down_proj|gate|up|down|w1|w2|w3)(?:\.weight)?\.s_row$"
 )
 _Q4RM_LAYER_DENSE_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
 
@@ -498,6 +679,34 @@ _DENSE_SUFFIX_TO_TID: dict[str, int] = {
     "ple.norm_conv.weight": Q4_TID_PLE_NORM_CONV,
 }
 
+# Canonical FITQ 2.0 dense matrix suffix (after stripping optional `.weight` + `.s_row`) -> `.q4rm` TID
+_DENSE_FTQ2_SROW_SUFFIX_TO_TID: dict[str, int] = {
+    "attn_hyper_connection.input_mix_weight_down": Q4_TID_HC_ATTN_DOWN,
+    "attn_hyper_connection.input_mix_weight_up": Q4_TID_HC_ATTN_UP,
+    "mlp_hyper_connection.input_mix_weight_down": Q4_TID_HC_FFN_DOWN,
+    "mlp_hyper_connection.input_mix_weight_up": Q4_TID_HC_FFN_UP,
+    "linear_attn.in_proj_qkv": Q4_TID_GDN_QKV,
+    "linear_attn.in_proj_z": Q4_TID_GDN_GATE,
+    "linear_attn.out_proj": Q4_TID_SSM_OUT,
+    "self_attn.q_proj": Q4_TID_ATTN_Q,
+    "self_attn.k_proj": Q4_TID_ATTN_K,
+    "self_attn.v_proj": Q4_TID_ATTN_V,
+    "self_attn.o_proj": Q4_TID_ATTN_OUTPUT,
+    "self_attn.indexer.q_proj": Q4_TID_INDEXER_Q_PROJ,
+    "self_attn.indexer.k_proj": Q4_TID_INDEXER_K_PROJ,
+    "ple.key_proj": Q4_TID_PLE_KEY,
+    "ple.value_proj": Q4_TID_PLE_VALUE,
+    "mlp.shared_expert.gate_proj": Q4_TID_FFN_GATE_SHEXP,
+    "mlp.shared_expert.up_proj": Q4_TID_FFN_UP_SHEXP,
+    "mlp.shared_expert.down_proj": Q4_TID_FFN_DOWN_SHEXP,
+}
+
+_GLOBAL_DENSE_FTQ2_SROW_TO_TID: dict[str, int] = {
+    "lm_head": Q4_TID_OUTPUT_LM_HEAD,
+    "hyper_connection_mixer.input_mix_weight_down": Q4_TID_OUTPUT_HC_DOWN,
+    "hyper_connection_mixer.input_mix_weight_up": Q4_TID_OUTPUT_HC_UP,
+}
+
 _PROJ_ALIAS_MAP: dict[str, str] = {
     "gate_proj": "gate",
     "gate": "gate",
@@ -508,21 +717,57 @@ _PROJ_ALIAS_MAP: dict[str, str] = {
     "down_proj": "down",
     "down": "down",
     "w2": "down",
+    "gate_up_proj": "gate_up",
+    "gate_up": "gate_up",
+    "w13": "gate_up",
 }
 
 
-def _resolve_q4rm_delta_key(name: str) -> tuple[str, Any] | None:
-    """Map a calibrated parameter key to its exact `.q4rm` target (`dense_fp`, `expert_ftq2_srow`, or None)."""
-    m_es = _Q4RM_EXPERT_SROW_RE.search(name)
-    if m_es is not None:
-        lid, eid, raw_proj = int(m_es.group(1)), int(m_es.group(2)), m_es.group(3)
-        return ("expert_ftq2_srow", (lid, eid, _PROJ_ALIAS_MAP[raw_proj]))
-
+def _strip_model_prefix(name: str) -> str:
     tail = name
     for pfx in ("model.language_model.", "language_model.", "model."):
         if tail.startswith(pfx):
-            tail = tail[len(pfx):]
-            break
+            return tail[len(pfx):]
+    return tail
+
+
+def _resolve_q4rm_delta_key(name: str) -> tuple[str, Any] | None:
+    """Map a calibrated parameter key to its exact `.q4rm` target.
+
+    Returns one of:
+      - `("expert_ftq2_srow", (lid, eid, "gate"|"up"|"down"))`
+      - `("expert_ftq2_gate_up_srow", (lid, eid))` (canonical FITQ 2.0 fused `gate_up` split into `[0:N/2]`/`[N/2:N]`)
+      - `("dense_ftq2_srow", (lid, tid))`
+      - `("dense_ftq2_index_qk_srow", lid)` (fused `self_attn.indexer.index_qk_proj` split Q/K)
+      - `("dense_fp", (lid, tid))`
+      - `None` if unrecognized
+    """
+    m_es = _Q4RM_EXPERT_SROW_RE.search(name)
+    if m_es is not None:
+        lid, eid, raw_proj = int(m_es.group(1)), int(m_es.group(2)), m_es.group(3)
+        proj = _PROJ_ALIAS_MAP[raw_proj]
+        if proj == "gate_up":
+            return ("expert_ftq2_gate_up_srow", (lid, eid))
+        return ("expert_ftq2_srow", (lid, eid, proj))
+
+    if name.endswith(".s_row"):
+        base = name[:-6]
+        if base.endswith(".weight"):
+            base = base[:-7]
+        tail_b = _strip_model_prefix(base)
+        if tail_b in _GLOBAL_DENSE_FTQ2_SROW_TO_TID:
+            return ("dense_ftq2_srow", (Q4_LAYER_GLOBAL, _GLOBAL_DENSE_FTQ2_SROW_TO_TID[tail_b]))
+        m_ld_s = _Q4RM_LAYER_DENSE_RE.search(base)
+        if m_ld_s is not None:
+            lid = int(m_ld_s.group(1))
+            sub = m_ld_s.group(2)
+            if sub == "self_attn.indexer.index_qk_proj":
+                return ("dense_ftq2_index_qk_srow", lid)
+            if sub in _DENSE_FTQ2_SROW_SUFFIX_TO_TID:
+                return ("dense_ftq2_srow", (lid, _DENSE_FTQ2_SROW_SUFFIX_TO_TID[sub]))
+        return None
+
+    tail = _strip_model_prefix(name)
     if tail in ("hyper_connection_mixer.hc_norm.weight", "output_hc_norm.weight", "norm.weight"):
         return ("dense_fp", (Q4_LAYER_GLOBAL, Q4_TID_OUTPUT_HC_NORM))
 
@@ -535,6 +780,30 @@ def _resolve_q4rm_delta_key(name: str) -> tuple[str, Any] | None:
     return None
 
 
+def _read_ftq2_srow_meta(f: BinaryIO, blob_off: int, blob_len: int, tag: str) -> tuple[int, int]:
+    """Read & validate 128B FTQ2 sub-header at `blob_off`, returning `(n_rows, srow_off)`."""
+    f.seek(int(blob_off))
+    hb = f.read(128)
+    if len(hb) != 128:
+        raise ValueError(f"{tag}: truncated FTQ2 header at offset {blob_off}")
+    mh = struct.unpack(_FTQ2_HDR_FMT, hb)
+    if mh[0] != Q4_FITQ2_MAT_MAGIC or (mh[3] & Q4_FITQ2_FLAG_SROW_FP32) == 0:
+        raise ValueError(f"{tag}: missing valid FTQ2 FP32 s_row header (magic=0x{mh[0]:08x}, flags=0x{mh[3]:x})")
+    n_rows, srow_off = int(mh[7]), int(mh[13])
+    if srow_off < 128 or srow_off + n_rows * 4 > int(blob_len):
+        raise ValueError(f"{tag}: FTQ2 s_row range [{srow_off}, {srow_off + n_rows * 4}) outside blob ({blob_len} B)")
+    return n_rows, srow_off
+
+
+def _ftq2_frozen_spans(blob_off: int, blob_len: int, n_rows: int, srow_off: int) -> list[tuple[int, int]]:
+    """Return file-offset byte spans covering 100% of an FTQ2 matrix OUTSIDE `[srow_off, srow_off + 4*n_rows)`."""
+    spans: list[tuple[int, int]] = [(int(blob_off), int(srow_off))]
+    after_sr = int(srow_off) + int(n_rows) * 4
+    if after_sr < int(blob_len):
+        spans.append((int(blob_off) + after_sr, int(blob_len) - after_sr))
+    return spans
+
+
 def apply_recalib_deltas_to_q4rm_0b(
     in_q4rm: Path,
     out_q4rm: Path,
@@ -542,15 +811,29 @@ def apply_recalib_deltas_to_q4rm_0b(
     *,
     param_groups: Sequence[str] | None = None,
     verify_bitexact: bool = True,
+    allow_unmatched: bool = False,
+    max_q4rm_bytes: int = 0,
 ) -> dict[str, Any]:
-    """Patch recalibrated router / HC / 1D-norm / `FTQ2` FP32 `s_row` into `.q4rm` at `+0 B` container delta.
+    """Stream-patch recalibrated router / HC / 1D-norm / `FTQ2` FP32 `s_row` into `.q4rm` (`< 64 MB` RAM!).
 
-    Verifies:
-      - Every delta key passes the `+0 B` whitelist (`is_recalibratable_param_name`).
-      - Every `FTQ2` `s_row` passes strict normal-finite FP32 validation (`|s| >= 2^-126`).
-      - Output `.q4rm` has **exact `0 B` size delta** (for fixed-width FP & `FTQ2` `s_row` updates).
-      - Every single frozen `FTQ2` trellis `tiles` stream, `in_signs`, `out_signs`, `lm_head`,
-        `embd`, and untouched dense tensor is **100% SHA-256 bit-identical**!
+    Features & Guarantees:
+      - **Constant bounded RAM (`< 64 MB` even on `12.17 GB` V7 `.q4rm`):** stream-copies & stream-verifies
+        in 8 MiB chunks; NEVER buffers the whole `.q4rm` file in RAM!
+      - **Gemma `(1+w)` parity with `pack_v7_fitq2_q4rm.py`:** automatically folds `+1.0` into all 10
+        Gemma norm TIDs (`{3, 10, 13, 43, 44, 48, 49, 62, 63, 65}`) when `Q4_MODEL_FLAG_NORM_PLUS_ONE == 0`
+        and `Q4_TFLAG_NORM_PLUS_ONE == 0`, while keeping `Q4_TID_SSM_NORM` (`25`, `linear_attn.norm`) direct!
+      - **Full FITQ 2.0 `s_row` coverage:** patches routed expert `s_row` (separate `gate`/`up`/`down` AND
+        canonical fused `gate_up` / `gate_up_proj` split `[0:N/2]`/`[N/2:N]`) AND dense trunk / `lm_head`
+        `FTQ2` `.s_row` (incl. fused `index_qk_proj`).
+      - **Variable-length `P12B` router support:** if a recalibrated `P12B` router changes byte length
+        (due to `nnz_esc` delta), repacks the dense segment in-place when it fits within existing `dense_bytes`
+        (`+0 B` container delta!) or cleanly stream-repacks subsequent segments (preserving `2 MiB` expert
+        alignment and enforcing `max_q4rm_bytes`).
+      - **Fail-closed validation:** rejects non-whitelisted keys, duplicate target collisions, unmatched keys
+        (unless `allow_unmatched=True`), NaN/Inf/F16-overflow/BF16-overflow, subnormal/zero `s_row`, and
+        rank/shape mismatches (including transposed matrices).
+      - **100% Frozen Bit-Identity:** verifies streaming SHA-256 of EVERY frozen `FTQ2` trellis `tiles` stream,
+        `in_signs`, `out_signs`, `lm_head`, `embd`, and untouched dense tensor!
     """
     in_q4rm = Path(in_q4rm)
     out_q4rm = Path(out_q4rm)
@@ -561,152 +844,508 @@ def apply_recalib_deltas_to_q4rm_0b(
         if not is_recalibratable_param_name(k, param_groups=param_groups):
             raise ValueError(f"Refusing to patch non-whitelisted / quantized parameter: {k!r}")
 
-    dense_targets: dict[tuple[int, int], tuple[str, np.ndarray]] = {}
+    dense_fp_targets: dict[tuple[int, int], tuple[str, np.ndarray]] = {}
+    dense_srow_targets: dict[tuple[int, int], tuple[str, np.ndarray]] = {}
+    dense_idx_qk_targets: dict[int, tuple[str, np.ndarray]] = {}
     exp_srow_targets: dict[tuple[int, int, str], tuple[str, np.ndarray]] = {}
+    exp_gate_up_targets: dict[tuple[int, int], tuple[str, np.ndarray]] = {}
+    unmatched_keys: list[str] = []
+
+    def _put_unique(d: dict[Any, Any], key_t: Any, val: Any, kind_lbl: str) -> None:
+        if key_t in d:
+            prev_name = d[key_t][0]
+            raise ValueError(
+                f"Duplicate .q4rm {kind_lbl} target collision on {key_t}: {prev_name!r} vs {val[0]!r}"
+            )
+        d[key_t] = val
+
     for k, v in deltas.items():
         res = _resolve_q4rm_delta_key(k)
         if res is None:
+            if not allow_unmatched:
+                raise ValueError(f"Delta key {k!r} cannot be mapped to any .q4rm target (pass allow_unmatched=True to skip)")
+            unmatched_keys.append(k)
             continue
         kind, key_t = res
         if kind == "dense_fp":
-            dense_targets[key_t] = (k, np.asarray(v, dtype=np.float32))
+            _put_unique(dense_fp_targets, key_t, (k, np.asarray(v)), "dense_fp")
+        elif kind == "dense_ftq2_srow":
+            _put_unique(dense_srow_targets, key_t, (k, validate_srow_f32_normal(v, label=k)), "dense_ftq2_srow")
+        elif kind == "dense_ftq2_index_qk_srow":
+            _put_unique(dense_idx_qk_targets, key_t, (k, validate_srow_f32_normal(v, label=k)), "dense_ftq2_index_qk_srow")
         elif kind == "expert_ftq2_srow":
-            exp_srow_targets[key_t] = (k, validate_srow_f32_normal(v, label=k))
+            _put_unique(exp_srow_targets, key_t, (k, validate_srow_f32_normal(v, label=k)), "expert_ftq2_srow")
+        elif kind == "expert_ftq2_gate_up_srow":
+            _put_unique(exp_gate_up_targets, key_t, (k, validate_srow_f32_normal(v, label=k)), "expert_ftq2_gate_up_srow")
 
-    raw = bytearray(in_q4rm.read_bytes())
-    in_size = len(raw)
-    magic, ver, hbytes, _flags, tot_b, _crc, _def_lm = struct.unpack_from("<4IQII", raw, 0)
-    if magic != Q4_MAGIC_RM or ver != Q4_FORMAT_VERSION or hbytes != Q4_HEADER_BYTES:
-        raise ValueError(f"Invalid Q4RM header: magic={hex(magic)} ver={hex(ver)}")
-    n_layers, _n_mtp, _hid, _voc, n_experts, _ = struct.unpack_from("<6I", raw, 32)
-    segs = list(struct.unpack_from("<16Q", raw, 192))
-    t_off, t_cnt, e_off, e_cnt = segs[0], segs[1], segs[2], segs[3]
+    in_size = in_q4rm.stat().st_size
+    with in_q4rm.open("rb") as fi:
+        in_hdr = bytearray(fi.read(Q4_HEADER_BYTES))
+        if len(in_hdr) != Q4_HEADER_BYTES:
+            raise ValueError(f"Truncated Q4RM header ({len(in_hdr)} B < {Q4_HEADER_BYTES} B)")
+        magic, ver, hbytes, mflags, tot_b, _crc, _def_lm = struct.unpack_from("<4IQII", in_hdr, 0)
+        if magic != Q4_MAGIC_RM or ver != Q4_FORMAT_VERSION or hbytes != Q4_HEADER_BYTES:
+            raise ValueError(f"Invalid Q4RM header: magic={hex(magic)} ver={hex(ver)}")
+        if tot_b != in_size:
+            raise ValueError(f"Q4RM header total_file_bytes={tot_b} != stat={in_size}")
+        n_layers, _n_mtp, _hid, _voc, n_experts, _ = struct.unpack_from("<6I", in_hdr, 32)
+        segs = list(struct.unpack_from("<16Q", in_hdr, 192))
+        (
+            it_off, it_cnt, ie_off, ie_cnt, imj_off, imj_b,
+            id_off, id_b, ilm_off, ilm_b, iem_off, iem_b,
+            iex_off, iex_b, imt_off, imt_b,
+        ) = segs
 
-    # Snapshot SHA-256 of ALL frozen FTQ2 tile streams + sign masks BEFORE patching!
-    frozen_before: dict[str, str] = {}
-    tds = [list(struct.unpack_from(_TDESC_FMT, raw, t_off + i * 128)) for i in range(t_cnt)]
-    eds = [list(struct.unpack_from(_EDESC_FMT, raw, e_off + i * 128)) for i in range(e_cnt)]
+        fi.seek(it_off)
+        old_traw = fi.read(it_cnt * 128)
+        fi.seek(ie_off)
+        old_eraw = fi.read(ie_cnt * 128)
 
-    def _hash_ftq2_frozen_parts(buf: bytearray, blob_off: int, blob_len: int, tag: str) -> str:
-        mh = struct.unpack_from(_FTQ2_HDR_FMT, buf, blob_off)
-        if mh[0] != Q4_FITQ2_MAT_MAGIC:
-            raise ValueError(f"{tag}: invalid FTQ2 magic 0x{mh[0]:08x}")
-        tiles_off, srow_off, insign_off, outsign_off = mh[12], mh[13], mh[14], mh[15]
-        n_rows = mh[7]
-        h = hashlib.sha256()
-        # Hash 128B header + full tiles stream + everything outside [srow_off, srow_off + 4*n_rows)
-        h.update(memoryview(buf)[blob_off : blob_off + srow_off])
-        after_sr = srow_off + n_rows * 4
-        if after_sr < blob_len:
-            h.update(memoryview(buf)[blob_off + after_sr : blob_off + blob_len])
-        return h.hexdigest()
+        old_tds: list[list[Any]] = [list(struct.unpack_from(_TDESC_FMT, old_traw, i * 128)) for i in range(it_cnt)]
+        old_eds: list[list[Any]] = [list(struct.unpack_from(_EDESC_FMT, old_eraw, i * 128)) for i in range(ie_cnt)]
 
-    for ei in range(min(n_layers * n_experts, e_cnt)):
-        ed = eds[ei]
-        if ed[28] == Q4_LAYOUT_HVX_FITQ2_32:
-            fo_e = int(ed[0])
-            for pname, soff, sbytes in (("gate", ed[3], ed[4]), ("up", ed[5], ed[6]), ("down", ed[7], ed[8])):
-                frozen_before[f"E{ei}.{pname}"] = _hash_ftq2_frozen_parts(raw, fo_e + soff, sbytes, f"E{ei}.{pname}")
+        # Index tensor descriptors by `(layer_id, tid)` and check uniqueness
+        td_by_key: dict[tuple[int, int], int] = {}
+        for i, td in enumerate(old_tds):
+            kt = (int(td[23]), int(td[22]))
+            td_by_key[kt] = i
 
-    for i, td in enumerate(tds):
-        if (td[23], td[22]) not in dense_targets:
-            frozen_before[f"T{i}.tid{td[22]}.L{td[23]}"] = hashlib.sha256(
-                memoryview(raw)[td[0] : td[0] + td[1]]
-            ).hexdigest()
+        # Expand fused `index_qk_proj.s_row` into `(lid, Q4_TID_INDEXER_Q_PROJ)` + `(lid, Q4_TID_INDEXER_K_PROJ)`
+        for lid, (pname, sr_all) in sorted(dense_idx_qk_targets.items()):
+            n_out = int(sr_all.size)
+            q_rows = 512 if n_out == 640 else (n_out * 4) // 5
+            if q_rows <= 0 or q_rows >= n_out:
+                raise ValueError(f"Cannot split fused index_qk_proj s_row {pname!r} of length {n_out}")
+            _put_unique(dense_srow_targets, (lid, Q4_TID_INDEXER_Q_PROJ), (f"{pname}[idx_q]", sr_all[:q_rows]), "dense_ftq2_srow")
+            _put_unique(dense_srow_targets, (lid, Q4_TID_INDEXER_K_PROJ), (f"{pname}[idx_k]", sr_all[q_rows:]), "dense_ftq2_srow")
 
-    # Apply dense FP updates in-place (+0 B!)
-    dense_patched: list[str] = []
-    for i, td in enumerate(tds):
-        key_t = (int(td[23]), int(td[22]))
-        if key_t not in dense_targets:
-            continue
-        pname, arr = dense_targets[key_t]
-        fo_t, bs_t, qt, lm = int(td[0]), int(td[1]), int(td[24]), int(td[26])
-        expected_elems = max(1, int(td[2])) * max(1, int(td[3]))
-        if arr.size != expected_elems:
-            raise ValueError(
-                f"Element count mismatch patching {pname!r} (tid={td[22]}, lid={td[23]}): "
-                f"got {arr.size}, expected {expected_elems} (dims=({td[2]}, {td[3]}))"
+        # Expand canonical FITQ 2.0 fused `gate_up.s_row` into `(lid, eid, "gate")` + `(lid, eid, "up")`
+        for (lid, eid), (pname, sr_gu) in sorted(exp_gate_up_targets.items()):
+            if (sr_gu.size % 2) != 0:
+                raise ValueError(f"Fused gate_up s_row {pname!r} length {sr_gu.size} must be even")
+            half = sr_gu.size // 2
+            _put_unique(exp_srow_targets, (lid, eid, "gate"), (f"{pname}[gate]", sr_gu[:half]), "expert_ftq2_srow")
+            _put_unique(exp_srow_targets, (lid, eid, "up"), (f"{pname}[up]", sr_gu[half:]), "expert_ftq2_srow")
+
+        # Fail closed on colliding dense_fp vs dense_ftq2_srow targeting same descriptor
+        overlap_dense = set(dense_fp_targets.keys()) & set(dense_srow_targets.keys())
+        if overlap_dense:
+            raise ValueError(f"Conflicting dense_fp & dense_ftq2_srow targets on {sorted(overlap_dense)}")
+
+        # Validate every target exists in the `.q4rm` container (fail-closed unless allow_unmatched=True)
+        resolved_dense_fp: dict[int, tuple[str, bytes, dict[str, Any], bool]] = {}
+        gemma_norms_folded: list[str] = []
+        any_dense_size_changed = False
+
+        for key_t, (pname, raw_arr) in sorted(dense_fp_targets.items()):
+            if key_t not in td_by_key:
+                if not allow_unmatched:
+                    raise ValueError(f"Target dense tensor {pname!r} (lid={key_t[0]}, tid={key_t[1]}) not found in {in_q4rm.name}")
+                unmatched_keys.append(pname)
+                continue
+            ti = td_by_key[key_t]
+            td = old_tds[ti]
+            fo_t, bs_t, tflags, tid, qt, lm = int(td[0]), int(td[1]), int(td[18]), int(td[22]), int(td[24]), int(td[26])
+            arr_f32 = _validate_dense_fp_shape(raw_arr, td, label=pname)
+
+            # Gemma (1+w) pre-folding parity with `pack_v7_fitq2_q4rm.py`!
+            folded = (
+                tid in GEMMA_NORM_TIDS
+                and (mflags & Q4_MODEL_FLAG_NORM_PLUS_ONE) == 0
+                and (tflags & Q4_TFLAG_NORM_PLUS_ONE) == 0
             )
-        orig_blob = bytes(raw[fo_t : fo_t + bs_t])
-        new_blob, info = _encode_fp_blob(arr, qt, lm, orig_blob)
-        if len(new_blob) != bs_t:
-            raise ValueError(
-                f"In-place +0 B patch requires identical encoded size for {pname!r}: {len(new_blob)} != {bs_t}"
+            if folded:
+                arr_enc = arr_f32 + np.float32(1.0)
+                if not np.all(np.isfinite(arr_enc)):
+                    raise ValueError(f"Non-finite value after Gemma (1+w) fold for {pname!r}")
+                gemma_norms_folded.append(pname)
+            else:
+                arr_enc = arr_f32
+
+            fi.seek(fo_t)
+            orig_blob = fi.read(bs_t)
+            new_blob, info = _encode_fp_blob(arr_enc, qt, lm, orig_blob, label=pname)
+            if len(new_blob) != bs_t:
+                if not (qt == Q4_QT_HVX_P12_BF16 and lm == Q4_LAYOUT_HVX_P12):
+                    raise ValueError(
+                        f"Unexpected encoded byte size delta for fixed-width tensor {pname!r}: {len(new_blob)} != {bs_t}"
+                    )
+                any_dense_size_changed = True
+            resolved_dense_fp[ti] = (pname, new_blob, info, folded)
+
+        resolved_dense_srow: dict[int, tuple[str, np.ndarray, int, int]] = {}
+        for key_t, (pname, sr_f32) in sorted(dense_srow_targets.items()):
+            if key_t not in td_by_key:
+                if not allow_unmatched:
+                    raise ValueError(f"Target dense FTQ2 tensor {pname!r} (lid={key_t[0]}, tid={key_t[1]}) not found in {in_q4rm.name}")
+                unmatched_keys.append(pname)
+                continue
+            ti = td_by_key[key_t]
+            td = old_tds[ti]
+            if int(td[26]) != Q4_LAYOUT_HVX_FITQ2_32:
+                raise ValueError(f"Dense tensor {pname!r} (lid={key_t[0]}, tid={key_t[1]}) is not FITQ 2.0 (layout_mode={td[26]})")
+            n_rows, srow_off = _read_ftq2_srow_meta(fi, int(td[0]), int(td[1]), pname)
+            if sr_f32.size != n_rows:
+                raise ValueError(f"Dense FTQ2 s_row len {sr_f32.size} != n_rows {n_rows} for {pname!r}")
+            resolved_dense_srow[ti] = (pname, sr_f32, n_rows, srow_off)
+
+        resolved_exp_srow: list[tuple[int, str, str, np.ndarray, int, int, int]] = []
+        for (lid, eid, proj), (pname, sr_f32) in sorted(exp_srow_targets.items()):
+            if lid < 0 or lid >= n_layers or eid < 0 or eid >= n_experts:
+                raise ValueError(f"Expert target L{lid}.E{eid} ({pname!r}) out of range ({n_layers}x{n_experts})")
+            slot = lid * n_experts + eid
+            if slot >= ie_cnt:
+                raise ValueError(f"Expert slot L{lid}.E{eid} out of range (e_cnt={ie_cnt})")
+            ed = old_eds[slot]
+            if int(ed[28]) != Q4_LAYOUT_HVX_FITQ2_32:
+                raise ValueError(f"Expert L{lid}.E{eid} is not FITQ 2.0 (layout_mode={ed[28]})")
+            sub_off, sub_len = (
+                (int(ed[3]), int(ed[4])) if proj == "gate" else
+                (int(ed[5]), int(ed[6])) if proj == "up" else
+                (int(ed[7]), int(ed[8]))
             )
-        raw[fo_t : fo_t + bs_t] = new_blob
-        for pk in range(6):
-            td[6 + pk] = int(info["plane_off"][pk])
-            td[12 + pk] = int(info["plane_size"][pk])
-        td[20] = _crc32_u32(new_blob)
-        struct.pack_into(_TDESC_FMT, raw, t_off + i * 128, *td)
-        dense_patched.append(pname)
+            n_rows, srow_off = _read_ftq2_srow_meta(fi, int(ed[0]) + sub_off, sub_len, f"L{lid}.E{eid}.{proj}")
+            if sr_f32.size != n_rows:
+                raise ValueError(f"Expert FTQ2 s_row len {sr_f32.size} != n_rows {n_rows} for {pname!r}")
+            resolved_exp_srow.append((slot, proj, pname, sr_f32, sub_off, n_rows, srow_off))
 
-    # Apply FITQ 2.0 expert FP32 `s_row` updates in-place (+0 B!)
-    srow_patched: list[str] = []
-    touched_experts: set[int] = set()
-    for (lid, eid, proj), (pname, sr_f32) in sorted(exp_srow_targets.items()):
-        slot = lid * n_experts + eid
-        if slot >= e_cnt:
-            raise ValueError(f"Expert slot L{lid}.E{eid} out of range (e_cnt={e_cnt})")
-        ed = eds[slot]
-        if ed[28] != Q4_LAYOUT_HVX_FITQ2_32:
-            raise ValueError(f"Expert L{lid}.E{eid} is not FITQ 2.0 (layout_mode={ed[28]})")
-        fo_e = int(ed[0])
-        sub_off, sub_len = (
-            (int(ed[3]), int(ed[4])) if proj == "gate" else
-            (int(ed[5]), int(ed[6])) if proj == "up" else
-            (int(ed[7]), int(ed[8]))
-        )
-        mh = struct.unpack_from(_FTQ2_HDR_FMT, raw, fo_e + sub_off)
-        if mh[0] != Q4_FITQ2_MAT_MAGIC or (mh[3] & Q4_FITQ2_FLAG_SROW_FP32) == 0:
-            raise ValueError(f"Expert L{lid}.E{eid}.{proj} missing valid FTQ2 FP32 s_row header")
-        n_rows, srow_off = int(mh[7]), int(mh[13])
-        if sr_f32.size != n_rows:
-            raise ValueError(f"s_row len {sr_f32.size} != FTQ2 n_rows {n_rows} for {pname}")
-        sr_bytes = sr_f32.astype("<f4", copy=False).tobytes()
-        abs_sr = fo_e + sub_off + srow_off
-        raw[abs_sr : abs_sr + len(sr_bytes)] = sr_bytes
-        touched_experts.add(slot)
-        srow_patched.append(pname)
-
-    for slot in sorted(touched_experts):
-        ed = eds[slot]
-        ed[34] = _crc32_u32(memoryview(raw)[int(ed[0]) : int(ed[0]) + int(ed[1])])
-        struct.pack_into(_EDESC_FMT, raw, e_off + slot * 128, *ed)
-
-    hdr_crc = _recompute_rm_header_crc32(raw)
-
-    # Mandatory bit-exact frozen verification!
-    if verify_bitexact:
-        for ei in range(min(n_layers * n_experts, e_cnt)):
-            ed = eds[ei]
-            if ed[28] == Q4_LAYOUT_HVX_FITQ2_32:
+        # Pre-hash ALL frozen spans streaming in 8 MiB chunks (< 16 MB RAM!) BEFORE patching!
+        frozen_before: dict[str, str] = {}
+        exp_ftq2_meta: dict[tuple[int, str], tuple[int, int]] = {}
+        if verify_bitexact:
+            for ei in range(min(n_layers * n_experts, ie_cnt)):
+                ed = old_eds[ei]
                 fo_e = int(ed[0])
-                for pname, soff, sbytes in (("gate", ed[3], ed[4]), ("up", ed[5], ed[6]), ("down", ed[7], ed[8])):
-                    got = _hash_ftq2_frozen_parts(raw, fo_e + soff, sbytes, f"E{ei}.{pname}")
-                    if got != frozen_before[f"E{ei}.{pname}"]:
-                        raise AssertionError(f"Frozen FTQ2 trellis/signs mutated in E{ei}.{pname}!")
-        for i, td in enumerate(tds):
-            if (td[23], td[22]) not in dense_targets:
-                got = hashlib.sha256(memoryview(raw)[td[0] : td[0] + td[1]]).hexdigest()
-                if got != frozen_before[f"T{i}.tid{td[22]}.L{td[23]}"]:
-                    raise AssertionError(f"Untouched dense tensor {i} mutated during +0 B patch!")
+                if int(ed[28]) == Q4_LAYOUT_HVX_FITQ2_32:
+                    for sub_name, soff, sbytes in (("gate", int(ed[3]), int(ed[4])), ("up", int(ed[5]), int(ed[6])), ("down", int(ed[7]), int(ed[8]))):
+                        nr_e, sr_o = _read_ftq2_srow_meta(fi, fo_e + soff, sbytes, f"E{ei}.{sub_name}")
+                        exp_ftq2_meta[(ei, sub_name)] = (nr_e, sr_o)
+                        spans = _ftq2_frozen_spans(fo_e + soff, sbytes, nr_e, sr_o)
+                        frozen_before[f"E{ei}.{sub_name}"] = _stream_sha256_spans(fi, spans)
+                else:
+                    frozen_before[f"E{ei}.full"] = _stream_sha256_spans(fi, [(fo_e, int(ed[1]))])
 
-    out_q4rm.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_q4rm.with_suffix(out_q4rm.suffix + ".tmp")
-    tmp.write_bytes(bytes(raw))
-    os.replace(tmp, out_q4rm)
+            for i, td in enumerate(old_tds):
+                if i in resolved_dense_fp:
+                    continue
+                if i in resolved_dense_srow:
+                    _pn, _sr, nr_d, sr_od = resolved_dense_srow[i]
+                    spans = _ftq2_frozen_spans(int(td[0]), int(td[1]), nr_d, sr_od)
+                    frozen_before[f"T{i}.srow_frozen"] = _stream_sha256_spans(fi, spans)
+                else:
+                    frozen_before[f"T{i}.tid{td[22]}.L{td[23]}"] = _stream_sha256_spans(fi, [(int(td[0]), int(td[1]))])
 
+        # Partition descriptors by segment in case variable-length P12B requires dense/full stream-repack
+        dense_idxs: list[int] = []
+        lm_idxs: list[int] = []
+        emb_idxs: list[int] = []
+        mtp_idxs: list[int] = []
+        for i, td in enumerate(old_tds):
+            fo_i = int(td[0])
+            if id_b > 0 and id_off <= fo_i < id_off + id_b:
+                dense_idxs.append(i)
+            elif ilm_b > 0 and ilm_off <= fo_i < ilm_off + ilm_b:
+                lm_idxs.append(i)
+            elif iem_b > 0 and iem_off <= fo_i < iem_off + iem_b:
+                emb_idxs.append(i)
+            elif imt_b > 0 and imt_off <= fo_i < imt_off + imt_b:
+                mtp_idxs.append(i)
+
+        out_q4rm.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_q4rm.with_suffix(out_q4rm.suffix + ".tmp")
+        new_tds = [list(td) for td in old_tds]
+        new_eds = [list(ed) for ed in old_eds]
+        new_segs = list(segs)
+        out_size = in_size
+        repack_mode = "in_place_stream"
+
+        try:
+            if not any_dense_size_changed:
+                # FAST PATH: stream-copy whole file in 8 MiB chunks, then seek-patch fixed-size dense_fp blobs!
+                _stream_copy_file_with_sha256(in_q4rm, tmp)
+                with tmp.open("r+b") as fo:
+                    for ti, (pname, new_blob, info, _folded) in sorted(resolved_dense_fp.items()):
+                        td = new_tds[ti]
+                        fo.seek(int(td[0]))
+                        fo.write(new_blob)
+                        for pk in range(6):
+                            td[6 + pk] = int(info["plane_off"][pk])
+                            td[12 + pk] = int(info["plane_size"][pk])
+                        td[20] = _crc32_u32(new_blob)
+                        fo.seek(it_off + ti * 128)
+                        fo.write(struct.pack(_TDESC_FMT, *td))
+            else:
+                # VARIABLE-LENGTH P12B PATH: compute new dense layout!
+                for ti in resolved_dense_fp:
+                    if ti not in dense_idxs:
+                        raise ValueError(
+                            f"Variable-length P12B tensor idx={ti} ({resolved_dense_fp[ti][0]!r}) outside dense segment"
+                        )
+                cur_d = id_off
+                dense_plan_offs: dict[int, int] = {}
+                for i in dense_idxs:
+                    td = old_tds[i]
+                    align_req = Q4_ALIGN_PAGE if (int(td[18]) & Q4_TFLAG_PAGE_ALIGNED) else Q4_ALIGN_HVX
+                    cur_d = _align_up(cur_d, align_req)
+                    dense_plan_offs[i] = cur_d
+                    if i in resolved_dense_fp:
+                        cur_d += len(resolved_dense_fp[i][1])
+                    else:
+                        cur_d += int(td[1])
+                dense_fits_in_place = (cur_d <= id_off + id_b) and all(
+                    (int(old_tds[j][0]) < id_off or int(old_tds[j][0]) >= id_off + id_b)
+                    for j in range(it_cnt)
+                    if j not in dense_idxs
+                )
+
+                if dense_fits_in_place:
+                    # Sub-case 2a: P12B shrank or fit inside existing dense_bytes -> +0 B total container delta!
+                    repack_mode = "dense_in_place_repack"
+                    _stream_copy_file_with_sha256(in_q4rm, tmp)
+                    with tmp.open("r+b") as fo:
+                        fo.seek(id_off)
+                        cur_pos = id_off
+                        for i in dense_idxs:
+                            tgt_off = dense_plan_offs[i]
+                            if tgt_off > cur_pos:
+                                fo.write(b"\x00" * (tgt_off - cur_pos))
+                                cur_pos = tgt_off
+                            td = new_tds[i]
+                            old_fo = int(old_tds[i][0])
+                            td[0] = cur_pos
+                            if i in resolved_dense_fp:
+                                _pn, nb, info, _fl = resolved_dense_fp[i]
+                                fo.write(nb)
+                                td[1] = len(nb)
+                                for pk in range(6):
+                                    td[6 + pk] = int(info["plane_off"][pk])
+                                    td[12 + pk] = int(info["plane_size"][pk])
+                                td[20] = _crc32_u32(nb)
+                                cur_pos += len(nb)
+                            else:
+                                _stream_copy_range(fi, fo, old_fo, int(td[1]))
+                                cur_pos += int(td[1])
+                        if cur_pos < id_off + id_b:
+                            rem_z = (id_off + id_b) - cur_pos
+                            while rem_z > 0:
+                                nz = min(rem_z, _STREAM_CHUNK)
+                                fo.write(b"\x00" * nz)
+                                rem_z -= nz
+                        for i in dense_idxs:
+                            fo.seek(it_off + i * 128)
+                            fo.write(struct.pack(_TDESC_FMT, *new_tds[i]))
+                else:
+                    # Sub-case 2b: P12B grew past existing dense_bytes -> full streaming repack (< 64 MB RAM)!
+                    if len(dense_idxs) + len(lm_idxs) + len(emb_idxs) + len(mtp_idxs) != it_cnt:
+                        raise ValueError("Cannot full-stream repack .q4rm: tensor descriptor outside known segments")
+                    repack_mode = "full_stream_repack"
+                    fi.seek(imj_off)
+                    meta_bytes = fi.read(imj_b) if imj_b > 0 else b""
+
+                    ot_off = _align_up(Q4_HEADER_BYTES, Q4_ALIGN_PAGE)
+                    oe_off = _align_up(ot_off + it_cnt * 128, Q4_ALIGN_PAGE)
+                    omj_off = _align_up(oe_off + ie_cnt * 128, Q4_ALIGN_PAGE)
+                    od_off = _align_up(omj_off + len(meta_bytes), Q4_ALIGN_PAGE)
+
+                    cur = od_off
+                    for i in dense_idxs:
+                        td = new_tds[i]
+                        align_req = Q4_ALIGN_PAGE if (int(td[18]) & Q4_TFLAG_PAGE_ALIGNED) else Q4_ALIGN_HVX
+                        cur = _align_up(cur, align_req)
+                        td[0] = cur
+                        if i in resolved_dense_fp:
+                            _pn, nb, info, _fl = resolved_dense_fp[i]
+                            td[1] = len(nb)
+                            for pk in range(6):
+                                td[6 + pk] = int(info["plane_off"][pk])
+                                td[12 + pk] = int(info["plane_size"][pk])
+                            td[20] = _crc32_u32(nb)
+                            cur += len(nb)
+                        else:
+                            cur += int(td[1])
+                    od_b = _align_up(cur - od_off, Q4_ALIGN_PAGE) if dense_idxs else 0
+
+                    cur_seg = _align_up(od_off + od_b, Q4_ALIGN_PAGE)
+                    olm_off = cur_seg if ilm_b > 0 else 0
+                    olm_b = ilm_b
+                    if ilm_b > 0:
+                        delta_lm = olm_off - ilm_off
+                        for i in lm_idxs:
+                            new_tds[i][0] += delta_lm
+                        cur_seg = _align_up(olm_off + olm_b, Q4_ALIGN_PAGE)
+
+                    oem_off = cur_seg if iem_b > 0 else 0
+                    oem_b = iem_b
+                    if iem_b > 0:
+                        delta_em = oem_off - iem_off
+                        for i in emb_idxs:
+                            new_tds[i][0] += delta_em
+                        cur_seg = _align_up(oem_off + oem_b, Q4_ALIGN_PAGE)
+
+                    # Preserve 2 MiB expert alignment if input was 2 MiB-aligned!
+                    exp_align = PAGE_2M if (iex_b > 0 and (iex_off % PAGE_2M) == 0) else Q4_ALIGN_PAGE
+                    oex_off = _align_up(cur_seg, exp_align) if iex_b > 0 else 0
+                    oex_b = iex_b
+                    if iex_b > 0:
+                        delta_ex = oex_off - iex_off
+                        for ei in range(min(n_layers * n_experts, ie_cnt)):
+                            new_eds[ei][0] += delta_ex
+                        cur_seg = _align_up(oex_off + oex_b, Q4_ALIGN_PAGE)
+
+                    omt_off = cur_seg if imt_b > 0 else 0
+                    omt_b = imt_b
+                    if imt_b > 0:
+                        delta_mt = omt_off - imt_off
+                        for i in mtp_idxs:
+                            new_tds[i][0] += delta_mt
+                        for ei in range(n_layers * n_experts, ie_cnt):
+                            new_eds[ei][0] += delta_mt
+                        cur_seg = _align_up(omt_off + omt_b, Q4_ALIGN_PAGE)
+
+                    out_size = cur_seg
+                    if max_q4rm_bytes > 0 and out_size > max_q4rm_bytes:
+                        raise ValueError(
+                            f"Repacked .q4rm ({out_size:,} B) exceeds max_q4rm_bytes ({max_q4rm_bytes:,} B)"
+                        )
+                    new_segs = [
+                        ot_off, it_cnt, oe_off, ie_cnt, omj_off, len(meta_bytes),
+                        od_off, od_b, olm_off, olm_b, oem_off, oem_b,
+                        oex_off, oex_b, omt_off, omt_b,
+                    ]
+                    out_hdr = bytearray(in_hdr)
+                    struct.pack_into("<Q", out_hdr, 16, out_size)
+                    struct.pack_into("<16Q", out_hdr, 192, *new_segs)
+                    _recompute_rm_header_crc32(out_hdr)
+
+                    with tmp.open("wb") as fo:
+                        fo.write(out_hdr)
+
+                        def _pad_to(tgt: int) -> None:
+                            here = fo.tell()
+                            if tgt < here:
+                                raise AssertionError(f"Output cursor {here} passed target {tgt}")
+                            rem = tgt - here
+                            while rem > 0:
+                                nz = min(rem, _STREAM_CHUNK)
+                                fo.write(b"\x00" * nz)
+                                rem -= nz
+
+                        _pad_to(ot_off)
+                        for td in new_tds:
+                            fo.write(struct.pack(_TDESC_FMT, *td))
+                        _pad_to(oe_off)
+                        for ed in new_eds:
+                            fo.write(struct.pack(_EDESC_FMT, *ed))
+                        _pad_to(omj_off)
+                        if meta_bytes:
+                            fo.write(meta_bytes)
+                        _pad_to(od_off)
+                        for i in dense_idxs:
+                            _pad_to(int(new_tds[i][0]))
+                            if i in resolved_dense_fp:
+                                fo.write(resolved_dense_fp[i][1])
+                            else:
+                                _stream_copy_range(fi, fo, int(old_tds[i][0]), int(old_tds[i][1]))
+                        if olm_b > 0:
+                            _pad_to(olm_off)
+                            _stream_copy_range(fi, fo, ilm_off, ilm_b)
+                        if oem_b > 0:
+                            _pad_to(oem_off)
+                            _stream_copy_range(fi, fo, iem_off, iem_b)
+                        if oex_b > 0:
+                            _pad_to(oex_off)
+                            _stream_copy_range(fi, fo, iex_off, iex_b)
+                        if omt_b > 0:
+                            _pad_to(omt_off)
+                            _stream_copy_range(fi, fo, imt_off, imt_b)
+                        _pad_to(out_size)
+
+            # Uniform Phase B: seek-patch dense FTQ2 s_row + expert FTQ2 s_row + streaming CRC32s + header CRC32!
+            ot_off_cur, oe_off_cur = int(new_segs[0]), int(new_segs[2])
+            dense_srow_patched: list[str] = []
+            exp_srow_patched: list[str] = []
+            touched_experts: set[int] = set()
+
+            with tmp.open("r+b") as fo:
+                for ti, (pname, sr_f32, _nr, srow_off) in sorted(resolved_dense_srow.items()):
+                    td = new_tds[ti]
+                    abs_sr = int(td[0]) + srow_off
+                    fo.seek(abs_sr)
+                    fo.write(sr_f32.astype("<f4", copy=False).tobytes())
+                    td[20] = _stream_crc32_range(fo, int(td[0]), int(td[1]))
+                    fo.seek(ot_off_cur + ti * 128)
+                    fo.write(struct.pack(_TDESC_FMT, *td))
+                    dense_srow_patched.append(pname)
+
+                for slot, _proj, pname, sr_f32, sub_off, _nr, srow_off in resolved_exp_srow:
+                    ed = new_eds[slot]
+                    abs_sr = int(ed[0]) + sub_off + srow_off
+                    fo.seek(abs_sr)
+                    fo.write(sr_f32.astype("<f4", copy=False).tobytes())
+                    touched_experts.add(slot)
+                    exp_srow_patched.append(pname)
+
+                for slot in sorted(touched_experts):
+                    ed = new_eds[slot]
+                    ed[34] = _stream_crc32_range(fo, int(ed[0]), int(ed[1]))
+                    fo.seek(oe_off_cur + slot * 128)
+                    fo.write(struct.pack(_EDESC_FMT, *ed))
+
+                fo.seek(0)
+                hdr_buf = bytearray(fo.read(Q4_HEADER_BYTES))
+                hdr_crc = _recompute_rm_header_crc32(hdr_buf)
+                fo.seek(0)
+                fo.write(hdr_buf)
+
+            # Mandatory streaming bit-exact frozen verification!
+            if verify_bitexact:
+                with tmp.open("rb") as fv:
+                    for ei in range(min(n_layers * n_experts, ie_cnt)):
+                        ed = new_eds[ei]
+                        fo_e = int(ed[0])
+                        if int(ed[28]) == Q4_LAYOUT_HVX_FITQ2_32:
+                            for sub_name, soff, sbytes in (("gate", int(ed[3]), int(ed[4])), ("up", int(ed[5]), int(ed[6])), ("down", int(ed[7]), int(ed[8]))):
+                                nr_e, sr_o = exp_ftq2_meta[(ei, sub_name)]
+                                got = _stream_sha256_spans(fv, _ftq2_frozen_spans(fo_e + soff, sbytes, nr_e, sr_o))
+                                if got != frozen_before[f"E{ei}.{sub_name}"]:
+                                    raise AssertionError(f"Frozen FTQ2 trellis/signs mutated in E{ei}.{sub_name}!")
+                        else:
+                            got = _stream_sha256_spans(fv, [(fo_e, int(ed[1]))])
+                            if got != frozen_before[f"E{ei}.full"]:
+                                raise AssertionError(f"Untouched expert {ei} mutated during +0 B patch!")
+                    for i, td in enumerate(new_tds):
+                        if i in resolved_dense_fp:
+                            continue
+                        if i in resolved_dense_srow:
+                            _pn, _sr, nr_d, sr_od = resolved_dense_srow[i]
+                            got = _stream_sha256_spans(fv, _ftq2_frozen_spans(int(td[0]), int(td[1]), nr_d, sr_od))
+                            if got != frozen_before[f"T{i}.srow_frozen"]:
+                                raise AssertionError(f"Frozen FTQ2 tiles/signs mutated in dense tensor {i}!")
+                        else:
+                            got = _stream_sha256_spans(fv, [(int(td[0]), int(td[1]))])
+                            if got != frozen_before[f"T{i}.tid{td[22]}.L{td[23]}"]:
+                                raise AssertionError(f"Untouched dense tensor {i} mutated during +0 B patch!")
+
+            os.replace(tmp, out_q4rm)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    dense_patched = sorted(v[0] for v in resolved_dense_fp.values())
+    all_srow_patched = sorted(exp_srow_patched + dense_srow_patched)
     return {
         "schema": "harmony_v7_q4rm_0b_patch_v2",
         "in_q4rm": str(in_q4rm.name),
         "out_q4rm": str(out_q4rm.name),
+        "repack_mode": repack_mode,
         "in_bytes": in_size,
-        "out_bytes": len(raw),
-        "extra_runtime_bytes": len(raw) - in_size,
-        "dense_fp_patched": sorted(dense_patched),
-        "ftq2_srow_patched": sorted(srow_patched),
+        "out_bytes": out_size,
+        "extra_runtime_bytes": out_size - in_size,
+        "dense_fp_patched": dense_patched,
+        "gemma_norms_folded": sorted(gemma_norms_folded),
+        "dense_ftq2_srow_patched": sorted(dense_srow_patched),
+        "ftq2_srow_patched": all_srow_patched,
+        "unmatched_keys": sorted(unmatched_keys),
         "frozen_tiles_bit_identical": True,
         "frozen_entries_checked": len(frozen_before),
         "header_crc32": f"0x{hdr_crc:08x}",
@@ -720,86 +1359,246 @@ def apply_recalib_deltas_to_fitq2_safetensors(
     *,
     param_groups: Sequence[str] | None = None,
     verify: bool = True,
+    allow_unmatched: bool = False,
 ) -> dict[str, Any]:
-    """Apply calibrated `+0 B` router / HC / 1D-norm / FP32 `s_row` deltas to a FITQ 2.0 sharded `safetensors` dir."""
+    """Shard-by-shard `+0 B` patcher for FITQ 2.0 Container v2 sharded `safetensors` checkpoints.
+
+    Preserves:
+      - Exact multi-shard partitioning (untouched shards are stream-copied verbatim in 8 MiB chunks;
+        modified shards are rewritten ONE shard at a time so peak RAM is bounded to 1 shard, not 12 GB!).
+      - Full `config.json`, ALL `meta.source_files` (e.g. `tokenizer.json`, `heal_report.json`),
+        `meta.names`, `meta.snapshot`, `meta.a8_block_size`, `meta.partial`, and optional metadata keys.
+      - Exact `fitq_manifest.json` signature, `fitq_manifest.json.sha256`, and `model.safetensors.index.json`.
+    """
     import fitq2_manifest_reader as f2r
 
     in_dir = Path(in_dir)
     out_dir = Path(out_dir)
+    if in_dir.resolve() == out_dir.resolve():
+        raise ValueError("out_dir must differ from in_dir")
+    if (out_dir / "fitq_manifest.json").exists():
+        raise ValueError(f"Refusing to overwrite existing FITQ 2.0 checkpoint in place: {out_dir}")
+
     for k in deltas:
         if not is_recalibratable_param_name(k, param_groups=param_groups):
             raise ValueError(f"Refusing to patch non-whitelisted FITQ 2.0 tensor: {k!r}")
 
-    reader = f2r.Fitq2CheckpointReader(in_dir, verify_all_tensors=True)
-    records_out: list[dict[str, Any]] = []
-    frozen_before: dict[str, str] = {}
-    patched_exact: list[str] = []
-    patched_srow: list[str] = []
+    reader = f2r.Fitq2CheckpointReader(in_dir, verify_all_tensors=True, verify_shard_sha256=True)
 
+    # Pre-validate & bind EVERY delta key to its exact `(tname, part_name)` BEFORE touching disk!
+    exact_patches: dict[str, tuple[str, bytes]] = {}
+    srow_patches: dict[str, tuple[str, bytes]] = {}
+    unmatched_keys: list[str] = []
+
+    for k, v in deltas.items():
+        if k in reader.tensors and reader.tensors[k]["kind"] == "exact":
+            rec = reader.tensors[k]
+            shard = reader.shards[rec.get("shard", 0)]
+            ent = shard.entries[rec["parts"]["data"]]
+            arr = np.asarray(v)
+            if tuple(arr.shape) != tuple(ent.shape):
+                raise ValueError(f"Shape mismatch patching {k!r}: {arr.shape} != {ent.shape}")
+            a32 = np.ascontiguousarray(arr, dtype="<f4")
+            if not np.all(np.isfinite(a32)):
+                raise ValueError(f"Non-finite value (NaN/Inf) patching exact tensor {k!r}")
+            if ent.dtype == "F32":
+                nb = a32.tobytes()
+            elif ent.dtype == "F16":
+                if a32.size > 0 and float(np.max(np.abs(a32))) > 65504.0:
+                    raise ValueError(f"FP16 overflow (|x| > 65504) patching exact tensor {k!r}")
+                a16 = a32.astype("<f2")
+                if not np.all(np.isfinite(a16)):
+                    raise ValueError(f"FP16 overflow (Inf/NaN) patching exact tensor {k!r}")
+                nb = a16.tobytes()
+            elif ent.dtype == "BF16":
+                nb = _f32_to_bf16_u16_checked(a32, label=k).tobytes()
+            else:
+                raise ValueError(f"Unsupported exact dtype {ent.dtype!r} for {k!r}")
+            exact_patches[k] = (k, nb)
+        elif k.endswith(".s_row") and k[:-6] in reader.tensors and reader.tensors[k[:-6]]["kind"] in ("packed", "plain8"):
+            tname = k[:-6]
+            rec = reader.tensors[tname]
+            shard = reader.shards[rec.get("shard", 0)]
+            ent = shard.entries[rec["parts"]["s_row"]]
+            sr_f32 = validate_srow_f32_normal(v, label=k)
+            if tuple(sr_f32.shape) != tuple(ent.shape):
+                raise ValueError(f"s_row shape mismatch for {k!r}: {sr_f32.shape} != {ent.shape}")
+            srow_patches[tname] = (k, sr_f32.astype("<f4", copy=False).tobytes())
+        else:
+            if not allow_unmatched:
+                raise ValueError(
+                    f"Delta key {k!r} did not match any exact tensor or packed/plain8 s_row in {in_dir} "
+                    f"(pass allow_unmatched=True to skip)"
+                )
+            unmatched_keys.append(k)
+
+    # Group tensors by original shard index (preserving exact shard assignment & shard filenames!)
+    n_shards = len(reader.shards)
+    tensors_by_shard: list[list[str]] = [[] for _ in range(n_shards)]
     for tname in sorted(reader.tensors.keys()):
-        rec = dict(reader.tensors[tname])
-        rec_clean = {k: v for k, v in rec.items() if k not in ("parts", "shard")}
-        kind = rec["kind"]
-        part_blobs: dict[str, tuple[str, str, tuple[int, ...], bytes]] = {}
-        shard = reader.shards[rec.get("shard", 0)]
-        for part_name, st_key in rec["parts"].items():
-            ent = shard.entries[st_key]
-            orig_bytes = shard.read_bytes(st_key)
-            if part_name in ("streams", "u8", "q", "bits"):
-                frozen_before[f"{tname}:{part_name}"] = hashlib.sha256(orig_bytes).hexdigest()
+        si = int(reader.tensors[tname].get("shard", 0))
+        tensors_by_shard[si].append(tname)
 
-            new_bytes = orig_bytes
-            if kind == "exact" and part_name == "data" and tname in deltas:
-                arr = np.asarray(deltas[tname], dtype=np.float32)
-                if tuple(arr.shape) != tuple(ent.shape):
-                    raise ValueError(f"Shape mismatch patching {tname!r}: {arr.shape} != {ent.shape}")
-                if ent.dtype == "F32":
-                    new_bytes = np.ascontiguousarray(arr, dtype="<f4").tobytes()
-                elif ent.dtype == "F16":
-                    new_bytes = np.ascontiguousarray(arr, dtype="<f2").tobytes()
-                elif ent.dtype == "BF16":
-                    u32 = np.ascontiguousarray(arr, dtype="<f4").view("<u4")
-                    u16 = ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
-                    new_bytes = np.where(u16 == 0x8000, np.uint16(0), u16).tobytes()
-                else:
-                    raise ValueError(f"Unsupported exact dtype {ent.dtype!r} for {tname!r}")
-                patched_exact.append(tname)
-            elif kind in ("packed", "plain8") and part_name == "s_row":
-                sr_key = f"{tname}.s_row"
-                if sr_key in deltas:
-                    sr_f32 = validate_srow_f32_normal(deltas[sr_key], label=sr_key)
-                    if tuple(sr_f32.shape) != tuple(ent.shape):
-                        raise ValueError(f"s_row shape mismatch for {sr_key!r}: {sr_f32.shape} != {ent.shape}")
-                    new_bytes = sr_f32.astype("<f4", copy=False).tobytes()
-                    patched_srow.append(sr_key)
+    modified_shards: set[int] = set()
+    for tname in set(exact_patches.keys()) | set(srow_patches.keys()):
+        modified_shards.add(int(reader.tensors[tname].get("shard", 0)))
 
-            part_blobs[part_name] = (st_key, ent.dtype, ent.shape, new_bytes)
+    snapshot = str(reader.meta["snapshot"])
+    old_shards_meta = reader.meta["shards"]
+    old_tensor_sha256 = reader.meta["tensor_sha256"]
 
-        records_out.append({"name": tname, "record": rec_clean, "part_blobs": part_blobs})
+    out_dir.mkdir(parents=True, exist_ok=True)
+    new_shards_meta: list[dict[str, Any]] = []
+    new_manifest_tensors: dict[str, dict[str, Any]] = {}
+    new_tensor_sha256: dict[str, str] = {}
+    new_weight_map: dict[str, str] = {}
+    frozen_before: dict[str, str] = {}
+    untouched_shard_shas: dict[str, str] = {}
 
-    w_info = f2r.write_fitq2_checkpoint(
-        out_dir,
-        records_out,
-        max_shard_bytes=0,
-        a8_block_size=reader.a8_block_size,
+    for si in range(n_shards):
+        old_sm = old_shards_meta[si]
+        shard_file = str(old_sm["file"])
+        shard_tnames = tensors_by_shard[si]
+
+        if si not in modified_shards:
+            # UNTOUCHED SHARD: stream-copy verbatim in 8 MiB chunks (zero tensor buffering!)
+            copied_b, copied_sha = _stream_copy_file_with_sha256(in_dir / shard_file, out_dir / shard_file)
+            if copied_b != int(old_sm["bytes"]) or copied_sha != str(old_sm["sha256"]):
+                raise AssertionError(f"Untouched shard {shard_file!r} copy integrity mismatch!")
+            new_shards_meta.append({
+                "bytes": copied_b,
+                "data_offset": int(old_sm["data_offset"]),
+                "file": shard_file,
+                "sha256": copied_sha,
+            })
+            untouched_shard_shas[shard_file] = copied_sha
+            for tname in shard_tnames:
+                rec_copy = dict(reader.tensors[tname])
+                rec_copy["parts"] = dict(rec_copy["parts"])
+                new_manifest_tensors[tname] = rec_copy
+                new_tensor_sha256[tname] = str(old_tensor_sha256[tname])
+                for st_key in rec_copy["parts"].values():
+                    new_weight_map[st_key] = shard_file
+        else:
+            # MODIFIED SHARD: load & rewrite ONLY shard `si` (peak RAM = 1 shard!)
+            shard_obj = reader.shards[si]
+            st_items: list[tuple[str, str, tuple[int, ...], bytes]] = []
+            for tname in shard_tnames:
+                rec_copy = dict(reader.tensors[tname])
+                rec_copy["parts"] = dict(rec_copy["parts"])
+                h_t = hashlib.sha256()
+                for part_name in sorted(rec_copy["parts"].keys()):
+                    st_key = rec_copy["parts"][part_name]
+                    ent = shard_obj.entries[st_key]
+                    if part_name == "data" and tname in exact_patches:
+                        blob = exact_patches[tname][1]
+                    elif part_name == "s_row" and tname in srow_patches:
+                        blob = srow_patches[tname][1]
+                    else:
+                        blob = shard_obj.read_bytes(st_key)
+                        frozen_before[f"{tname}:{part_name}"] = hashlib.sha256(blob).hexdigest()
+                    h_t.update(blob)
+                    st_items.append((st_key, ent.dtype, tuple(ent.shape), blob))
+                    new_weight_map[st_key] = shard_file
+                new_manifest_tensors[tname] = rec_copy
+                new_tensor_sha256[tname] = h_t.hexdigest()
+
+            s_bytes, s_doff, s_sha = f2r._write_safetensors_shard_v2(
+                out_dir / shard_file, st_items, snapshot=snapshot
+            )
+            del st_items
+            new_shards_meta.append({
+                "bytes": s_bytes,
+                "data_offset": s_doff,
+                "file": shard_file,
+                "sha256": s_sha,
+            })
+
+    # Write model.safetensors.index.json when multi-shard or originally present
+    if n_shards > 1 or (in_dir / "model.safetensors.index.json").is_file():
+        index_obj = {
+            "metadata": {"total_size": sum(int(s["bytes"]) for s in new_shards_meta)},
+            "weight_map": dict(sorted(new_weight_map.items())),
+        }
+        (out_dir / "model.safetensors.index.json").write_text(
+            json.dumps(index_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+        )
+
+    # Preserve ALL meta.source_files (including full config.json, tokenizer.json, heal_report.json, etc.) verbatim!
+    old_sf = reader.meta.get("source_files")
+    new_sf_meta: dict[str, dict[str, Any]] | None = {} if old_sf is not None else None
+    copied_aux: set[str] = set()
+    if isinstance(old_sf, dict):
+        for fname, fdesc in sorted(old_sf.items()):
+            cb, csha = _stream_copy_file_with_sha256(in_dir / fname, out_dir / fname)
+            if cb != int(fdesc["bytes"]) or csha != str(fdesc["sha256"]):
+                raise AssertionError(f"source_file {fname!r} copy integrity mismatch!")
+            assert new_sf_meta is not None
+            new_sf_meta[fname] = {"bytes": cb, "sha256": csha}
+            copied_aux.add(fname)
+
+    # Copy config.json and any extra auxiliary non-shard, non-manifest files (e.g. tokenizer_config.json) verbatim
+    skip_exact = {"fitq_manifest.json", "fitq_manifest.json.sha256", "model.safetensors.index.json"}
+    for item in sorted(in_dir.iterdir(), key=lambda p: p.name):
+        if not item.is_file():
+            continue
+        nm = item.name
+        if nm in copied_aux or nm in skip_exact or nm.endswith((".safetensors", ".safetensors.index.json", ".fitq", ".fitq.shard")):
+            continue
+        _stream_copy_file_with_sha256(item, out_dir / nm)
+        copied_aux.add(nm)
+
+    # Rebuild manifest preserving EVERY meta field (`names`, `snapshot`, `a8_block_size`, `partial`, etc.)!
+    w_sha = f2r.logical_weights_sha256(new_tensor_sha256, new_manifest_tensors)
+    new_meta: dict[str, Any] = dict(reader.meta)
+    new_meta["names"] = dict(reader.meta["names"])
+    new_meta["shards"] = new_shards_meta
+    new_meta["tensor_sha256"] = new_tensor_sha256
+    new_meta["weights_sha256"] = w_sha
+    new_meta["signature"] = "0" * 64
+    if new_sf_meta is not None:
+        new_meta["source_files"] = new_sf_meta
+
+    manifest_obj = {
+        "format": reader.manifest["format"],
+        "meta": new_meta,
+        "tensors": new_manifest_tensors,
+        "tile_order": reader.manifest["tile_order"],
+        "version": reader.manifest["version"],
+    }
+    signed_bytes = f2r.serialize_signed_manifest(manifest_obj)
+    (out_dir / "fitq_manifest.json").write_bytes(signed_bytes)
+    m_sha = hashlib.sha256(signed_bytes).hexdigest()
+    (out_dir / "fitq_manifest.json.sha256").write_text(
+        f"{m_sha}  fitq_manifest.json\n", encoding="utf-8", newline="\n"
     )
 
     if verify:
-        r_after = f2r.Fitq2CheckpointReader(out_dir, verify_all_tensors=True)
+        r_after = f2r.Fitq2CheckpointReader(out_dir, verify_all_tensors=True, verify_shard_sha256=True)
         for fk, exp_sha in frozen_before.items():
             tn, pn = fk.rsplit(":", 1)
             got_sha = hashlib.sha256(r_after.read_part_bytes(tn, pn)).hexdigest()
             if got_sha != exp_sha:
                 raise AssertionError(f"Frozen FITQ 2.0 part {fk!r} mutated during +0 B recalibration!")
+        for sm in r_after.meta["shards"]:
+            sf = str(sm["file"])
+            if sf in untouched_shard_shas and str(sm["sha256"]) != untouched_shard_shas[sf]:
+                raise AssertionError(f"Untouched shard {sf!r} SHA-256 diverged after copy!")
 
     return {
         "schema": "harmony_v7_fitq2_safetensors_0b_patch_v2",
         "extra_runtime_bytes": 0,
-        "patched_exact": sorted(patched_exact),
-        "patched_srow": sorted(patched_srow),
+        "shards_total": n_shards,
+        "shards_modified": len(modified_shards),
+        "shards_copied_verbatim": n_shards - len(modified_shards),
+        "source_files_preserved": sorted(new_sf_meta.keys()) if new_sf_meta is not None else [],
+        "patched_exact": sorted(v[0] for v in exact_patches.values()),
+        "patched_srow": sorted(v[0] for v in srow_patches.values()),
+        "unmatched_keys": sorted(unmatched_keys),
         "frozen_parts_verified": len(frozen_before),
         "frozen_weights_bit_identical": True,
-        "weights_sha256": w_info["weights_sha256"],
+        "weights_sha256": w_sha,
+        "manifest_sha256": m_sha,
     }
 
 
@@ -1309,7 +2108,7 @@ def recalibrate_fitq2_bilingual_numpy(
     deltas: dict[str, np.ndarray] = {
         "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight": hc_norm_b.astype(np.float32),
         "model.language_model.layers.0.mlp_hyper_connection.block_inject_weight": hc_inject_b.astype(np.float32),
-        "model.language_model.layers.0.post_attention_layernorm.weight": w_norm_b.astype(np.float32),
+        "model.language_model.layers.0.linear_attn.norm.weight": w_norm_b.astype(np.float32),
         "model.language_model.layers.0.mlp.gate.weight": w_router_b.astype(np.float32),
         "model.language_model.layers.0.mlp.shared_expert_gate.weight": w_sgate_b.astype(np.float32),
     }
@@ -1390,7 +2189,6 @@ def run_live_torch_recalibration(
     patch_q4rm_out: Path | None = None,
 ) -> dict[str, Any]:
     """Run live GPU +0 B router + HC + 1D-norm + FITQ 2.0 `s_row` KL recalibration with bilingual rollback guard."""
-    import shutil
     import torch
     import torch.nn.functional as F
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1587,13 +2385,33 @@ def run_live_torch_recalibration(
         metadata={"schema": "harmony_v7_router_norm_deltas_v2", "extra_runtime_bytes": "0"},
     )
 
-    quant_out_dir.mkdir(parents=True, exist_ok=True)
-    if quant_in_dir.resolve() != quant_out_dir.resolve():
-        for item in quant_in_dir.iterdir():
-            dst = quant_out_dir / item.name
-            if item.is_file() and not dst.exists():
-                shutil.copy2(item, dst)
-    student.save_pretrained(str(quant_out_dir))
+    fitq2_patch_report = None
+    is_fitq2_in = (quant_in_dir / "fitq_manifest.json").is_file()
+    if is_fitq2_in:
+        # Free resident student & optimizer BEFORE shard-by-shard FITQ 2.0 patching so we never OOM!
+        del student, opt, teacher_logps, teacher_argmax, trainable_params, best_state
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        fitq2_patch_report = apply_recalib_deltas_to_fitq2_safetensors(
+            quant_in_dir,
+            quant_out_dir,
+            deltas_np,
+            param_groups=allowed_groups,
+            verify=True,
+        )
+    else:
+        quant_out_dir.mkdir(parents=True, exist_ok=True)
+        if quant_in_dir.resolve() != quant_out_dir.resolve():
+            for item in quant_in_dir.iterdir():
+                dst = quant_out_dir / item.name
+                if item.is_file() and not dst.exists():
+                    shutil.copy2(item, dst)
+        student.save_pretrained(str(quant_out_dir))
+        del student, opt, teacher_logps, teacher_argmax, trainable_params, best_state
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     q4rm_patch_report = None
     if patch_q4rm_in is not None and patch_q4rm_out is not None:
@@ -1603,6 +2421,7 @@ def run_live_torch_recalibration(
             deltas_np,
             param_groups=allowed_groups,
             verify_bitexact=True,
+            max_q4rm_bytes=V7_MAX_Q4RM_BYTES,
         )
 
     report = {
@@ -1621,7 +2440,7 @@ def run_live_torch_recalibration(
         "guard_rejected_updates": guard.rejected_updates,
         "rolled_back_to_init": (guard.accepted_updates == 0),
         "last_guard_violations": guard.last_violations,
-        "trainable_tensor_count": len(trainable_params),
+        "trainable_tensor_count": len(deltas_np),
         "trainable_param_count": int(sum(a.size for a in deltas_np.values())),
         "before": base_metrics,
         "after": best_metrics,
@@ -1634,6 +2453,7 @@ def run_live_torch_recalibration(
         ),
         "deltas_path": str(out_deltas_path),
         "deltas_sha256": deltas_sha,
+        "fitq2_patch": fitq2_patch_report,
         "q4rm_patch": q4rm_patch_report,
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
@@ -1686,6 +2506,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--patch-q4rm-out", type=Path, default=None, help="Output patched .q4rm path")
     parser.add_argument("--patch-fitq2-in", type=Path, default=None, help="Input FITQ 2.0 safetensors dir to patch at +0 B")
     parser.add_argument("--patch-fitq2-out", type=Path, default=None, help="Output patched FITQ 2.0 safetensors dir")
+    parser.add_argument(
+        "--max-q4rm-bytes",
+        type=int,
+        default=V7_MAX_Q4RM_BYTES,
+        help=f"Hard .q4rm byte cap when variable-length P12B repacks (default: {V7_MAX_Q4RM_BYTES}; 0=unlimited)",
+    )
+    parser.add_argument(
+        "--allow-unmatched",
+        action="store_true",
+        help="Skip delta keys that do not match a target in .q4rm/FITQ2 instead of failing closed",
+    )
     parser.add_argument("--self-test", action="store_true", help="Run deterministic CPU synthetic MoE recalibration self-test")
     parser.add_argument(
         "--self-test-fitq2",
@@ -1744,6 +2575,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 deltas,
                 param_groups=allowed_groups,
                 verify_bitexact=True,
+                allow_unmatched=args.allow_unmatched,
+                max_q4rm_bytes=args.max_q4rm_bytes,
             )
         elif args.patch_fitq2_in is not None and args.patch_fitq2_out is not None:
             rep = apply_recalib_deltas_to_fitq2_safetensors(
@@ -1752,6 +2585,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 deltas,
                 param_groups=allowed_groups,
                 verify=True,
+                allow_unmatched=args.allow_unmatched,
             )
         else:
             parser.error("--apply-deltas requires (--patch-q4rm-in & --patch-q4rm-out) or (--patch-fitq2-in & --patch-fitq2-out)")

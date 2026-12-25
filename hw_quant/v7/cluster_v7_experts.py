@@ -2044,8 +2044,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--max-q4rm-bytes",
         type=int,
-        default=0,
-        help="Optional hard .q4rm byte ceiling (e.g. 12168454144); auto-fits inter-layer pad if exceeded",
+        default=V7_MAX_Q4RM_BYTES,
+        help=f"Hard .q4rm byte ceiling (default {V7_MAX_Q4RM_BYTES}; 0=unlimited); auto-fits inter-layer pad if exceeded",
     )
     ap.add_argument("--ban-codes", type=str, default="", help="Comma-separated banned FITQ 2.0 codes (e.g. 'fq2p5')")
     ap.add_argument("--verify-bitexact", action="store_true", help="Full 100%% expert SHA-256 + FTQ2 sub-header/s_row verification")
@@ -2127,6 +2127,11 @@ def main(argv: list[str] | None = None) -> int:
     eval_summary: dict[str, Any] = {}
     id_perm = np.arange(n_experts, dtype=np.uint32)
 
+    def _pct_delta(cl_v: float | None, base_v: float | None) -> float | None:
+        if cl_v is None or base_v is None or base_v <= 0.0:
+            return None
+        return round(100.0 * (cl_v / base_v - 1.0), 2)
+
     for l in range(n_layers):
         if l in bi_trace_layers:
             tr_doms: dict[str, np.ndarray] = {}
@@ -2167,8 +2172,8 @@ def main(argv: list[str] | None = None) -> int:
                 "clustered": cl_ev,
                 "ufs_baseline": base_ufs,
                 "ufs_clustered": cl_ufs,
-                "B4_delta_pct": round(100.0 * (cl_ev["B4_mean_pages"] / base_ev["B4_mean_pages"] - 1.0), 2),
-                "B8_delta_pct": round(100.0 * (cl_ev["B8_mean_pages"] / base_ev["B8_mean_pages"] - 1.0), 2),
+                "B4_delta_pct": _pct_delta(cl_ev.get("B4_mean_pages"), base_ev.get("B4_mean_pages")),
+                "B8_delta_pct": _pct_delta(cl_ev.get("B8_mean_pages"), base_ev.get("B8_mean_pages")),
             }
         elif l in trace_layers:
             seq = trace_layers[l]
@@ -2199,8 +2204,8 @@ def main(argv: list[str] | None = None) -> int:
                 "clustered": cl_ev,
                 "ufs_baseline": base_ufs,
                 "ufs_clustered": cl_ufs,
-                "B4_delta_pct": round(100.0 * (cl_ev["B4_mean_pages"] / base_ev["B4_mean_pages"] - 1.0), 2),
-                "B8_delta_pct": round(100.0 * (cl_ev["B8_mean_pages"] / base_ev["B8_mean_pages"] - 1.0), 2),
+                "B4_delta_pct": _pct_delta(cl_ev.get("B4_mean_pages"), base_ev.get("B4_mean_pages")),
+                "B8_delta_pct": _pct_delta(cl_ev.get("B8_mean_pages"), base_ev.get("B8_mean_pages")),
             }
         else:
             n2o, _o2n = cluster_layer_experts(
@@ -2226,8 +2231,12 @@ def main(argv: list[str] | None = None) -> int:
         "layer_eval": eval_summary,
     }
     if eval_summary:
-        report["mean_B4_delta_pct"] = round(float(np.mean([v["B4_delta_pct"] for v in eval_summary.values()])), 2)
-        report["mean_B8_delta_pct"] = round(float(np.mean([v["B8_delta_pct"] for v in eval_summary.values()])), 2)
+        b4_vals = [v["B4_delta_pct"] for v in eval_summary.values() if v.get("B4_delta_pct") is not None]
+        b8_vals = [v["B8_delta_pct"] for v in eval_summary.values() if v.get("B8_delta_pct") is not None]
+        if b4_vals:
+            report["mean_B4_delta_pct"] = round(float(np.mean(b4_vals)), 2)
+        if b8_vals:
+            report["mean_B8_delta_pct"] = round(float(np.mean(b8_vals)), 2)
 
     if args.out_perm is not None:
         report["q4ep_sha256"] = save_q4ep_binary(args.out_perm, n2o_2d)

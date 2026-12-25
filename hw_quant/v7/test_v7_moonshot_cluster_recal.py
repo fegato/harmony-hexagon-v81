@@ -402,6 +402,35 @@ class TestClusterV7ExpertsV2(unittest.TestCase):
             self.assertEqual(eq["max_abs_diff"], 0.0)
             self.assertEqual(eq["codes_out"], ["fq1p5", "fq3", "plain8"])
 
+    def test_05_short_trace_no_keyerror_and_default_v7_cap(self) -> None:
+        # Default --max-q4rm-bytes MUST equal V7_MAX_Q4RM_BYTES (12,168,454,144 B) so Stage 3 auto-fits safely!
+        parsed_default = cve.build_parser().parse_args([])
+        self.assertEqual(parsed_default.max_q4rm_bytes, cve.V7_MAX_Q4RM_BYTES)
+
+        with tempfile.TemporaryDirectory(prefix="v7_cl2_short_") as td:
+            tdp = Path(td)
+            ckpt = tdp / "ckpt_s"
+            in_q4 = tdp / "in_s.q4rm"
+            _make_mixed_fitq2_ckpt(ckpt, n_layers=1, n_experts=4, hidden=64, inter=32, codes=["fq1p5", "fq3", "fq4", "fq1p5"])
+            p2q.pack_fitq2_to_q4rm(ckpt, in_q4, max_expert_codes=3, allow_experts_only=True)
+
+            # Short trace t_len=6 (< 8 -> B8_mean_pages omitted) in BOTH single and bilingual trace modes
+            for mode_name, npz_kwargs in (
+                ("single", {"top8": np.array([[[0, 1], [1, 2], [2, 3], [0, 2], [1, 3], [0, 3]]], dtype=np.int32)}),
+                ("bilingual", {
+                    "arabic_top8": np.array([[[0, 1], [1, 2], [2, 3]]], dtype=np.int32),
+                    "english_top8": np.array([[[0, 2], [1, 3], [0, 3]]], dtype=np.int32),
+                }),
+            ):
+                npz_p = tdp / f"{mode_name}_short.npz"
+                rep_p = tdp / f"{mode_name}_rep.json"
+                np.savez(npz_p, **npz_kwargs)
+                rc = cve.main(["--traces-npz", str(npz_p), "--in-q4rm", str(in_q4), "--out-report", str(rep_p)])
+                self.assertEqual(rc, 0, f"Short trace crashed for mode={mode_name}")
+                rep = json.loads(rep_p.read_text(encoding="utf-8"))
+                self.assertIsNone(rep["layer_eval"]["L0"]["B8_delta_pct"])
+                self.assertNotIn("mean_B8_delta_pct", rep)
+
 
 class TestRecalibrateRouterNormsV7V2(unittest.TestCase):
     def test_01_expanded_whitelist_groups_and_domain_classifier(self) -> None:
@@ -658,6 +687,394 @@ class TestRecalibrateRouterNormsV7V2(unittest.TestCase):
             exp_u16 = ((exp_u32 + np.uint32(0x7FFF) + ((exp_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
             exp_u16 = np.where(exp_u16 == 0x8000, np.uint16(0), exp_u16)
             np.testing.assert_array_equal(dec_u16, exp_u16)
+
+    def test_05_gemma_norm_plus_one_parity_and_direct_ssm_norm(self) -> None:
+        """Prove exact 0-ULP parity between `patch-fitq2 -> pack` and `pack -> patch-q4rm` for Gemma & direct norms."""
+        with tempfile.TemporaryDirectory(prefix="v7_gemma_parity_") as td:
+            tdp = Path(td)
+            ckpt_in = tdp / "ckpt_in"
+            ckpt_patched = tdp / "ckpt_patched"
+            q4_a = tdp / "path_a_patch_then_pack.q4rm"
+            q4_raw = tdp / "raw.q4rm"
+            q4_b = tdp / "path_b_pack_then_patch.q4rm"
+
+            rng = np.random.default_rng(2026)
+            hidden, inter, n_experts = 64, 32, 4
+            recs = _make_mixed_fitq2_ckpt(
+                ckpt_in, n_layers=1, n_experts=n_experts, hidden=hidden, inter=inter,
+                codes=["fq1p5", "fq3", "fq4", "fq1p5"], with_hc_and_norms=True, seed=91,
+            )
+            # Add direct norm `linear_attn.norm.weight` (tid=25, MUST NOT add +1.0!) to checkpoint
+            ssm_n = rng.uniform(0.3, 0.7, size=(hidden,)).astype("<f4")
+            recs.append({
+                "name": "model.language_model.layers.0.linear_attn.norm.weight",
+                "record": {"kind": "exact", "layer": 0, "role": "norms", "shape": [hidden], "dtype": "F32"},
+                "part_blobs": {"data": ("model.language_model.layers.0.linear_attn.norm.weight", "F32", ssm_n.shape, ssm_n.tobytes())},
+            })
+            ckpt_full = tdp / "ckpt_full"
+            f2r.write_fitq2_checkpoint(ckpt_full, recs, max_shard_bytes=0)
+
+            hc_delta = np.full((hidden,), 0.05, dtype=np.float32)  # Gemma norm: MUST become 1.05 in .q4rm!
+            ssm_delta = np.full((hidden,), 0.42, dtype=np.float32)  # Direct norm: MUST stay 0.42 in .q4rm!
+            deltas = {
+                "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight": hc_delta,
+                "model.language_model.layers.0.linear_attn.norm.weight": ssm_delta,
+            }
+
+            # Path A: patch FITQ 2.0 safetensors -> pack to .q4rm
+            rrn.apply_recalib_deltas_to_fitq2_safetensors(ckpt_full, ckpt_patched, deltas, verify=True)
+            p2q.pack_fitq2_to_q4rm(ckpt_patched, q4_a, max_expert_codes=3, allow_experts_only=True, verify_bitexact=True)
+
+            # Path B: pack to .q4rm -> patch .q4rm directly
+            p2q.pack_fitq2_to_q4rm(ckpt_full, q4_raw, max_expert_codes=3, allow_experts_only=True, verify_bitexact=True)
+            rep_b = rrn.apply_recalib_deltas_to_q4rm_0b(q4_raw, q4_b, deltas, verify_bitexact=True)
+            self.assertEqual(rep_b["gemma_norms_folded"], ["model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight"])
+
+            def _read_tid_f32(path: Path, lid: int, tid: int) -> np.ndarray:
+                raw = path.read_bytes()
+                t_off, t_cnt = struct.unpack_from("<2Q", raw, 192)
+                for i in range(t_cnt):
+                    td = struct.unpack_from(rrn._TDESC_FMT, raw, t_off + i * 128)
+                    if td[23] == lid and td[22] == tid:
+                        return np.frombuffer(raw, dtype="<f4", count=td[1] // 4, offset=td[0]).copy()
+                raise AssertionError(f"Missing ({lid}, {tid})")
+
+            a_hc = _read_tid_f32(q4_a, 0, rrn.Q4_TID_HC_FFN_NORM)
+            b_hc = _read_tid_f32(q4_b, 0, rrn.Q4_TID_HC_FFN_NORM)
+            a_ssm = _read_tid_f32(q4_a, 0, rrn.Q4_TID_SSM_NORM)
+            b_ssm = _read_tid_f32(q4_b, 0, rrn.Q4_TID_SSM_NORM)
+
+            np.testing.assert_array_equal(a_hc, b_hc)
+            np.testing.assert_allclose(b_hc, 1.05, rtol=0, atol=1e-6)
+            np.testing.assert_array_equal(a_ssm, b_ssm)
+            np.testing.assert_allclose(b_ssm, 0.42, rtol=0, atol=1e-6)
+
+            # Verify Q4_MODEL_FLAG_NORM_PLUS_ONE=1 prevents double-adding +1.0!
+            q4_flag = tdp / "raw_plusone_flag.q4rm"
+            q4_flag_out = tdp / "patched_plusone_flag.q4rm"
+            rb = bytearray(q4_raw.read_bytes())
+            mfl = struct.unpack_from("<I", rb, 12)[0] | rrn.Q4_MODEL_FLAG_NORM_PLUS_ONE
+            struct.pack_into("<I", rb, 12, mfl)
+            rrn._recompute_rm_header_crc32(rb)
+            q4_flag.write_bytes(bytes(rb))
+            rep_fl = rrn.apply_recalib_deltas_to_q4rm_0b(q4_flag, q4_flag_out, deltas, verify_bitexact=True)
+            self.assertEqual(rep_fl["gemma_norms_folded"], [])
+            np.testing.assert_allclose(_read_tid_f32(q4_flag_out, 0, rrn.Q4_TID_HC_FFN_NORM), 0.05, rtol=0, atol=1e-6)
+
+    def test_06_multishard_fitq2_preservation_and_in_place_guard(self) -> None:
+        """Verify multi-shard FITQ 2.0 patching preserves shards, full config.json, source_files, names & a8_block_size."""
+        with tempfile.TemporaryDirectory(prefix="v7_mshard_") as td:
+            tdp = Path(td)
+            ckpt_in = tdp / "mshard_in"
+            ckpt_out = tdp / "mshard_out"
+            ckpt_tmp = tdp / "mshard_tmp"
+            recs = _make_mixed_fitq2_ckpt(
+                ckpt_tmp, n_layers=1, n_experts=4, hidden=64, inter=32,
+                codes=["fq1p5", "fq3", "fq4", "fq1p5"], with_hc_and_norms=True, seed=105,
+            )
+            custom_names = {
+                "embedding": "model.language_model.embed_tokens.weight",
+                "experts": "model.language_model.layers.{layer}.mlp.experts.{expert}.{proj}.weight",
+                "head": "lm_head.weight",
+                "layers": "model.language_model.layers",
+            }
+            rich_cfg = {
+                "architectures": ["Qwen4MoeForCausalLM"],
+                "model_type": "qwen4_moe",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "vocab_size": 248320,
+            }
+            src_files = {
+                "tokenizer.json": b'{"version":"1.0","model":{"vocab":{"hello":0}}}\n',
+                "heal_report.json": b'{"healed":true,"kl_after":0.0123}\n',
+            }
+            f2r.write_fitq2_checkpoint(
+                ckpt_in,
+                recs,
+                names=custom_names,
+                snapshot="2.0",
+                a8_block_size=128,
+                max_shard_bytes=4096,  # forces >= 3 shards!
+                extra_config=rich_cfg,
+                source_files=src_files,
+            )
+            r_in = f2r.Fitq2CheckpointReader(ckpt_in, verify_all_tensors=True, verify_shard_sha256=True)
+            self.assertGreaterEqual(len(r_in.shards), 3)
+
+            # In-place guard MUST fail closed!
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_fitq2_safetensors(ckpt_in, ckpt_in, {})
+
+            # Patch ONLY 1 tensor so remaining shards MUST be stream-copied verbatim!
+            target_k = "model.language_model.layers.0.mlp.experts.0.down_proj.weight.s_row"
+            new_sr = np.linspace(0.07, 0.21, 64, dtype=np.float32)
+            rep = rrn.apply_recalib_deltas_to_fitq2_safetensors(ckpt_in, ckpt_out, {target_k: new_sr}, verify=True)
+
+            self.assertEqual(rep["shards_total"], len(r_in.shards))
+            self.assertEqual(rep["shards_modified"], 1)
+            self.assertEqual(rep["shards_copied_verbatim"], len(r_in.shards) - 1)
+            self.assertEqual(sorted(rep["source_files_preserved"]), ["config.json", "heal_report.json", "tokenizer.json"])
+
+            r_out = f2r.Fitq2CheckpointReader(ckpt_out, verify_all_tensors=True, verify_shard_sha256=True)
+            self.assertEqual(len(r_out.shards), len(r_in.shards))
+            self.assertEqual(r_out.meta["names"], custom_names)
+            self.assertEqual(r_out.meta["snapshot"], "2.0")
+            self.assertEqual(r_out.a8_block_size, 128)
+            out_cfg = json.loads((ckpt_out / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(out_cfg["architectures"], ["Qwen4MoeForCausalLM"])
+            self.assertEqual(out_cfg["hidden_size"], 2048)
+            self.assertEqual(out_cfg["num_hidden_layers"], 40)
+            self.assertEqual(out_cfg["vocab_size"], 248320)
+            self.assertEqual((ckpt_out / "tokenizer.json").read_bytes(), src_files["tokenizer.json"])
+            self.assertEqual((ckpt_out / "heal_report.json").read_bytes(), src_files["heal_report.json"])
+            np.testing.assert_array_equal(
+                r_out.read_part_numpy("model.language_model.layers.0.mlp.experts.0.down_proj.weight", "s_row"),
+                new_sr,
+            )
+
+    def test_07_variable_len_p12b_repack_dense_srow_fused_gate_up_and_strict_validation(self) -> None:
+        """Cover P12B shrink/grow streaming repack, dense FTQ2 + fused gate_up s_row, collisions, NaN/F16/transpose."""
+        import pack_p12_q4rm as p12
+
+        with tempfile.TemporaryDirectory(prefix="v7_p12_valid_") as td:
+            tdp = Path(td)
+            # --- Part A: Realistic (256, 2048) P12B router shrink AND growth streaming repack ---
+            rng = np.random.default_rng(4242)
+            # Build a router with modest escape outliers (~80 elements across 20 rare exponents -> P12B nnz_esc > 0)
+            w_base = (rng.standard_normal((256, 2048)).astype(np.float32) * 0.15)
+            for k_e in range(20):
+                w_base[k_e, :8] = np.float32(np.ldexp(1.0, 20 + k_e))
+            u16_base = rrn._f32_to_bf16_u16_checked(w_base, label="w_base")
+            p12_base, pinfo_base = p12.encode_p12_bf16(u16_base, split256=True)
+
+            # Shrink router (remove rare-exponent escapes -> smaller P12B blob!)
+            w_shrink = (rng.standard_normal((256, 2048)).astype(np.float32) * 0.08)
+            p12_shrink_check, _ = p12.encode_p12_bf16(rrn._f32_to_bf16_u16_checked(w_shrink, label="s"), split256=True)
+            self.assertLess(len(p12_shrink_check), len(p12_base))
+
+            # Grow router (inject 3,000 elements across 30 distinct rare exponents -> > +8 KiB escapes overflowing dense_bytes!)
+            w_grow = w_base.copy()
+            for k_e in range(30):
+                w_grow[k_e, :100] = np.float32(np.ldexp(1.0, 20 + k_e))
+            p12_grow_check, _ = p12.encode_p12_bf16(rrn._f32_to_bf16_u16_checked(w_grow, label="g"), split256=True)
+            self.assertGreater(len(p12_grow_check), len(p12_base) + 4096)
+
+            # Build minimal valid `.q4rm` with this P12B router + 1 untouched dense + 2 MiB-aligned dummy expert
+            q4_p12 = tdp / "p12_base.q4rm"
+            norm_blob = np.ones((2048,), dtype="<f4").tobytes()
+            exp_blob = rng.integers(1, 250, size=8192, dtype=np.uint8).tobytes()
+            t_off = 4096
+            e_off = 8192
+            d_off = 12288
+            r_off = d_off
+            n_off = rrn._align_up(r_off + len(p12_base), 128)
+            d_b = rrn._align_up((n_off + len(norm_blob)) - d_off, 4096)
+            ex_off = rrn._align_up(d_off + d_b, rrn.PAGE_2M)
+            ex_b = len(exp_blob)
+            tot_b = ex_off + ex_b
+
+            td_r = [
+                r_off, len(p12_base), 2048, 256, 0, 0,
+                *pinfo_base["plane_off"], *pinfo_base["plane_size"],
+                0, 0, rrn._crc32_u32(p12_base), 0, rrn.Q4_TID_FFN_GATE_INP, 0,
+                rrn.Q4_QT_HVX_P12_BF16, 0, rrn.Q4_LAYOUT_HVX_P12, 2, 1, 0, 1, 0, 0, b"\x00" * 14,
+            ]
+            td_n = [
+                n_off, len(norm_blob), 2048, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, len(norm_blob), 0, 0, 0, 0, 0,
+                0, 0, rrn._crc32_u32(norm_blob), 0, rrn.Q4_TID_SSM_NORM, 0,
+                rrn.Q4_QT_F32, 0, rrn.Q4_LAYOUT_ROW_MAJOR, 1, 1, 2, 1, 0, 0, b"\x00" * 14,
+            ]
+            ed_0 = [
+                ex_off, ex_b, ex_b, 0, 4096, 4096, 2048, 6144, 2048,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                60, 60, 60, 0, 7, 0, 0, 0, 0, 1.0, rrn._crc32_u32(exp_blob),
+            ]
+            hdr = bytearray(4096)
+            struct.pack_into("<4IQII", hdr, 0, rrn.Q4_MAGIC_RM, rrn.Q4_FORMAT_VERSION, 4096, rrn.Q4_MODEL_FLAG_HAS_CRC32, tot_b, 0, 7)
+            struct.pack_into("<6I", hdr, 32, 1, 0, 2048, 1024, 1, 1)
+            struct.pack_into("<16Q", hdr, 192, t_off, 2, e_off, 1, 0, 0, d_off, d_b, 0, 0, 0, 0, ex_off, ex_b, 0, 0)
+            rrn._recompute_rm_header_crc32(hdr)
+            with q4_p12.open("wb") as f:
+                f.write(hdr)
+                f.seek(t_off); f.write(struct.pack(rrn._TDESC_FMT, *td_r)); f.write(struct.pack(rrn._TDESC_FMT, *td_n))
+                f.seek(e_off); f.write(struct.pack(rrn._EDESC_FMT, *ed_0))
+                f.seek(r_off); f.write(p12_base)
+                f.seek(n_off); f.write(norm_blob)
+                f.seek(ex_off); f.write(exp_blob)
+
+            # 1) P12B shrink -> repacks dense segment in-place (+0 B container delta!)
+            q4_shr = tdp / "p12_shrunk.q4rm"
+            rep_shr = rrn.apply_recalib_deltas_to_q4rm_0b(
+                q4_p12, q4_shr, {"model.language_model.layers.0.mlp.gate.weight": w_shrink}, verify_bitexact=True
+            )
+            self.assertEqual(rep_shr["repack_mode"], "dense_in_place_repack")
+            self.assertEqual(rep_shr["extra_runtime_bytes"], 0)
+            self.assertEqual(q4_shr.stat().st_size, q4_p12.stat().st_size)
+
+            # 2) P12B grow -> full stream repack preserving 2 MiB expert alignment & enforcing max_q4rm_bytes!
+            q4_grw = tdp / "p12_grown.q4rm"
+            rep_grw = rrn.apply_recalib_deltas_to_q4rm_0b(
+                q4_p12, q4_grw, {"model.language_model.layers.0.mlp.gate.weight": w_grow}, verify_bitexact=True
+            )
+            self.assertEqual(rep_grw["repack_mode"], "full_stream_repack")
+            with q4_grw.open("rb") as fg:
+                segs_g = struct.unpack_from("<16Q", fg.read(4096), 192)
+                self.assertEqual(segs_g[12] % rrn.PAGE_2M, 0)  # 2 MiB expert alignment preserved!
+                fg.seek(segs_g[0])
+                td0_g = struct.unpack(rrn._TDESC_FMT, fg.read(128))
+                fg.seek(td0_g[0])
+                dec_g, _ = p12.decode_p12_bf16(fg.read(td0_g[1]), use_vlut32_sim=False)
+                np.testing.assert_array_equal(dec_g, rrn._f32_to_bf16_u16_checked(w_grow, label="exp_g"))
+
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_q4rm_0b(
+                    q4_p12, tdp / "p12_cap_fail.q4rm",
+                    {"model.language_model.layers.0.mlp.gate.weight": w_grow},
+                    max_q4rm_bytes=4096,
+                )
+
+            # --- Part B: Dense FTQ2 s_row + Fused gate_up s_row + Indexer QK s_row + Strict Fail-Closed Checks ---
+            hidden, inter, n_experts = 64, 32, 2
+            sp = f2r.FQ2_CODES["fq3"]
+            sig_in = rng.integers(0, 1 << 32, size=(hidden // 32,), dtype=np.uint64).astype("<u4")
+            st_gu = rng.integers(0, 1 << 32, size=(hidden // 16, (2 * inter) // 16, sp.W), dtype=np.uint64).astype("<u4")
+            st_dn = rng.integers(0, 1 << 32, size=(inter // 16, hidden // 16, sp.W), dtype=np.uint64).astype("<u4")
+            st_hc = rng.integers(0, 1 << 32, size=(hidden // 16, 32 // 16, sp.W), dtype=np.uint64).astype("<u4")
+            st_qk = rng.integers(0, 1 << 32, size=(hidden // 16, 80 // 16, sp.W), dtype=np.uint64).astype("<u4")  # 64 Q + 16 K
+            sr_gu0 = np.linspace(0.04, 0.12, 2 * inter, dtype="<f4")
+            sr_dn0 = np.linspace(0.05, 0.15, hidden, dtype="<f4")
+            sr_hc0 = np.linspace(0.06, 0.14, 32, dtype="<f4")
+            sr_qk0 = np.linspace(0.03, 0.11, 80, dtype="<f4")
+            rw0 = (rng.standard_normal((n_experts, hidden)).astype("<f4") * 0.2)
+            inj0 = np.full((4, hidden), 0.5, dtype="<f2")
+
+            recs_f: list[dict[str, Any]] = [
+                {"name": "L0.in.m", "record": {"kind": "signs", "layer": 0, "role": "signs", "shape": [hidden], "block": 32, "n": hidden},
+                 "part_blobs": {"bits": ("L0.in.m.signs", "U32", sig_in.shape, sig_in.tobytes())}},
+                {"name": "model.language_model.layers.0.mlp.gate.weight",
+                 "record": {"kind": "exact", "layer": 0, "role": "router", "shape": [n_experts, hidden], "dtype": "F32"},
+                 "part_blobs": {"data": ("model.language_model.layers.0.mlp.gate.weight", "F32", rw0.shape, rw0.tobytes())}},
+                {"name": "model.language_model.layers.0.mlp_hyper_connection.block_inject_weight",
+                 "record": {"kind": "exact", "layer": 0, "role": "hc", "shape": [4, hidden], "dtype": "F16"},
+                 "part_blobs": {"data": ("model.language_model.layers.0.mlp_hyper_connection.block_inject_weight", "F16", inj0.shape, inj0.tobytes())}},
+                {"name": "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+                 "record": {"kind": "packed", "layer": 0, "role": "hc", "shape": [32, hidden], "code": "fq3", "effort": "1x",
+                            "rot_in": 32, "rot_out": 1, "sign_in": "L0.in.m", "tile_order": "input_major", "unit": sp.default_unit_f32},
+                 "part_blobs": {
+                     "streams": ("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight.streams", "U32", st_hc.shape, st_hc.tobytes()),
+                     "s_row": ("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight.s_row", "F32", sr_hc0.shape, sr_hc0.tobytes()),
+                 }},
+                {"name": "model.language_model.layers.0.self_attn.indexer.index_qk_proj.weight",
+                 "record": {"kind": "packed", "layer": 0, "role": "attn", "shape": [80, hidden], "code": "fq3", "effort": "1x",
+                            "rot_in": 32, "rot_out": 1, "sign_in": "L0.in.m", "tile_order": "input_major", "unit": sp.default_unit_f32},
+                 "part_blobs": {
+                     "streams": ("model.language_model.layers.0.self_attn.indexer.index_qk_proj.weight.streams", "U32", st_qk.shape, st_qk.tobytes()),
+                     "s_row": ("model.language_model.layers.0.self_attn.indexer.index_qk_proj.weight.s_row", "F32", sr_qk0.shape, sr_qk0.tobytes()),
+                 }},
+            ]
+            for e in range(n_experts):
+                recs_f.append({
+                    "name": f"model.language_model.layers.0.mlp.experts.{e}.gate_up_proj.weight",
+                    "record": {"kind": "packed", "layer": 0, "role": "experts", "shape": [2 * inter, hidden], "code": "fq3", "effort": "1x",
+                               "rot_in": 32, "rot_out": 1, "sign_in": "L0.in.m", "tile_order": "input_major", "unit": sp.default_unit_f32},
+                    "part_blobs": {
+                        "streams": (f"model.language_model.layers.0.mlp.experts.{e}.gate_up_proj.weight.streams", "U32", st_gu.shape, st_gu.tobytes()),
+                        "s_row": (f"model.language_model.layers.0.mlp.experts.{e}.gate_up_proj.weight.s_row", "F32", sr_gu0.shape, sr_gu0.tobytes()),
+                    },
+                })
+                recs_f.append({
+                    "name": f"model.language_model.layers.0.mlp.experts.{e}.down_proj.weight",
+                    "record": {"kind": "packed", "layer": 0, "role": "experts", "shape": [hidden, inter], "code": "fq3", "effort": "1x",
+                               "rot_in": 1, "rot_out": 1, "sign_in": None, "tile_order": "input_major", "unit": sp.default_unit_f32},
+                    "part_blobs": {
+                        "streams": (f"model.language_model.layers.0.mlp.experts.{e}.down_proj.weight.streams", "U32", st_dn.shape, st_dn.tobytes()),
+                        "s_row": (f"model.language_model.layers.0.mlp.experts.{e}.down_proj.weight.s_row", "F32", sr_dn0.shape, sr_dn0.tobytes()),
+                    },
+                })
+
+            ck_f = tdp / "ck_fused"
+            ck_f_p = tdp / "ck_fused_patched"
+            q4_f = tdp / "fused.q4rm"
+            q4_f_a = tdp / "fused_a.q4rm"
+            q4_f_b = tdp / "fused_b.q4rm"
+            f2r.write_fitq2_checkpoint(ck_f, recs_f, max_shard_bytes=0)
+
+            deltas_f = {
+                "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight.s_row": np.linspace(0.08, 0.20, 32, dtype=np.float32),
+                "model.language_model.layers.0.self_attn.indexer.index_qk_proj.weight.s_row": np.linspace(0.09, 0.25, 80, dtype=np.float32),
+                "model.language_model.layers.0.mlp.experts.0.gate_up_proj.weight.s_row": np.linspace(0.07, 0.23, 2 * inter, dtype=np.float32),
+            }
+            rrn.apply_recalib_deltas_to_fitq2_safetensors(ck_f, ck_f_p, deltas_f, verify=True)
+            p2q.pack_fitq2_to_q4rm(ck_f_p, q4_f_a, max_expert_codes=3, allow_experts_only=True, verify_bitexact=True)
+            p2q.pack_fitq2_to_q4rm(ck_f, q4_f, max_expert_codes=3, allow_experts_only=True, verify_bitexact=True)
+            rep_fb = rrn.apply_recalib_deltas_to_q4rm_0b(q4_f, q4_f_b, deltas_f, verify_bitexact=True)
+            self.assertEqual(len(rep_fb["dense_ftq2_srow_patched"]), 3)  # hc_down + idx_q + idx_k!
+            self.assertEqual(len(rep_fb["ftq2_srow_patched"]), 5)  # + gate + up from fused gate_up!
+            vr_fb = p2q.verify_fitq2_q4rm(q4_f_b, max_expert_codes=3)
+            self.assertTrue(vr_fb["passed"], vr_fb["issues"])
+
+            # Verify exact s_row parity between Path A and Path B on fused gate_up AND dense FTQ2!
+            raw_a, raw_b = q4_f_a.read_bytes(), q4_f_b.read_bytes()
+            ea_off = struct.unpack_from("<16Q", raw_a, 192)[2]
+            eb_off = struct.unpack_from("<16Q", raw_b, 192)[2]
+            eda0 = struct.unpack_from(rrn._EDESC_FMT, raw_a, ea_off)
+            edb0 = struct.unpack_from(rrn._EDESC_FMT, raw_b, eb_off)
+            for s_idx in (3, 5):  # gate_off=3, up_off=5
+                mha = struct.unpack_from(rrn._FTQ2_HDR_FMT, raw_a, eda0[0] + eda0[s_idx])
+                mhb = struct.unpack_from(rrn._FTQ2_HDR_FMT, raw_b, edb0[0] + edb0[s_idx])
+                sra = np.frombuffer(raw_a, dtype="<f4", count=inter, offset=eda0[0] + eda0[s_idx] + mha[13])
+                srb = np.frombuffer(raw_b, dtype="<f4", count=inter, offset=edb0[0] + edb0[s_idx] + mhb[13])
+                np.testing.assert_array_equal(sra, srb)
+
+            # Strict negative checks:
+            # 1) Duplicate TID collision (mlp_hyper_connection.hc_norm + post_attention_layernorm -> both (0, 13))
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_q4rm_0b(q4_f, tdp / "dup1.q4rm", {
+                    "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight": np.ones(64, dtype=np.float32),
+                    "model.language_model.layers.0.post_attention_layernorm.weight": np.ones(64, dtype=np.float32),
+                })
+            # 2) Duplicate fused gate_up + gate_proj s_row collision
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_q4rm_0b(q4_f, tdp / "dup2.q4rm", {
+                    "model.language_model.layers.0.mlp.experts.0.gate_up_proj.weight.s_row": np.ones(2 * inter, dtype=np.float32),
+                    "model.language_model.layers.0.mlp.experts.0.gate_proj.weight.s_row": np.ones(inter, dtype=np.float32),
+                })
+            # 3) Unmatched key fails closed by default in BOTH .q4rm and FITQ 2.0 safetensors
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_q4rm_0b(q4_f, tdp / "unm1.q4rm", {
+                    "model.language_model.layers.9.mlp.gate.weight": np.ones((n_experts, hidden), dtype=np.float32),
+                })
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_fitq2_safetensors(ck_f, tdp / "unm2", {
+                    "model.language_model.layers.9.mlp.gate.weight": np.ones((n_experts, hidden), dtype=np.float32),
+                })
+            # 4) NaN in dense_fp rejected in BOTH .q4rm and FITQ 2.0 safetensors!
+            nan_r = rw0.copy(); nan_r[0, 0] = np.nan
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_q4rm_0b(q4_f, tdp / "nan1.q4rm", {"model.language_model.layers.0.mlp.gate.weight": nan_r})
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_fitq2_safetensors(ck_f, tdp / "nan2", {"model.language_model.layers.0.mlp.gate.weight": nan_r})
+            # 5) F16 overflow (1e5 -> Inf) rejected in BOTH .q4rm and FITQ 2.0 safetensors!
+            ovf_inj = np.full((4, hidden), 1e5, dtype=np.float32)
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_q4rm_0b(q4_f, tdp / "f16_1.q4rm", {"model.language_model.layers.0.mlp_hyper_connection.block_inject_weight": ovf_inj})
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_fitq2_safetensors(ck_f, tdp / "f16_2", {"model.language_model.layers.0.mlp_hyper_connection.block_inject_weight": ovf_inj})
+            # 6) Transposed (64, 2) router & 3D (1, 2, 64) router rejected!
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_q4rm_0b(q4_f, tdp / "tr1.q4rm", {"model.language_model.layers.0.mlp.gate.weight": rw0.T.copy()})
+            with self.assertRaises(ValueError):
+                rrn.apply_recalib_deltas_to_q4rm_0b(q4_f, tdp / "tr2.q4rm", {"model.language_model.layers.0.mlp.gate.weight": rw0[None, :, :].copy()})
+            # 7) Synthetic bilingual recalibrator emits zero colliding .q4rm target keys!
+            rep_bi = rrn.recalibrate_fitq2_bilingual_numpy(steps=2, seed=20261225)
+            seen_targets: set[Any] = set()
+            for k in rep_bi["trainable_param_keys"]:
+                tgt = rrn._resolve_q4rm_delta_key(k)
+                self.assertIsNotNone(tgt, f"Synthetic key {k!r} unresolved")
+                self.assertNotIn(tgt, seen_targets, f"Synthetic key collision on {tgt} ({k!r})")
+                seen_targets.add(tgt)
 
 
 if __name__ == "__main__":
