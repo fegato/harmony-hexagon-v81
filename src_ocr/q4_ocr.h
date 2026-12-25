@@ -325,6 +325,16 @@ typedef struct q4_ocr_cli_cfg {
     uint32_t          charlm_beam_width;
     uint32_t          charlm_top_k;
     bool              charlm_always;
+    /* Q4VLOCR v1 ("Q4VO") CLI options (Nuqta-0.8B / OvisOCR3 / Mushaf strip-tiling) */
+    bool              tile_mushaf;
+    bool              auto_tile;
+    uint32_t          max_tokens;
+    bool              verify_crc32;
+    bool              bench_mode;
+    uint32_t          rgba_width;
+    uint32_t          rgba_height;
+    uint32_t          max_pixels;
+    uint32_t          max_ctx;
 } q4_ocr_cli_cfg_t;
 
 int q4_ocr_parse_cli_args(int argc, char **argv, q4_ocr_cli_cfg_t *out_cfg);

@@ -7,6 +7,11 @@
     Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeSetUthmaniNormalize;
     Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeExportSearchablePdf;
     Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeDestroy;
+    Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrOpen;
+    Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeRgba;
+    Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrRecognizeTiledRgba;
+    Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrClose;
+    Java_com_harmony_qwen4_ocr_WaraqaNativeBridge_nativeVlocrCapabilities;
     JNI_OnLoad;
     JNI_OnUnload;
   local:

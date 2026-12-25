@@ -3284,6 +3284,436 @@ void q4_vlocr_count_uthmani_marks(const char *utf8,
     }
 }
 
+/* =========================================================================
+ * 10. CLI & JNI Live Auto-Dispatch, Mushaf Auto-Tiling & Structured JSON
+ * ========================================================================= */
+
+q4_vlocr_container_kind_t q4_vlocr_probe_magic_mem(const uint8_t *buf, size_t len) {
+    if (!buf || len < 4u) return Q4_VLOCR_CONTAINER_UNKNOWN;
+    if (vl_rd_u32_le(buf) == Q4_VLOCR_MAGIC) {
+        return Q4_VLOCR_CONTAINER_VLOCR;
+    }
+    if (len >= 8u && memcmp(buf, Q4OCR_MAGIC_STR, 8u) == 0) {
+        return Q4_VLOCR_CONTAINER_WARAQA;
+    }
+    return Q4_VLOCR_CONTAINER_UNKNOWN;
+}
+
+int q4_vlocr_probe_file_magic(const char *path, q4_vlocr_container_kind_t *out_kind) {
+    if (out_kind) *out_kind = Q4_VLOCR_CONTAINER_UNKNOWN;
+    if (!path || !path[0] || !out_kind) return Q4_VLOCR_ERR_ARG;
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return Q4_VLOCR_ERR_IO;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return Q4_VLOCR_ERR_FORMAT;
+    }
+
+    uint8_t magic_buf[8];
+    memset(magic_buf, 0, sizeof(magic_buf));
+    size_t got = 0u;
+    while (got < sizeof(magic_buf)) {
+        ssize_t n = pread(fd, magic_buf + got, sizeof(magic_buf) - got, (off_t)got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return Q4_VLOCR_ERR_IO;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+
+    *out_kind = q4_vlocr_probe_magic_mem(magic_buf, got);
+    return Q4_VLOCR_OK;
+}
+
+bool q4_vlocr_validate_rgba_dims(int64_t width,
+                                 int64_t height,
+                                 int64_t buf_len,
+                                 uint32_t max_dim,
+                                 uint64_t *out_bytes_opt) {
+    if (out_bytes_opt) *out_bytes_opt = 0ULL;
+    if (width <= 0 || height <= 0 || buf_len <= 0) return false;
+    const uint64_t w64 = (uint64_t)width;
+    const uint64_t h64 = (uint64_t)height;
+    if (max_dim > 0u && (w64 > (uint64_t)max_dim || h64 > (uint64_t)max_dim)) return false;
+    if (w64 > (UINT64_MAX / 4ULL) / h64) return false;
+    const uint64_t need = w64 * h64 * 4ULL;
+    if ((uint64_t)buf_len != need) return false;
+    if (out_bytes_opt) *out_bytes_opt = need;
+    return true;
+}
+
+bool q4_vlocr_should_auto_tile(uint32_t width, uint32_t height) {
+    if (width == 0u || height == 0u) return false;
+    return (uint64_t)height * 100ULL > (uint64_t)width * 135ULL;
+}
+
+void q4_vlocr_strip_opts_for_page(const q4_vlocr_header_t *hdr_opt,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  bool force_tile,
+                                  uint32_t max_strips_opt,
+                                  q4_vlocr_strip_opts_t *out_sopts) {
+    if (!out_sopts) return;
+    q4_vlocr_strip_opts_default(out_sopts);
+    if (max_strips_opt > 0u) {
+        out_sopts->max_strips = (max_strips_opt > 32u) ? 32u : max_strips_opt;
+    }
+    if (width == 0u || height == 0u) return;
+
+    const uint32_t patch = (hdr_opt && hdr_opt->vit_patch_size > 0u) ? hdr_opt->vit_patch_size : 16u;
+    const uint32_t merge = (hdr_opt && hdr_opt->vit_spatial_merge > 0u) ? hdr_opt->vit_spatial_merge : 2u;
+    const uint32_t align = patch * merge;
+    const uint32_t min_strip_h = force_tile ? ((align >= 8u) ? align : 8u)
+                                            : ((align * 2u >= 16u) ? (align * 2u) : 16u);
+
+    const uint32_t eff_max_px = (hdr_opt && hdr_opt->img_max_pixels > 0u)
+                              ? hdr_opt->img_max_pixels : 1048576u;
+    const uint64_t budget_h   = (((uint64_t)eff_max_px * 156ULL) / 100ULL) / (uint64_t)width;
+
+    if ((force_tile || q4_vlocr_should_auto_tile(width, height)) &&
+        height >= min_strip_h * 2u) {
+        uint64_t aspect_h = (uint64_t)width;
+        if (force_tile && aspect_h >= (uint64_t)height) {
+            aspect_h = ((uint64_t)height + 1ULL) / 2ULL;
+        }
+        uint64_t target_h = (budget_h > 0ULL && budget_h < aspect_h) ? budget_h : aspect_h;
+        if (target_h < (uint64_t)min_strip_h) target_h = (uint64_t)min_strip_h;
+        if (target_h >= (uint64_t)height) target_h = (uint64_t)height - 1ULL;
+        if (target_h < 8ULL) target_h = 8ULL;
+
+        out_sopts->max_strip_height = (uint32_t)target_h;
+        if (target_h < 192ULL) {
+            uint32_t vs = (uint32_t)(target_h / 4ULL);
+            if (vs < 2u) vs = 2u;
+            if (vs > 48u) vs = 48u;
+            out_sopts->valley_search_px = vs;
+        }
+    }
+}
+
+uint64_t q4_vlocr_process_rss_bytes(void) {
+#if defined(__linux__) || defined(__ANDROID__)
+    FILE *fp = fopen("/proc/self/statm", "r");
+    if (!fp) return 0ULL;
+    unsigned long size_pages = 0ul, rss_pages = 0ul;
+    const int n = fscanf(fp, "%lu %lu", &size_pages, &rss_pages);
+    fclose(fp);
+    (void)size_pages;
+    if (n == 2 && rss_pages > 0ul) {
+        const long ps_l = sysconf(_SC_PAGESIZE);
+        const uint64_t ps = (ps_l > 0) ? (uint64_t)ps_l : 4096ULL;
+        return (uint64_t)rss_pages * ps;
+    }
+#endif
+    return 0ULL;
+}
+
+const char *q4_vlocr_family_name(uint32_t model_family) {
+    switch (model_family) {
+        case Q4_VLOCR_FAMILY_OVISOCR3:     return "ovisocr3";
+        case Q4_VLOCR_FAMILY_NUQTA_ARABIC: return "nuqta_arabic";
+        case Q4_VLOCR_FAMILY_LIGHTONOCR3:  return "lightonocr3";
+        default:                           return "generic";
+    }
+}
+
+static const char *vl_block_type_name(q4_vlocr_block_type_t bt) {
+    switch (bt) {
+        case Q4_VLOCR_BLK_HEADING: return "heading";
+        case Q4_VLOCR_BLK_TABLE:   return "table";
+        case Q4_VLOCR_BLK_FORMULA: return "formula";
+        case Q4_VLOCR_BLK_LIST:    return "list";
+        case Q4_VLOCR_BLK_CAPTION: return "caption";
+        default:                   return "text";
+    }
+}
+
+static size_t vl_json_utf8_next(const uint8_t *s, size_t len, size_t pos,
+                                uint32_t *out_cp, bool *out_valid) {
+    const uint8_t b0 = s[pos];
+    *out_valid = true;
+    if (b0 < 0x80u) { *out_cp = b0; return 1u; }
+    if ((b0 & 0xE0u) == 0xC0u && pos + 2u <= len) {
+        const uint8_t b1 = s[pos + 1u];
+        if ((b1 & 0xC0u) == 0x80u) {
+            const uint32_t cp = (((uint32_t)(b0 & 0x1Fu)) << 6u) | (uint32_t)(b1 & 0x3Fu);
+            if (cp >= 0x80u) { *out_cp = cp; return 2u; }
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && pos + 3u <= len) {
+        const uint8_t b1 = s[pos + 1u];
+        const uint8_t b2 = s[pos + 2u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            const uint32_t cp = (((uint32_t)(b0 & 0x0Fu)) << 12u) |
+                                (((uint32_t)(b1 & 0x3Fu)) << 6u)  |
+                                (uint32_t)(b2 & 0x3Fu);
+            if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) { *out_cp = cp; return 3u; }
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && pos + 4u <= len) {
+        const uint8_t b1 = s[pos + 1u];
+        const uint8_t b2 = s[pos + 2u];
+        const uint8_t b3 = s[pos + 3u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            const uint32_t cp = (((uint32_t)(b0 & 0x07u)) << 18u) |
+                                (((uint32_t)(b1 & 0x3Fu)) << 12u) |
+                                (((uint32_t)(b2 & 0x3Fu)) << 6u)  |
+                                (uint32_t)(b3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) { *out_cp = cp; return 4u; }
+        }
+    }
+    *out_valid = false;
+    *out_cp    = 0xFFFDu;
+    return 1u;
+}
+
+static bool vl_sb_append_str(vl_strbuf_t *sb, const char *s) {
+    return vl_sb_append(sb, s, strlen(s));
+}
+
+static bool vl_sb_append_json_str(vl_strbuf_t *sb, const char *s) {
+    if (!vl_sb_append(sb, "\"", 1u)) return false;
+    if (s) {
+        const uint8_t *p = (const uint8_t *)s;
+        const size_t len = strlen(s);
+        for (size_t i = 0u; i < len; ) {
+            uint32_t cp = 0u;
+            bool valid = true;
+            const size_t adv = vl_json_utf8_next(p, len, i, &cp, &valid);
+            if (!valid) {
+                if (!vl_sb_append_str(sb, "\\ufffd")) return false;
+            } else if (cp == '"') {
+                if (!vl_sb_append_str(sb, "\\\"")) return false;
+            } else if (cp == '\\') {
+                if (!vl_sb_append_str(sb, "\\\\")) return false;
+            } else if (cp == '\b') {
+                if (!vl_sb_append_str(sb, "\\b")) return false;
+            } else if (cp == '\f') {
+                if (!vl_sb_append_str(sb, "\\f")) return false;
+            } else if (cp == '\n') {
+                if (!vl_sb_append_str(sb, "\\n")) return false;
+            } else if (cp == '\r') {
+                if (!vl_sb_append_str(sb, "\\r")) return false;
+            } else if (cp == '\t') {
+                if (!vl_sb_append_str(sb, "\\t")) return false;
+            } else if (cp < 0x20u) {
+                char esc[8];
+                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)cp);
+                if (!vl_sb_append_str(sb, esc)) return false;
+            } else if (cp >= 0x10000u) {
+                const uint32_t u  = cp - 0x10000u;
+                const uint32_t hi = 0xD800u + (u >> 10u);
+                const uint32_t lo = 0xDC00u + (u & 0x3FFu);
+                char esc[16];
+                snprintf(esc, sizeof(esc), "\\u%04x\\u%04x", (unsigned int)hi, (unsigned int)lo);
+                if (!vl_sb_append_str(sb, esc)) return false;
+            } else {
+                /* Preserve all BMP UTF-8 codepoints verbatim (100% NFC-safe Arabic/Uthmani!) */
+                if (!vl_sb_append(sb, (const char *)(p + i), adv)) return false;
+            }
+            i += adv;
+        }
+    }
+    return vl_sb_append(sb, "\"", 1u);
+}
+
+static inline double vl_json_safe_f64(double v) {
+    if (!isfinite(v)) return 0.0;
+    if (v > 1e15)  return 1e15;
+    if (v < -1e15) return -1e15;
+    return v;
+}
+
+char *q4_vlocr_format_result_json(const q4_vlocr_engine_t *eng_opt,
+                                  const q4_vlocr_result_t *res,
+                                  uint32_t page_w,
+                                  uint32_t page_h,
+                                  double elapsed_ms) {
+    if (!res) return NULL;
+    const char *text = res->text ? res->text : "";
+    const uint32_t pw = (page_w > 0u) ? page_w : 1000u;
+    const uint32_t ph = (page_h > 0u) ? page_h : 1000u;
+
+    q4_vlocr_doc_t doc;
+    memset(&doc, 0, sizeof(doc));
+    q4_ocr_page_result_t page;
+    memset(&page, 0, sizeof(page));
+    if (text[0] != '\0') {
+        if (q4_vlocr_parse_grounded_output(text, pw, ph, &doc) == Q4_OCR_OK) {
+            (void)q4_vlocr_doc_to_page_result(&doc, &page);
+        }
+    }
+
+    q4_vlocr_uthmani_counts_t uc;
+    q4_vlocr_count_uthmani_marks(text, &uc);
+
+    const uint32_t tile_count = (res->stats.n_strips > 0u) ? res->stats.n_strips : 1u;
+    const double total_ms = (elapsed_ms > 0.0)
+                          ? elapsed_ms
+                          : (res->stats.vit_ms + res->stats.prefill_ms + res->stats.decode_ms);
+    const uint64_t rss_bytes = q4_vlocr_process_rss_bytes();
+
+    const char *family = "generic";
+    char arch_safe[33];
+    arch_safe[0] = '\0';
+    if (eng_opt) {
+        family = q4_vlocr_family_name(eng_opt->hdr.model_family);
+        memcpy(arch_safe, eng_opt->hdr.arch_name, 32u);
+        arch_safe[32] = '\0';
+    }
+
+    vl_strbuf_t sb = { NULL, 0u, 0u };
+    char num[2048];
+    bool ok = true;
+
+    ok = ok && vl_sb_append_str(&sb, "{\"text\":") && vl_sb_append_json_str(&sb, text);
+    ok = ok && vl_sb_append_str(&sb, ",\"lines\":[");
+    for (uint32_t i = 0u; i < page.n_lines && ok; i++) {
+        const q4_ocr_line_result_t *ln = &page.lines[i];
+        if (i > 0u) ok = ok && vl_sb_append_str(&sb, ",");
+        ok = ok && vl_sb_append_str(&sb, "{\"text\":") &&
+             vl_sb_append_json_str(&sb, ln->text ? ln->text : "");
+        snprintf(num, sizeof(num), ",\"conf\":%.4f,\"box\":[%.1f,%.1f,%.1f,%.1f]}",
+                 vl_json_safe_f64((double)ln->conf),
+                 vl_json_safe_f64((double)ln->box.x0), vl_json_safe_f64((double)ln->box.y0),
+                 vl_json_safe_f64((double)ln->box.x1), vl_json_safe_f64((double)ln->box.y1));
+        ok = ok && vl_sb_append_str(&sb, num);
+    }
+
+    ok = ok && vl_sb_append_str(&sb, "],\"blocks\":[");
+    for (uint32_t i = 0u; i < doc.n_blocks && ok; i++) {
+        const q4_vlocr_block_t *blk = &doc.blocks[i];
+        if (i > 0u) ok = ok && vl_sb_append_str(&sb, ",");
+        ok = ok && vl_sb_append_str(&sb, "{\"type\":") &&
+             vl_sb_append_json_str(&sb, vl_block_type_name(blk->type));
+        snprintf(num, sizeof(num),
+                 ",\"bbox_norm\":[%.1f,%.1f,%.1f,%.1f],\"box_px\":[%.1f,%.1f,%.1f,%.1f],\"raw_text\":",
+                 vl_json_safe_f64((double)blk->bbox_norm[0]), vl_json_safe_f64((double)blk->bbox_norm[1]),
+                 vl_json_safe_f64((double)blk->bbox_norm[2]), vl_json_safe_f64((double)blk->bbox_norm[3]),
+                 vl_json_safe_f64((double)blk->box_px.x0), vl_json_safe_f64((double)blk->box_px.y0),
+                 vl_json_safe_f64((double)blk->box_px.x1), vl_json_safe_f64((double)blk->box_px.y1));
+        ok = ok && vl_sb_append_str(&sb, num) &&
+             vl_sb_append_json_str(&sb, blk->raw_text ? blk->raw_text : "") &&
+             vl_sb_append_str(&sb, ",\"plain_text\":") &&
+             vl_sb_append_json_str(&sb, blk->plain_text ? blk->plain_text : "") &&
+             vl_sb_append_str(&sb, "}");
+    }
+
+    snprintf(num, sizeof(num),
+             "],\"rotation\":0,\"elapsed_ms\":%.2f,\"load_ms\":%.2f,\"vit_ms\":%.2f,"
+             "\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"rss_bytes\":%llu,"
+             "\"vit_mapped_bytes\":%llu,\"vit_unmap_count\":%u,\"llm_mapped_bytes\":%llu,"
+             "\"state_alloc_bytes\":%llu,\"tile_count\":%u,\"tiled\":%s,"
+             "\"tokens\":%u,\"vit_tokens\":%u,\"gdn_layers\":%u,\"gqa_layers\":%u,"
+             "\"stopped_by_eos\":%s,\"stopped_by_rep_guard\":%s,\"stopped_by_cancel\":%s,"
+             "\"sha256_verified\":%s,\"backend\":\"q4vlocr\",\"family\":",
+             vl_json_safe_f64(total_ms),
+             vl_json_safe_f64(res->stats.load_ms),
+             vl_json_safe_f64(res->stats.vit_ms),
+             vl_json_safe_f64(res->stats.prefill_ms),
+             vl_json_safe_f64(res->stats.decode_ms),
+             (unsigned long long)rss_bytes,
+             (unsigned long long)res->stats.vit_mapped_bytes,
+             (unsigned int)res->stats.vit_unmap_count,
+             (unsigned long long)res->stats.llm_mapped_bytes,
+             (unsigned long long)res->stats.state_alloc_bytes,
+             (unsigned int)tile_count,
+             (tile_count > 1u) ? "true" : "false",
+             (unsigned int)res->n_tokens,
+             (unsigned int)res->stats.vit_tokens,
+             (unsigned int)res->stats.gdn_layers,
+             (unsigned int)res->stats.gqa_layers,
+             res->stopped_by_eos ? "true" : "false",
+             res->stopped_by_rep_guard ? "true" : "false",
+             res->stopped_by_cancel ? "true" : "false",
+             res->stats.sha256_verified ? "true" : "false");
+    ok = ok && vl_sb_append_str(&sb, num) &&
+         vl_sb_append_json_str(&sb, family) &&
+         vl_sb_append_str(&sb, ",\"arch\":") &&
+         vl_sb_append_json_str(&sb, arch_safe);
+
+    snprintf(num, sizeof(num),
+             ",\"uthmani\":{\"base_arabic\":%u,\"tashkeel\":%u,\"dagger_alif\":%u,"
+             "\"alif_wasla\":%u,\"waqf_marks\":%u,\"end_of_ayah\":%u}}",
+             (unsigned int)uc.base_arabic,
+             (unsigned int)uc.tashkeel,
+             (unsigned int)uc.dagger_alif,
+             (unsigned int)uc.alif_wasla,
+             (unsigned int)uc.waqf_marks,
+             (unsigned int)uc.end_of_ayah);
+    ok = ok && vl_sb_append_str(&sb, num);
+
+    q4_ocr_page_result_free(&page);
+    q4_vlocr_doc_free(&doc);
+    if (!ok) {
+        free(sb.data);
+        return NULL;
+    }
+    return sb.data;
+}
+
+char *q4_vlocr_format_capabilities_json(const q4_vlocr_engine_t *eng_opt) {
+    vl_strbuf_t sb = { NULL, 0u, 0u };
+    char num[1024];
+    const char *cpu_be = q4_ocr_backend_name(q4_ocr_detect_cpu_backend());
+    const uint64_t rss_bytes = q4_vlocr_process_rss_bytes();
+    bool ok = true;
+
+    ok = ok && vl_sb_append_str(&sb,
+        "{\"engine\":\"q4vlocr\",\"version\":1,\"container_magic\":\"Q4VO\","
+        "\"legacy_magic\":\"Q4OCR001\",\"auto_dispatch\":true,\"lazy_vit_unmap\":true,"
+        "\"mushaf_strip_tiling\":true,\"auto_tile_aspect_ratio\":1.35,"
+        "\"uthmani_nfc_preserve\":true,\"searchable_pdf_export\":true,"
+        "\"verify_sha256\":true,\"verify_tensor_crc32\":true,\"cpu_backend\":");
+    ok = ok && vl_sb_append_json_str(&sb, cpu_be ? cpu_be : "cpu_scalar");
+
+    if (eng_opt) {
+        char arch_safe[33];
+        memcpy(arch_safe, eng_opt->hdr.arch_name, 32u);
+        arch_safe[32] = '\0';
+        const char *fam = q4_vlocr_family_name(eng_opt->hdr.model_family);
+        ok = ok && vl_sb_append_str(&sb, ",\"loaded\":true,\"family\":") &&
+             vl_sb_append_json_str(&sb, fam) &&
+             vl_sb_append_str(&sb, ",\"arch\":") &&
+             vl_sb_append_json_str(&sb, arch_safe);
+        snprintf(num, sizeof(num),
+                 ",\"llm_layers\":%u,\"gdn_layers\":%u,\"gqa_layers\":%u,\"vit_depth\":%u,"
+                 "\"vocab_size\":%u,\"pruned_vocab_size\":%u,\"max_context_len\":%u,"
+                 "\"img_min_pixels\":%u,\"img_max_pixels\":%u,"
+                 "\"vit_mapped_bytes\":%llu,\"llm_mapped_bytes\":%llu,"
+                 "\"state_alloc_bytes\":%llu,\"sha256_verified\":%s,\"rss_bytes\":%llu}",
+                 (unsigned int)eng_opt->hdr.llm_num_layers,
+                 (unsigned int)eng_opt->stats.gdn_layers,
+                 (unsigned int)eng_opt->stats.gqa_layers,
+                 (unsigned int)eng_opt->hdr.vit_depth,
+                 (unsigned int)eng_opt->hdr.vocab_size,
+                 (unsigned int)eng_opt->hdr.pruned_vocab_size,
+                 (unsigned int)eng_opt->max_ctx,
+                 (unsigned int)eng_opt->hdr.img_min_pixels,
+                 (unsigned int)eng_opt->hdr.img_max_pixels,
+                 (unsigned long long)eng_opt->stats.vit_mapped_bytes,
+                 (unsigned long long)eng_opt->stats.llm_mapped_bytes,
+                 (unsigned long long)eng_opt->stats.state_alloc_bytes,
+                 eng_opt->stats.sha256_verified ? "true" : "false",
+                 (unsigned long long)rss_bytes);
+        ok = ok && vl_sb_append_str(&sb, num);
+    } else {
+        snprintf(num, sizeof(num), ",\"loaded\":false,\"rss_bytes\":%llu}",
+                 (unsigned long long)rss_bytes);
+        ok = ok && vl_sb_append_str(&sb, num);
+    }
+
+    if (!ok) {
+        free(sb.data);
+        return NULL;
+    }
+    return sb.data;
+}
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute pop
 #endif
