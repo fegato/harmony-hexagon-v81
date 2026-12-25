@@ -270,8 +270,11 @@ class TestFlux2KleinV8Packer(unittest.TestCase):
             with self.assertRaises(ValueError):
                 f2v8.verify_q4im_v8_container(bad_path)
 
-            # Verify manifest JSON is well-formed
+            # Verify manifest JSON is well-formed (DiT default n_txt=512, TE-only lossless trim!)
             mf = json.loads((out_dir / "flux2_klein_v8_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(mf["pad_trim"]["dit_default_n_txt"], 512)
+            self.assertFalse(mf["pad_trim"]["dit_trim_opt_in_lossy"])
+            self.assertTrue(mf["pad_trim"]["te_trim_lossless"])
             self.assertEqual(mf["arabic_glyph_conditioning"]["ref_axis0_base"], 10)
             self.assertEqual(mf["arabic_glyph_conditioning"]["ref_axis0_stride"], 10)
 

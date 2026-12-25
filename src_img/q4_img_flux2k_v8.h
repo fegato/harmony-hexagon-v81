@@ -99,11 +99,11 @@ typedef struct q4_img_flux2k_v8_mem_plan_s {
     uint32_t vae_disk_mib;          /* AutoencoderKLFlux2 / WanVAE disk footprint */
     uint32_t total_download_mib;    /* Total V8 bundle download (~4200 MiB = ~4.1 GiB) */
     uint32_t peak_ram_mib;          /* Estimated peak process RSS + ION/DMA slabs */
-    uint32_t n_txt_full;            /* Standard upstream pad length (512) */
-    uint32_t n_txt_trimmed;         /* Pad-trimmed active token count (align32 in [32,512]) */
+    uint32_t n_txt_full;            /* Canonical DiT n_txt (512 default — Flux2 uses pad sinks!) */
+    uint32_t n_txt_trimmed;         /* Lossless TE active-token span (align32 in [32,512]) */
     uint32_t img_tokens;            /* (img_h/16) * (img_w/16) */
     uint32_t ref_tokens;            /* Multi-ref conditioning tokens (n_ref * img_tokens) */
-    uint32_t total_seq_tokens;      /* n_txt_trimmed + img_tokens + ref_tokens */
+    uint32_t total_seq_tokens;      /* DiT default sequence: 512 + img_tokens + ref_tokens */
     uint32_t fits_lmkd_budget;      /* 1 if peak_ram_mib + lmkd_reserve_mib <= ram_total_mib */
     uint32_t fits_8gb_ceiling;      /* 1 if peak_ram_mib < 2560 MiB (2.5 GiB) */
 } q4_img_flux2k_v8_mem_plan_t;
@@ -127,9 +127,11 @@ uint32_t q4_img_flux2k_v8_compute_trim_ntxt(uint32_t active_tok,
                                             uint32_t min_ntxt,
                                             uint32_t max_ntxt);
 
-/* Trim [full_n_txt, embed_dim] FP32 prompt embeddings -> [trimmed_n_txt, embed_dim]:
- *   - Copies [0 .. active_tok) bit-exact (0-ULP memcpy)
- *   - Zero-pads [active_tok .. trimmed_n_txt) cleanly. */
+/* Trim [full_n_txt, embed_dim] FP32 embeddings -> [trimmed_n_txt, embed_dim]:
+ *   - Copies [0 .. active_tok) bit-exact (0-ULP memcpy) and zero-pads tail.
+ *   - Lossless for Qwen3-4B TE active-token slicing; DiT MUST keep n_txt=512
+ *     by default (Flux2Transformer2DModel has no text attn mask and uses
+ *     <|endoftext|> pad tokens as learned attention sinks; DiT trim is opt-in lossy). */
 int q4_img_flux2k_v8_trim_prompt_embeds(float *dst,
                                         uint32_t dst_cap_tokens,
                                         const float *src,

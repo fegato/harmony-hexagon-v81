@@ -190,7 +190,9 @@ int q4_img_flux2k_v8_plan_memory(uint32_t ram_total_mib,
     const uint32_t img_tok = img_hp * img_wp;
     const uint32_t ref_tok = n_ref_images * img_tok;
     const uint32_t n_txt_trim = q4_img_flux2k_v8_compute_trim_ntxt(active_txt_tok, 32u, 512u);
-    const uint32_t tot_tok = n_txt_trim + img_tok + ref_tok;
+    /* DiT keeps full n_txt=512 by default (Flux2Transformer2DModel uses <|endoftext|>
+     * pad tokens as learned attention sinks; trimming is lossless for Qwen3-4B TE only). */
+    const uint32_t tot_tok = 512u + img_tok + ref_tok;
 
     /* Activation/scratch scaling with sequence length (~246 MiB @ 1536 tok, scales linearly) */
     const uint32_t act_mib = 180u + (uint32_t)(((uint64_t)tot_tok * 64ULL) / 1024ULL);

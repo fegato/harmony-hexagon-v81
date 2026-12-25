@@ -485,9 +485,11 @@ static void test_flux2_planner_trim_mrope(void) {
     CHECK(p8.mem_mode == Q4_IMG_FLUX2K_V8_MEM_STREAM_2SLAB, "8GB uses 2-slab stream");
     CHECK(p8.fits_8gb_ceiling == 1u, "8GB peak < 2.5 GiB");
     CHECK(p8.fits_lmkd_budget == 1u, "8GB fits lmkd reserve");
-    CHECK(p8.n_txt_trimmed == 96u, "77 active -> 96 trimmed");
+    CHECK(p8.n_txt_full == 512u, "DiT default n_txt=512 preserved");
+    CHECK(p8.n_txt_trimmed == 96u, "77 active -> 96 TE trimmed");
     CHECK(p8.img_tokens == 1024u, "512^2 -> 1024 patches");
     CHECK(p8.ref_tokens == 1024u, "1 ref -> 1024 patches");
+    CHECK(p8.total_seq_tokens == 512u + 1024u + 1024u, "DiT default sequence keeps full 512 txt tokens");
     CHECK(p8.total_download_mib >= 3900u && p8.total_download_mib <= 4700u, "~4.1 GiB download");
 
     /* 16 GB flagship (16384 MiB) -> resident DiT path */

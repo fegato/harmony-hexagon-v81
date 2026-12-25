@@ -771,11 +771,14 @@ def pack_flux2_klein_v8_bundle(
         "commercial_ok": True,
         "profile": profile,
         "pad_trim": {
-            "enabled_opt_in": True,
+            "te_trim_lossless": True,
+            "dit_default_n_txt": 512,
+            "dit_trim_opt_in_lossy": False,
             "full_n_txt": 512,
             "align_quantum": 32,
             "min_n_txt": 32,
             "max_n_txt": 512,
+            "note": "Lossless inside Qwen3-4B TE; DiT keeps n_txt=512 default because Flux2Transformer2DModel has no text attn mask and uses <|endoftext|> pad tokens as learned attention sinks.",
         },
         "arabic_glyph_conditioning": {
             "ref_axis0_base": 10,
